@@ -1,0 +1,8 @@
+/target/
+/fuzz/target/
+/fuzz/artifacts/
+*.profraw
+*.profdata
+*.log
+*.tmp
+.DS_Store
