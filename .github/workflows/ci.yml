@@ -1,0 +1,128 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * 2"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repository:
+    name: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the source-free repository
+        run: |
+          set -euo pipefail
+          grep -Fxq 'MIT License' LICENSE
+          grep -Fxq '# playdqmj1-server' README.md
+          git ls-files -z | while IFS= read -r -d '' path; do
+            case "$path" in
+              LICENSE|.gitignore|*.md|.github/dependabot.yml|.github/workflows/*.yml)
+                test -s "$path"
+                test ! -L "$path"
+                ;;
+              *)
+                printf 'Add build and test coverage before tracking %q\n' "$path" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+  workflow-lint:
+    name: workflow-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check workflow syntax and security
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          install_tool() {
+            local tool=$1 url=$2 digest=$3
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 "$url" -o "$tmp/$tool.tgz"
+            printf '%s  %s\n' "$digest" "$tmp/$tool.tgz" | sha256sum --check -
+            tar -xzf "$tmp/$tool.tgz" -C "$tmp" "$tool"
+          }
+          install_tool actionlint \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          install_tool zizmor \
+            https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz \
+            3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+          shellcheck --version
+          "$tmp/actionlint"
+          "$tmp/zizmor" --persona auditor --offline .github
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write  # Upload CodeQL findings to code scanning.
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          category: /language:${{ matrix.language }}
+          output: ${{ runner.temp }}/sarif
+      - name: Require a complete scan with no findings
+        run: |
+          set -euo pipefail
+          jq -es '
+            length > 0 and all(.[];
+              (.runs | length > 0) and all(.runs[];
+                (.results | type == "array" and length == 0) and
+                all(.invocations[]?; .executionSuccessful == true)
+              )
+            )
+          ' "$RUNNER_TEMP"/sarif/*.sarif
+
+  ci-result:
+    name: ci result
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [repository, workflow-lint, codeql]
+    if: always()
+    steps:
+      - name: Require every job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -e '
+            keys == ["codeql", "repository", "workflow-lint"] and
+            all(.[]; .result == "success")
+          ' <<< "$RESULTS"
