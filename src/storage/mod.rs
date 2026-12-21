@@ -1,4 +1,6 @@
+mod results;
 pub mod schema;
+mod snapshots;
 pub mod writer;
 
 use std::collections::BTreeMap;
@@ -12,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::StorageLocation;
 use crate::error::ServerError;
-use crate::pvp::rating::{INITIAL_RATING, RatingOutcome, compute_elo_update};
+use crate::pvp::rating::{INITIAL_RATING, RatingOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaderboardEntry {
@@ -63,26 +65,24 @@ pub struct MatchRecord {
     pub winner_side: u8,
     pub end_reason: MatchEndReason,
     pub turns: u16,
-    pub p0_new_rating: i32,
-    pub p1_new_rating: i32,
-    pub p0_delta: i16,
-    pub p1_delta: i16,
     pub finished_at_s: u64,
 }
 
 #[derive(Debug)]
 pub enum StorageCommand {
     UpsertPlayer(PlayerUpsert),
-    RecordMatch(MatchRecord),
+    RecordMatch(MatchRecord, oneshot::Sender<RatingOutcome>),
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
+
+type Ratings = Arc<Mutex<BTreeMap<(u8, KeyId), i32>>>;
 
 #[derive(Debug, Clone)]
 pub struct StorageHandle {
     pub(crate) tx: mpsc::Sender<StorageCommand>,
     pub(crate) snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
-    pub(crate) ratings: Arc<Mutex<BTreeMap<(u8, KeyId), i32>>>,
+    pub(crate) ratings: Ratings,
     pub(crate) initial_next_match_id: u64,
     pub(crate) join_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
@@ -107,10 +107,15 @@ impl StorageHandle {
             .map_err(|e| map_send_err(&e))
     }
 
-    pub fn try_record_match(&self, record: MatchRecord) -> Result<(), ServerError> {
+    pub fn try_record_match(
+        &self,
+        record: MatchRecord,
+    ) -> Result<oneshot::Receiver<RatingOutcome>, ServerError> {
+        let (tx, rx) = oneshot::channel();
         self.tx
-            .try_send(StorageCommand::RecordMatch(record))
-            .map_err(|e| map_send_err(&e))
+            .try_send(StorageCommand::RecordMatch(record, tx))
+            .map_err(|e| map_send_err(&e))?;
+        Ok(rx)
     }
 
     pub async fn flush(&self) -> Result<(), ServerError> {
@@ -153,23 +158,6 @@ impl StorageHandle {
             .ok()
             .and_then(|map| map.get(&(league.as_u8(), key_id)).copied())
             .unwrap_or(INITIAL_RATING)
-    }
-
-    pub fn compute_and_apply_elo(
-        &self,
-        league: League,
-        p0: KeyId,
-        p1: KeyId,
-        winner_side: u8,
-    ) -> Result<RatingOutcome, ServerError> {
-        let mut map = self.ratings.lock().map_err(|_| ServerError::LockPoisoned)?;
-        let lid = league.as_u8();
-        let r0 = map.get(&(lid, p0)).copied().unwrap_or(INITIAL_RATING);
-        let r1 = map.get(&(lid, p1)).copied().unwrap_or(INITIAL_RATING);
-        let outcome = compute_elo_update(r0, r1, winner_side);
-        map.insert((lid, p0), outcome.p0_new);
-        map.insert((lid, p1), outcome.p1_new);
-        Ok(outcome)
     }
 }
 

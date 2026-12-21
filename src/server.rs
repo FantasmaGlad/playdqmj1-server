@@ -151,7 +151,7 @@ fn spawn_turn_sweep(
                 biased;
                 _ = shutdown_rx.changed() => break,
                 _ = ticker.tick() => {
-                    let deliveries = hub.expire_timed_out_turns(Instant::now());
+                    let deliveries = hub.expire_timed_out_turns(Instant::now()).await;
                     if !deliveries.is_empty() {
                         registry.dispatch(&deliveries);
                     }

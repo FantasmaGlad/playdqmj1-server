@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, ClientMessage, KeyId, League, MatchEndReason, MatchEnded, MatchStarted,
-    Nickname, ProtocolErrorFrame, QueueJoin, QueueStatus, RoomCode, RoomCreate, RoomCreated,
-    RoomJoin, RoomRole, ServerMessage, SubmitTurnOrders,
+    BattleTeamSnapshot, ClientMessage, KeyId, League, MatchEndReason, MatchStarted, Nickname,
+    ProtocolErrorFrame, QueueJoin, QueueStatus, RoomCode, RoomCreate, RoomCreated, RoomJoin,
+    RoomRole, ServerMessage, SubmitTurnOrders,
 };
 
-use crate::auth::{random_u32, unix_timestamp_secs};
+use crate::auth::random_u32;
 use crate::error::ServerError;
 use crate::pvp::match_state::{ActiveMatch, PlayerSeat};
 use crate::pvp::room::{
@@ -16,7 +16,7 @@ use crate::pvp::room::{
     leave_waiting_room,
 };
 use crate::rules::LoadedRules;
-use crate::storage::{MatchRecord, StorageHandle};
+use crate::storage::StorageHandle;
 
 pub type SessionId = u64;
 
@@ -27,27 +27,8 @@ pub struct SessionIdentity {
     pub nickname: Nickname,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Delivery {
-    pub recipients: Vec<SessionId>,
-    pub message: ServerMessage,
-}
-
-impl Delivery {
-    pub fn single(session_id: SessionId, message: ServerMessage) -> Self {
-        Self {
-            recipients: vec![session_id],
-            message,
-        }
-    }
-
-    pub const fn broadcast(recipients: Vec<SessionId>, message: ServerMessage) -> Self {
-        Self {
-            recipients,
-            message,
-        }
-    }
-}
+pub use settlement::Delivery;
+mod settlement;
 
 #[derive(Debug, Clone, Copy)]
 struct QueuedPlayer {
@@ -135,11 +116,23 @@ impl PvpHub {
         self.inner.lock().map_or(0, |g| g.locations.len())
     }
 
-    pub fn handle_client_message(
+    pub async fn handle_client_message(
         &self,
         ident: SessionIdentity,
         msg: &ClientMessage,
     ) -> Vec<Delivery> {
+        self.confirm(self.process_message(ident, msg)).await
+    }
+
+    pub async fn handle_disconnect(&self, session_id: SessionId) -> Vec<Delivery> {
+        self.confirm(self.remove_session(session_id)).await
+    }
+
+    pub async fn expire_timed_out_turns(&self, now: Instant) -> Vec<Delivery> {
+        self.confirm(self.expire_matches(now)).await
+    }
+
+    fn process_message(&self, ident: SessionIdentity, msg: &ClientMessage) -> Vec<Delivery> {
         let outcome = match *msg {
             ClientMessage::Ping { seq } => {
                 return vec![Delivery::single(
@@ -170,7 +163,7 @@ impl PvpHub {
         }
     }
 
-    pub fn handle_disconnect(&self, session_id: SessionId) -> Vec<Delivery> {
+    fn remove_session(&self, session_id: SessionId) -> Vec<Delivery> {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
@@ -199,7 +192,7 @@ impl PvpHub {
         }
     }
 
-    pub fn expire_timed_out_turns(&self, now: Instant) -> Vec<Delivery> {
+    fn expire_matches(&self, now: Instant) -> Vec<Delivery> {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
@@ -438,75 +431,6 @@ impl PvpHub {
             _ => return Vec::new(),
         };
         self.conclude_match_locked(guard, match_id, winner_side, reason)
-    }
-
-    fn conclude_match_locked(
-        &self,
-        guard: &mut HubInner,
-        match_id: u64,
-        winner_side: u8,
-        reason: MatchEndReason,
-    ) -> Vec<Delivery> {
-        let Some(active) = guard.matches.remove(&match_id) else {
-            return Vec::new();
-        };
-        guard.room_to_match.retain(|_, &mut mid| mid != match_id);
-        let (rating_delta_p0, rating_delta_p1) =
-            self.persist_match_result(&active, match_id, winner_side, reason);
-        let recipients = active.all_recipients();
-        for &sid in &recipients {
-            if let Some(loc) = guard.locations.get_mut(&sid) {
-                *loc = SessionLocation::Idle;
-            }
-        }
-        vec![Delivery::broadcast(
-            recipients,
-            ServerMessage::MatchEnded(MatchEnded {
-                match_id,
-                winner_side,
-                reason,
-                rating_delta_p0,
-                rating_delta_p1,
-            }),
-        )]
-    }
-
-    fn persist_match_result(
-        &self,
-        active: &ActiveMatch,
-        match_id: u64,
-        winner_side: u8,
-        reason: MatchEndReason,
-    ) -> (i16, i16) {
-        if !active.ranked {
-            return (0, 0);
-        }
-        let Ok(elo) = self.storage.compute_and_apply_elo(
-            active.league,
-            active.players[0].key_id,
-            active.players[1].key_id,
-            winner_side,
-        ) else {
-            tracing::error!(match_id, "failed to compute authoritative elo");
-            return (0, 0);
-        };
-        if let Err(err) = self.storage.try_record_match(MatchRecord {
-            match_id,
-            league: active.league,
-            p0_key_id: active.players[0].key_id,
-            p1_key_id: active.players[1].key_id,
-            winner_side,
-            end_reason: reason,
-            turns: active.state.turn,
-            p0_new_rating: elo.p0_new,
-            p1_new_rating: elo.p1_new,
-            p0_delta: elo.p0_delta,
-            p1_delta: elo.p1_delta,
-            finished_at_s: unix_timestamp_secs(),
-        }) {
-            tracing::error!(match_id, error = %err, "failed to enqueue match record");
-        }
-        (elo.p0_delta, elo.p1_delta)
     }
 }
 

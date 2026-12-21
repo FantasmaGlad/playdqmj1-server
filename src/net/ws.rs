@@ -162,7 +162,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
     state.registry.remove(ident.session_id);
-    let cleanup = state.hub.handle_disconnect(ident.session_id);
+    let cleanup = state.hub.handle_disconnect(ident.session_id).await;
     state.registry.dispatch(&cleanup);
     if flush_before_close {
         if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
@@ -195,7 +195,7 @@ async fn read_client_loop(
         };
         match frame {
             Message::Binary(bytes) => {
-                if !handle_binary_frame(state, ident, &bytes, &mut rate_limiter) {
+                if !handle_binary_frame(state, ident, &bytes, &mut rate_limiter).await {
                     return true;
                 }
             }
@@ -205,7 +205,7 @@ async fn read_client_loop(
     }
 }
 
-fn handle_binary_frame(
+async fn handle_binary_frame(
     state: &WsState,
     ident: SessionIdentity,
     bytes: &[u8],
@@ -226,7 +226,7 @@ fn handle_binary_frame(
         return true;
     }
     if let Ok(msg) = decode_client_frame(bytes) {
-        let deliveries = state.hub.handle_client_message(ident, &msg);
+        let deliveries = state.hub.handle_client_message(ident, &msg).await;
         state.registry.dispatch(&deliveries);
         true
     } else {

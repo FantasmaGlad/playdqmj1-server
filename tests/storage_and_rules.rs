@@ -101,8 +101,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     for (mid, i) in (1u64..).zip(1u32..=505) {
         let (k0, _) = key_for(i);
         let (k1, _) = key_for(510);
-        let elo = storage.compute_and_apply_elo(League::Vanilla, k0, k1, 0)?;
-        storage.try_record_match(MatchRecord {
+        let receipt = storage.try_record_match(MatchRecord {
             match_id: mid,
             league: League::Vanilla,
             p0_key_id: k0,
@@ -110,12 +109,9 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 2,
-            p0_new_rating: elo.p0_new,
-            p1_new_rating: elo.p1_new,
-            p0_delta: elo.p0_delta,
-            p1_delta: elo.p1_delta,
             finished_at_s: 1_750_000_000 + mid,
         })?;
+        drop(receipt);
     }
     storage.flush().await?;
     let snaps = storage.snapshots();
@@ -125,8 +121,26 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     let rating_510 = storage.rating_for(League::Vanilla, k510);
     assert!(rating_510 < INITIAL_RATING);
     let (k1, _) = key_for(1);
-    let elo_a = storage.compute_and_apply_elo(League::Vanilla, k510, k1, 0)?;
-    let elo_b = storage.compute_and_apply_elo(League::Vanilla, k510, k1, 0)?;
+    let record = |match_id| {
+        storage.try_record_match(MatchRecord {
+            match_id,
+            league: League::Vanilla,
+            p0_key_id: k510,
+            p1_key_id: k1,
+            winner_side: 0,
+            end_reason: MatchEndReason::Knockout,
+            turns: 2,
+            finished_at_s: 1_750_000_000 + match_id,
+        })
+    };
+    let a = record(506)?;
+    let duplicate = record(506)?;
+    let b = record(507)?;
+    let elo_a = a.await?;
+    assert!(duplicate.await.is_err());
+    let elo_b = b.await?;
+    assert_eq!(elo_b.p0_new, elo_a.p0_new + i32::from(elo_b.p0_delta));
+    assert_eq!(storage.rating_for(League::Vanilla, k510), elo_b.p0_new);
     assert!(elo_a.p0_new > rating_510);
     assert!(elo_b.p0_new > elo_a.p0_new);
 
@@ -157,8 +171,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
                 seen_at_s: 100,
             })?;
         }
-        let elo = storage.compute_and_apply_elo(League::Vanilla, k0, k1, 0)?;
-        storage.try_record_match(MatchRecord {
+        let accepted = storage.try_record_match(MatchRecord {
             match_id: 1,
             league: League::Vanilla,
             p0_key_id: k0,
@@ -166,13 +179,9 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
-            p0_new_rating: elo.p0_new,
-            p1_new_rating: elo.p1_new,
-            p0_delta: elo.p0_delta,
-            p1_delta: elo.p1_delta,
             finished_at_s: 101,
         })?;
-        storage.try_record_match(MatchRecord {
+        let receipt = storage.try_record_match(MatchRecord {
             match_id: 2,
             league: League::Vanilla,
             p0_key_id: k_bad,
@@ -180,10 +189,6 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
-            p0_new_rating: 1016,
-            p1_new_rating: 984,
-            p0_delta: 16,
-            p1_delta: -16,
             finished_at_s: 102,
         })?;
         storage.try_upsert_player(PlayerUpsert {
@@ -194,6 +199,8 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
             seen_at_s: 103,
         })?;
         storage.flush().await?;
+        assert_eq!(accepted.await?.p0_delta, 16);
+        assert!(receipt.await.is_err());
         storage.shutdown().await?;
     }
 
@@ -255,8 +262,7 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
         seen_at_s: now_s,
     })?;
     storage.flush().await?;
-    let elo = storage.compute_and_apply_elo(League::Vanilla, first_id, second_id, 0)?;
-    storage.try_record_match(MatchRecord {
+    let receipt = storage.try_record_match(MatchRecord {
         match_id: 1,
         league: League::Vanilla,
         p0_key_id: first_id,
@@ -264,13 +270,10 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
-        p0_new_rating: elo.p0_new,
-        p1_new_rating: elo.p1_new,
-        p0_delta: elo.p0_delta,
-        p1_delta: elo.p1_delta,
         finished_at_s: now_s,
     })?;
     storage.flush().await?;
+    assert_eq!(receipt.await?.p0_delta, 16);
     assert_eq!(storage.snapshots().vanilla.entries.len(), 2);
     storage.shutdown().await?;
 
