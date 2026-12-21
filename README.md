@@ -55,9 +55,9 @@ The crate builds with the stable toolchain pinned in `rust-toolchain.toml`. Fuzz
 | :--- | :--- |
 | [playdqmj1-core](https://github.com/FantasmaGlad/playdqmj1-core) | Core formats, save handling, deterministic battle simulation, and binary protocol |
 | [playdqmj1-reverse](https://github.com/FantasmaGlad/playdqmj1-reverse) | ROM extraction, inspection, and differential verification tools |
-| [playdqmj1-client](https://github.com/FantasmaGlad/playdqmj1-client) | Native and WebAssembly 3D, audio, and F3 diagnostic client |
-| [playdqmj1-server](https://github.com/FantasmaGlad/playdqmj1-server) | Binary WebSocket PvP server with Ed25519 auth, SQLite WAL ratings, and public HTTP API |
-| [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | Static web shell, OPFS storage, and local portal views |
+| [playdqmj1-client](https://github.com/FantasmaGlad/playdqmj1-client) | Native and WebAssembly renderer, DS audio synthesizer, and F3 diagnostics |
+| [playdqmj1-server](https://github.com/FantasmaGlad/playdqmj1-server) | WebSocket PvP server, ranked results, and public HTTP API |
+| [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | Game page and public portal for play.dqmj1.wiki |
 
 ## License
 
