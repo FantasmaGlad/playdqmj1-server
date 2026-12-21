@@ -383,8 +383,13 @@ impl PvpHub {
         if !ready {
             return Ok(Vec::new());
         }
-        let Some(outcome) = active.resolve_ready_turn(&battle_rules)? else {
-            return Ok(Vec::new());
+        let outcome = match active.resolve_ready_turn(&battle_rules) {
+            Ok(Some(out)) => out,
+            Ok(None) => return Ok(Vec::new()),
+            Err(err) => {
+                active.clear_pending_for(session_id);
+                return Err(err);
+            }
         };
         let mut deliveries = vec![Delivery::broadcast(
             active.all_recipients(),

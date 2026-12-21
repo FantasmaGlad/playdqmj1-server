@@ -23,10 +23,9 @@ fn apply_pragmas(conn: &Connection, max_page_count: u32) -> Result<(), ServerErr
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "mmap_size", MMAP_BYTES)?;
-    let effective_max: u32 = conn.pragma_query_value(None, "max_page_count", |row| row.get(0))?;
     conn.pragma_update(None, "max_page_count", max_page_count)?;
     let applied_max: u32 = conn.pragma_query_value(None, "max_page_count", |row| row.get(0))?;
-    if applied_max > max_page_count && applied_max == effective_max {
+    if applied_max > max_page_count {
         tracing::warn!(
             requested = max_page_count,
             applied = applied_max,

@@ -120,6 +120,12 @@ impl ActiveMatch {
         Ok(self.pending[0].is_some() && self.pending[1].is_some())
     }
 
+    pub fn clear_pending_for(&mut self, session_id: SessionId) {
+        if let Some(side) = self.side_of(session_id) {
+            self.pending[usize::from(side)] = None;
+        }
+    }
+
     pub fn resolve_ready_turn(
         &mut self,
         rules: &BattleRules<'_>,

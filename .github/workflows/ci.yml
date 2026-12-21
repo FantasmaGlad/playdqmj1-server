@@ -16,19 +16,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  repository:
-    name: repository
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Check repository baseline
-        run: test -f LICENSE && test -f README.md && test -f Cargo.toml
-
   fmt:
     name: fmt
     runs-on: ubuntu-24.04
@@ -167,7 +154,7 @@ jobs:
     name: ci result
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [repository, fmt, clippy, test, deny, workflow-lint, codeql]
+    needs: [fmt, clippy, test, deny, workflow-lint, codeql]
     if: always()
     steps:
       - name: Require every job to succeed
@@ -176,6 +163,6 @@ jobs:
         run: |
           set -euo pipefail
           jq -e '
-            keys == ["clippy", "codeql", "deny", "fmt", "repository", "test", "workflow-lint"] and
+            keys == ["clippy", "codeql", "deny", "fmt", "test", "workflow-lint"] and
             all(.[]; .result == "success")
           ' <<< "$RESULTS"

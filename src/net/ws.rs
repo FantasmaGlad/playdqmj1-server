@@ -149,7 +149,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     let (mut ws_tx, mut ws_rx) = socket.split();
     let writer_evict = Arc::clone(&evict);
     let send_timeout = state.send_timeout;
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(payload) = out_rx.recv().await {
             let send_res = timeout(send_timeout, ws_tx.send(Message::Binary(payload))).await;
             if !matches!(send_res, Ok(Ok(()))) {
@@ -165,7 +165,12 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     let cleanup = state.hub.handle_disconnect(ident.session_id);
     state.registry.dispatch(&cleanup);
     if flush_before_close {
-        let _ = timeout(CLOSE_FLUSH_TIMEOUT, writer_task).await;
+        if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
     } else {
         writer_task.abort();
     }

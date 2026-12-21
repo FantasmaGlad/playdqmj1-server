@@ -237,14 +237,48 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
             storage.flush().await?;
         }
     }
+    let (first_id, first_pub) = key_for(9_001);
+    let (second_id, second_pub) = key_for(9_002);
+    let now_s = playdqmj1_server::auth::unix_timestamp_secs();
+    storage.try_upsert_player(PlayerUpsert {
+        key_id: first_id,
+        public_key: first_pub,
+        alg: SignatureAlgorithm::Ed25519,
+        nickname: "FreshA".to_string(),
+        seen_at_s: now_s,
+    })?;
+    storage.try_upsert_player(PlayerUpsert {
+        key_id: second_id,
+        public_key: second_pub,
+        alg: SignatureAlgorithm::Ed25519,
+        nickname: "FreshB".to_string(),
+        seen_at_s: now_s,
+    })?;
     storage.flush().await?;
+    let elo = storage.compute_and_apply_elo(League::Vanilla, first_id, second_id, 0)?;
+    storage.try_record_match(MatchRecord {
+        match_id: 1,
+        league: League::Vanilla,
+        p0_key_id: first_id,
+        p1_key_id: second_id,
+        winner_side: 0,
+        end_reason: MatchEndReason::Knockout,
+        turns: 1,
+        p0_new_rating: elo.p0_new,
+        p1_new_rating: elo.p1_new,
+        p0_delta: elo.p0_delta,
+        p1_delta: elo.p1_delta,
+        finished_at_s: now_s,
+    })?;
+    storage.flush().await?;
+    assert_eq!(storage.snapshots().vanilla.entries.len(), 2);
     storage.shutdown().await?;
 
     let conn = rusqlite::Connection::open(&path)?;
     let remaining: i64 = conn.query_row("SELECT COUNT(*) FROM players", [], |r| r.get(0))?;
     let page_count: u32 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
     let freelist_count: u32 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
-    assert!(remaining < 1_200);
+    assert!(remaining < 1_202);
     assert!(page_count.saturating_sub(freelist_count) <= 64);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

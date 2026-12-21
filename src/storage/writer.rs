@@ -20,6 +20,7 @@ use crate::storage::{
 const MAX_SNAPSHOT_ENTRIES: usize = 500;
 const PRUNE_BATCH_SIZE: i64 = 256;
 const VACUUM_STEP_PAGES: i64 = 64;
+const UNRANKED_PLAYER_GRACE_SECS: u64 = 3_600;
 
 pub fn spawn_writer(
     location: &StorageLocation,
@@ -243,14 +244,18 @@ fn prune_if_near_cap(conn: &Connection, max_page_count: u32) -> Result<(), Serve
             )",
             params![PRUNE_BATCH_SIZE],
         )?;
+        let cutoff = i64::try_from(
+            crate::auth::unix_timestamp_secs().saturating_sub(UNRANKED_PLAYER_GRACE_SECS),
+        )
+        .unwrap_or(0);
         conn.execute(
             "DELETE FROM players WHERE key_id IN (
                 SELECT p.key_id FROM players p
                 LEFT JOIN league_ratings r ON r.key_id = p.key_id
-                WHERE r.key_id IS NULL
-                ORDER BY p.last_seen_s ASC LIMIT ?1
+                WHERE r.key_id IS NULL AND p.last_seen_s < ?1
+                ORDER BY p.last_seen_s ASC LIMIT ?2
             )",
-            params![PRUNE_BATCH_SIZE],
+            params![cutoff, PRUNE_BATCH_SIZE],
         )?;
     }
     if freelist_count > u32::try_from(VACUUM_STEP_PAGES).unwrap_or(64) {
