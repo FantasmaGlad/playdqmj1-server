@@ -1,11 +1,12 @@
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, League, MatchStarted, ProtocolErrorCode, ProtocolErrorFrame, RoomCode,
-    RoomCreated, RoomRole, ServerMessage,
+    BattleTeamSnapshot, League, ProtocolErrorCode, ProtocolErrorFrame, RoomCode, RoomCreated,
+    RoomRole, ServerMessage,
 };
 
 use crate::auth::random_u32;
 use crate::error::ServerError;
-use crate::pvp::hub::{Delivery, HubInner, SessionId, SessionLocation};
+use crate::pvp::hub::match_started_frame;
+use crate::pvp::hub::{Delivery, Lobby, SessionId, SessionLocation, lock};
 use crate::pvp::match_state::PlayerSeat;
 
 #[derive(Debug)]
@@ -18,7 +19,7 @@ pub(crate) struct WaitingRoom {
     pub spectators: Vec<SessionId>,
 }
 
-pub(crate) fn allocate_room_code(guard: &HubInner) -> Result<RoomCode, ServerError> {
+pub(crate) fn allocate_room_code(guard: &Lobby) -> Result<RoomCode, ServerError> {
     for _ in 0..32 {
         let code = RoomCode::from_u32_entropy(random_u32()?);
         if !guard.waiting_rooms.contains_key(&code) && !guard.room_to_match.contains_key(&code) {
@@ -29,7 +30,7 @@ pub(crate) fn allocate_room_code(guard: &HubInner) -> Result<RoomCode, ServerErr
 }
 
 pub(crate) fn leave_waiting_room(
-    guard: &mut HubInner,
+    guard: &mut Lobby,
     code: RoomCode,
     session_id: SessionId,
 ) -> Vec<Delivery> {
@@ -66,7 +67,7 @@ pub(crate) fn leave_waiting_room(
 }
 
 pub(crate) fn join_waiting_room_spectator(
-    guard: &mut HubInner,
+    guard: &mut Lobby,
     code: RoomCode,
     session_id: SessionId,
 ) -> Result<Vec<Delivery>, ServerError> {
@@ -92,7 +93,7 @@ pub(crate) fn join_waiting_room_spectator(
 }
 
 pub(crate) fn join_live_match_as_spectator(
-    guard: &mut HubInner,
+    guard: &mut Lobby,
     match_id: u64,
     session_id: SessionId,
     role: RoomRole,
@@ -101,9 +102,10 @@ pub(crate) fn join_live_match_as_spectator(
         return Err(ServerError::RoomFull);
     }
     let max_spec = guard.max_spectators;
-    let Some(active) = guard.matches.get_mut(&match_id) else {
+    let Some(shared) = guard.matches.get(&match_id) else {
         return Err(ServerError::RoomNotFound);
     };
+    let mut active = lock(shared)?;
     if !active.allow_spectators {
         return Err(ServerError::SpectatorsDisabled);
     }
@@ -111,13 +113,8 @@ pub(crate) fn join_live_match_as_spectator(
         return Err(ServerError::RoomFull);
     }
     active.spectators.push(session_id);
-    let msg = ServerMessage::MatchStarted(MatchStarted {
-        match_id: active.match_id,
-        league: active.league,
-        your_side: 2,
-        opponent_nick: active.players[0].nickname,
-        initial_state: active.state,
-    });
+    let msg = match_started_frame(&active, 2, active.players[0].nickname);
+    drop(active);
     guard
         .locations
         .insert(session_id, SessionLocation::SpectatingMatch(match_id));

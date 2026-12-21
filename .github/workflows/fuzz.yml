@@ -10,6 +10,9 @@ on:
 
 permissions: {}
 
+env:
+  FUZZ_TOOLCHAIN: nightly-2026-12-20
+
 concurrency:
   group: fuzz-${{ github.ref }}
   cancel-in-progress: true
@@ -30,21 +33,22 @@ jobs:
           workspaces: |
             .
             fuzz
-      - name: install cargo-fuzz
+      - name: install fuzzing toolchain
         run: |
           set -euo pipefail
-          cargo install --locked cargo-fuzz --version 0.13.2
+          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          cargo "+$FUZZ_TOOLCHAIN" install --locked cargo-fuzz --version 0.13.2
       - name: Run every declared target
         run: |
           set -euo pipefail
           cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
-          cargo fuzz list > "$RUNNER_TEMP/targets"
+          cargo "+$FUZZ_TOOLCHAIN" fuzz list > "$RUNNER_TEMP/targets"
           test -s "$RUNNER_TEMP/targets"
           seconds=10
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             seconds=90
           fi
           while IFS= read -r target; do
-            cargo fuzz run "$target" -- -max_total_time="$seconds" -rss_limit_mb=1024
+            cargo "+$FUZZ_TOOLCHAIN" fuzz run "$target" -- -max_total_time="$seconds" -rss_limit_mb=1024
           done < "$RUNNER_TEMP/targets"
           git diff --exit-code -- fuzz/Cargo.lock

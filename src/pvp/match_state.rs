@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, KeyId, League, MAX_TEAM_SIZE, MatchEndReason, Nickname, SubmitTurnOrders,
-    TurnResolved,
+    BattleTeamSnapshot, KeyId, League, MAX_TEAM_SIZE, MatchEndReason, Nickname, RoomCode,
+    SubmitTurnOrders, TurnResolved,
 };
 use playdqmj1_core::sim::{
     ActionKind, BattleMode, BattlePrng, BattleRules, BattleState, Combatant, EventBuffer,
@@ -36,8 +36,10 @@ pub struct ActiveMatch {
     pub players: [PlayerSeat; 2],
     pub spectators: Vec<SessionId>,
     pub allow_spectators: bool,
+    pub room_code: Option<RoomCode>,
     pub state: BattleState,
     pub turn_started_at: Instant,
+    pub ending: Option<(u8, MatchEndReason)>,
     pending: [Option<SubmitTurnOrders>; 2],
     events: EventBuffer,
 }
@@ -77,8 +79,10 @@ impl ActiveMatch {
             players: [p0.0, p1.0],
             spectators: Vec::new(),
             allow_spectators,
+            room_code: None,
             state,
             turn_started_at: Instant::now(),
+            ending: None,
             pending: [None, None],
             events: EventBuffer::new(),
         }
@@ -103,7 +107,7 @@ impl ActiveMatch {
         let Some(side) = self.side_of(session_id) else {
             return Err(ServerError::NotInMatch);
         };
-        if orders.match_id != self.match_id {
+        if self.ending.is_some() || orders.match_id != self.match_id {
             return Err(ServerError::NotInMatch);
         }
         if orders.turn != self.state.turn {
@@ -155,6 +159,7 @@ impl ActiveMatch {
         self.pending = [None, None];
         self.turn_started_at = Instant::now();
         let finished = detect_match_end(&self.state);
+        self.ending = finished;
         Ok(Some(TurnOutcome {
             resolved: TurnResolved {
                 match_id: self.match_id,
@@ -163,6 +168,10 @@ impl ActiveMatch {
             },
             finished,
         }))
+    }
+
+    pub fn turn_deadline(&self, timeout: Duration) -> Instant {
+        self.turn_started_at + timeout
     }
 
     pub fn check_turn_timeout(&self, now: Instant, timeout: Duration) -> Option<u8> {

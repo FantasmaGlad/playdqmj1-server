@@ -1,8 +1,8 @@
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use playdqmj1_core::proto::sha256;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(super) type Result<T> = std::result::Result<T, Problem>;
@@ -83,7 +83,7 @@ impl Document {
     }
 
     pub fn new(bytes: Bytes) -> Result<Self> {
-        let digest = sha256(&bytes);
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let tag = hex128(*digest.first_chunk().ok_or(Problem::INTERNAL)?);
         let etag = HeaderValue::from_str(&format!("\"{tag}\"")).map_err(|_| Problem::INTERNAL)?;
         Ok(Self { bytes, etag })

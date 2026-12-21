@@ -7,7 +7,6 @@ use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -17,8 +16,6 @@ use crate::pvp::PvpHub;
 use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
 use crate::storage::writer::WriterTiming;
-
-const TURN_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 pub struct ServerInstance {
@@ -59,7 +56,7 @@ impl ServerInstance {
         let limiter = ws_state.limiter.clone();
         let api = crate::api::Api::new(&ws_state)?;
         let sweep_task =
-            spawn_turn_sweep(hub.clone(), ws_state.registry.clone(), shutdown_rx.clone());
+            spawn_turn_deadlines(hub.clone(), ws_state.registry.clone(), shutdown_rx.clone());
         let publish_task = api.publish(shutdown_rx.clone());
         let app = Router::new()
             .route("/ws", get(ws_upgrade))
@@ -135,19 +132,17 @@ fn spawn_http_server(
     })
 }
 
-fn spawn_turn_sweep(
+fn spawn_turn_deadlines(
     hub: PvpHub,
     registry: SessionRegistry,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(TURN_SWEEP_INTERVAL);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
-                _ = ticker.tick() => {
+                () = hub.wait_for_turn_deadline() => {
                     let deliveries = hub.expire_timed_out_turns(Instant::now()).await;
                     if !deliveries.is_empty() {
                         registry.dispatch(&deliveries);
