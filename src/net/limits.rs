@@ -1,0 +1,152 @@
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use playdqmj1_core::proto::KeyId;
+
+#[derive(Debug)]
+struct LimiterInner {
+    total: usize,
+    per_ip: BTreeMap<IpAddr, usize>,
+    per_key: BTreeMap<KeyId, usize>,
+    max_total: usize,
+    max_per_ip: usize,
+    max_per_key: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionLimiter {
+    inner: Arc<Mutex<LimiterInner>>,
+}
+
+impl ConnectionLimiter {
+    pub fn new(max_total: usize, max_per_ip: usize, max_per_key: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LimiterInner {
+                total: 0,
+                per_ip: BTreeMap::new(),
+                per_key: BTreeMap::new(),
+                max_total,
+                max_per_ip,
+                max_per_key,
+            })),
+        }
+    }
+
+    pub fn try_acquire_ip(&self, ip: IpAddr) -> Option<IpLease> {
+        let mut guard = self.inner.lock().ok()?;
+        let current_ip = guard.per_ip.get(&ip).copied().unwrap_or(0);
+        if guard.total >= guard.max_total || current_ip >= guard.max_per_ip {
+            return None;
+        }
+        guard.total += 1;
+        guard.per_ip.insert(ip, current_ip + 1);
+        Some(IpLease {
+            limiter: Arc::clone(&self.inner),
+            ip,
+        })
+    }
+
+    pub fn try_acquire_key(&self, key_id: KeyId) -> Option<KeyLease> {
+        let mut guard = self.inner.lock().ok()?;
+        let current = guard.per_key.get(&key_id).copied().unwrap_or(0);
+        if current >= guard.max_per_key {
+            return None;
+        }
+        guard.per_key.insert(key_id, current + 1);
+        Some(KeyLease {
+            limiter: Arc::clone(&self.inner),
+            key_id,
+        })
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.total)
+    }
+
+    pub fn active_for_key(&self, key_id: KeyId) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.per_key.get(&key_id).copied())
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug)]
+pub struct IpLease {
+    limiter: Arc<Mutex<LimiterInner>>,
+    ip: IpAddr,
+}
+
+impl Drop for IpLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.limiter.lock() {
+            guard.total = guard.total.saturating_sub(1);
+            if let Some(count) = guard.per_ip.get_mut(&self.ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.per_ip.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct KeyLease {
+    limiter: Arc<Mutex<LimiterInner>>,
+    key_id: KeyId,
+}
+
+impl Drop for KeyLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.limiter.lock()
+            && let Some(count) = guard.per_key.get_mut(&self.key_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.per_key.remove(&self.key_id);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FrameRateLimiter {
+    tokens_millis: u64,
+    burst_millis: u64,
+    rate_per_sec: u64,
+    last_refill: Instant,
+}
+
+impl FrameRateLimiter {
+    pub fn new(rate_per_sec: u32, burst: u32) -> Self {
+        let burst_millis = u64::from(burst).saturating_mul(1_000);
+        Self {
+            tokens_millis: burst_millis,
+            burst_millis,
+            rate_per_sec: u64::from(rate_per_sec),
+            last_refill: Instant::now(),
+        }
+    }
+
+    pub fn allow(&mut self, now: Instant) -> bool {
+        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.last_refill).as_millis())
+            .unwrap_or(u64::MAX);
+        if elapsed_ms > 0 {
+            let added = elapsed_ms.saturating_mul(self.rate_per_sec);
+            self.tokens_millis = self
+                .tokens_millis
+                .saturating_add(added)
+                .min(self.burst_millis);
+            self.last_refill = now;
+        }
+        if self.tokens_millis < 1_000 {
+            return false;
+        }
+        self.tokens_millis -= 1_000;
+        true
+    }
+}
