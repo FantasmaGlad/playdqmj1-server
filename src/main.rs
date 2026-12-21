@@ -1,0 +1,60 @@
+use std::process::ExitCode;
+
+use playdqmj1_server::{LoadedRules, ServerConfig, ServerError, ServerInstance};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_logging();
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "server exited with error");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .try_init();
+}
+
+async fn run() -> Result<(), ServerError> {
+    let config = ServerConfig::from_env_and_args(std::env::args().skip(1))?;
+    let rules = match &config.data_dir {
+        Some(dir) => LoadedRules::from_dir(dir)?,
+        None => {
+            return Err(ServerError::Config(
+                "missing --data-dir or PLAYDQMJ1_DATA_DIR for battle tables".to_string(),
+            ));
+        }
+    };
+    let bind = config.bind_addr;
+    let instance = ServerInstance::start(config, rules).await?;
+    tracing::info!(addr = %instance.local_addr(), configured = %bind, "playdqmj1-server listening");
+    wait_shutdown_signal().await;
+    tracing::info!("shutdown signal received");
+    instance.shutdown().await
+}
+
+#[cfg(unix)]
+async fn wait_shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}

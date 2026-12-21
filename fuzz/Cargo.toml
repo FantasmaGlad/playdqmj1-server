@@ -1,0 +1,20 @@
+[package]
+name = "playdqmj1-server-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+playdqmj1-server = { path = ".." }
+
+[[bin]]
+name = "server_frame"
+path = "fuzz_targets/server_frame.rs"
+test = false
+doc = false
+bench = false
