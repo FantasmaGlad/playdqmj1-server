@@ -1,16 +1,17 @@
+mod idle;
 mod results;
 pub mod schema;
 mod snapshots;
 pub mod writer;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use playdqmj1_core::proto::{KeyId, League, MatchEndReason, PUBLIC_KEY_LEN, SignatureAlgorithm};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::StorageLocation;
 use crate::error::ServerError;
@@ -20,6 +21,8 @@ use crate::pvp::rating::{INITIAL_RATING, RatingOutcome};
 pub struct LeaderboardEntry {
     pub key_id: KeyId,
     pub nickname: String,
+    pub public_id: [u8; 16],
+    pub winning_species: Vec<u16>,
     pub rating: i32,
     pub wins: u32,
     pub losses: u32,
@@ -29,11 +32,14 @@ pub struct LeaderboardEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeagueLeaderboard {
     pub entries: Vec<LeaderboardEntry>,
-    pub etag: String,
+    pub ranked_players: u64,
+    pub ranked_matches: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeaderboardSnapshots {
+    pub generation: u64,
+    pub updated_at_s: u64,
     pub vanilla: LeagueLeaderboard,
     pub untested: LeagueLeaderboard,
 }
@@ -65,13 +71,18 @@ pub struct MatchRecord {
     pub winner_side: u8,
     pub end_reason: MatchEndReason,
     pub turns: u16,
+    pub winning_species: [Option<u16>; 3],
     pub finished_at_s: u64,
 }
 
 #[derive(Debug)]
 pub enum StorageCommand {
     UpsertPlayer(PlayerUpsert),
-    RecordMatch(MatchRecord, oneshot::Sender<RatingOutcome>),
+    RecordMatch {
+        record: MatchRecord,
+        reply: oneshot::Sender<RatingOutcome>,
+        confirmed: Option<RatingOutcome>,
+    },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -82,7 +93,9 @@ type Ratings = Arc<Mutex<BTreeMap<(u8, KeyId), i32>>>;
 pub struct StorageHandle {
     pub(crate) tx: mpsc::Sender<StorageCommand>,
     pub(crate) snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
+    pub(crate) generations: watch::Receiver<u64>,
     pub(crate) ratings: Ratings,
+    health: Arc<Health>,
     pub(crate) initial_next_match_id: u64,
     pub(crate) join_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
@@ -91,10 +104,10 @@ impl StorageHandle {
     pub fn spawn(
         location: &StorageLocation,
         max_page_count: u32,
-        batch_interval: Duration,
+        timing: writer::WriterTiming,
         queue_capacity: usize,
     ) -> Result<Self, ServerError> {
-        writer::spawn_writer(location, max_page_count, batch_interval, queue_capacity)
+        writer::spawn_writer(location, max_page_count, timing, queue_capacity)
     }
 
     pub const fn initial_next_match_id(&self) -> u64 {
@@ -104,7 +117,7 @@ impl StorageHandle {
     pub fn try_upsert_player(&self, record: PlayerUpsert) -> Result<(), ServerError> {
         self.tx
             .try_send(StorageCommand::UpsertPlayer(record))
-            .map_err(|e| map_send_err(&e))
+            .map_err(|e| self.health.send_error(&e))
     }
 
     pub fn try_record_match(
@@ -113,8 +126,12 @@ impl StorageHandle {
     ) -> Result<oneshot::Receiver<RatingOutcome>, ServerError> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .try_send(StorageCommand::RecordMatch(record, tx))
-            .map_err(|e| map_send_err(&e))?;
+            .try_send(StorageCommand::RecordMatch {
+                record,
+                reply: tx,
+                confirmed: None,
+            })
+            .map_err(|e| self.health.send_error(&e))?;
         Ok(rx)
     }
 
@@ -148,8 +165,24 @@ impl StorageHandle {
         Ok(())
     }
 
+    pub fn is_stale(&self) -> bool {
+        self.tx.is_closed() || self.health.is_stale()
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
+    pub fn error_count(&self) -> u64 {
+        self.health.error_count()
+    }
+
     pub fn snapshots(&self) -> Arc<LeaderboardSnapshots> {
         self.snapshots.load_full()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.generations.clone()
     }
 
     pub fn rating_for(&self, league: League, key_id: KeyId) -> i32 {
@@ -161,9 +194,106 @@ impl StorageHandle {
     }
 }
 
-fn map_send_err(err: &mpsc::error::TrySendError<StorageCommand>) -> ServerError {
-    match err {
-        mpsc::error::TrySendError::Full(_) => ServerError::StorageQueueFull,
-        mpsc::error::TrySendError::Closed(_) => ServerError::StorageClosed,
+#[derive(Default, Debug)]
+struct Health {
+    errors: AtomicU64,
+    recovered: AtomicU64,
+}
+
+impl Health {
+    fn fail(&self) {
+        self.errors.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Acquire)
+    }
+
+    fn is_stale(&self) -> bool {
+        self.recovered.load(Ordering::Acquire) != self.error_count()
+    }
+
+    fn refreshed(&self, before: u64) {
+        self.recovered.store(before, Ordering::Release);
+    }
+
+    fn send_error(&self, err: &mpsc::error::TrySendError<StorageCommand>) -> ServerError {
+        self.fail();
+        match err {
+            mpsc::error::TrySendError::Full(_) => ServerError::StorageQueueFull,
+            mpsc::error::TrySendError::Closed(_) => ServerError::StorageClosed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn spawn_saturable(recovery: Duration) -> Result<StorageHandle, ServerError> {
+        let timing = writer::WriterTiming {
+            batch: Duration::from_millis(10),
+            recovery,
+        };
+        StorageHandle::spawn(&StorageLocation::InMemory, 4096, timing, 1)
+    }
+
+    fn player() -> PlayerUpsert {
+        let public_key = [1u8; PUBLIC_KEY_LEN];
+        let alg = SignatureAlgorithm::Ed25519;
+        PlayerUpsert {
+            key_id: KeyId::derive(alg, &public_key),
+            public_key,
+            alg,
+            nickname: "Test".into(),
+            seen_at_s: 100,
+        }
+    }
+
+    fn saturate(store: &StorageHandle) -> Result<mpsc::Permit<'_, StorageCommand>, ServerError> {
+        let permit = store
+            .tx
+            .try_reserve()
+            .map_err(|_| ServerError::StorageClosed)?;
+        assert_eq!(store.queue_depth(), 1);
+        assert!(matches!(
+            store.try_upsert_player(player()),
+            Err(ServerError::StorageQueueFull)
+        ));
+        assert_eq!(store.error_count(), 1);
+        assert!(store.is_stale());
+        Ok(permit)
+    }
+
+    #[tokio::test]
+    async fn queue_saturation_marks_snapshots_stale_until_recovery() -> Result<(), ServerError> {
+        let store = spawn_saturable(Duration::from_secs(3_600))?;
+        let old = store.snapshots();
+        drop(saturate(&store)?);
+        assert_eq!(old, store.snapshots());
+        store.try_upsert_player(player())?;
+        store.flush().await?;
+        assert_eq!(store.error_count(), 1);
+        assert!(!store.is_stale());
+        assert_ne!(old.generation, store.snapshots().generation);
+        store.shutdown().await?;
+        assert!(store.is_stale());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_writer_recovers_without_new_writes() -> Result<(), ServerError> {
+        let store = spawn_saturable(Duration::from_millis(20))?;
+        let mut generations = store.subscribe();
+        let old = store.snapshots().generation;
+        drop(saturate(&store)?);
+        let published = tokio::time::timeout(Duration::from_secs(5), generations.changed()).await;
+        assert!(published.is_ok_and(|changed| changed.is_ok()));
+        assert!(!store.is_stale());
+        assert_eq!(store.error_count(), 1);
+        assert_ne!(old, store.snapshots().generation);
+        store.shutdown().await
     }
 }

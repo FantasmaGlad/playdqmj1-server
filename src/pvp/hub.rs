@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,7 @@ pub(crate) enum SessionLocation {
 
 #[derive(Debug)]
 pub(crate) struct HubInner {
+    match_count: Arc<AtomicUsize>,
     next_session_id: SessionId,
     next_match_id: u64,
     max_rooms: usize,
@@ -63,6 +65,7 @@ pub(crate) struct HubInner {
 
 #[derive(Debug, Clone)]
 pub struct PvpHub {
+    match_count: Arc<AtomicUsize>,
     inner: Arc<Mutex<HubInner>>,
     rules: Arc<LoadedRules>,
     storage: StorageHandle,
@@ -78,7 +81,9 @@ impl PvpHub {
         turn_timeout: Duration,
     ) -> Self {
         let next_match_id = storage.initial_next_match_id();
+        let match_count = Arc::new(AtomicUsize::new(0));
         let inner = HubInner {
+            match_count: Arc::clone(&match_count),
             next_session_id: 1,
             next_match_id,
             max_rooms,
@@ -93,6 +98,7 @@ impl PvpHub {
             locations: BTreeMap::new(),
         };
         Self {
+            match_count,
             inner: Arc::new(Mutex::new(inner)),
             rules,
             storage,
@@ -110,6 +116,10 @@ impl PvpHub {
         let mut guard = self.inner.lock().map_err(|_| ServerError::LockPoisoned)?;
         guard.locations.insert(session_id, SessionLocation::Idle);
         Ok(())
+    }
+
+    pub fn active_match_count(&self) -> usize {
+        self.match_count.load(Ordering::Relaxed)
     }
 
     pub fn active_location_count(&self) -> usize {
@@ -583,5 +593,8 @@ fn start_match_locked(guard: &mut HubInner, spec: MatchStartSpec<'_>) -> Vec<Del
         guard.room_to_match.insert(code, match_id);
     }
     guard.matches.insert(match_id, active);
+    guard
+        .match_count
+        .store(guard.matches.len(), Ordering::Relaxed);
     deliveries
 }

@@ -22,6 +22,7 @@ pub const DEFAULT_MAX_FRAMES_PER_SEC: u32 = 30;
 pub const DEFAULT_FRAME_BURST: u32 = 60;
 pub const DEFAULT_DB_MAX_PAGE_COUNT: u32 = 65_536;
 pub const DEFAULT_DB_BATCH_MS: u64 = 50;
+pub const DEFAULT_DB_RECOVERY_MS: u64 = 1_000;
 pub const DEFAULT_DB_QUEUE_CAPACITY: usize = 4_096;
 pub const DEFAULT_OUTBOUND_QUEUE: usize = 64;
 
@@ -52,6 +53,7 @@ pub struct ServerConfig {
     pub frame_burst: u32,
     pub db_max_page_count: u32,
     pub db_batch_ms: u64,
+    pub db_recovery_ms: u64,
     pub db_queue_capacity: usize,
     pub outbound_queue_capacity: usize,
 }
@@ -81,6 +83,7 @@ impl Default for ServerConfig {
             frame_burst: DEFAULT_FRAME_BURST,
             db_max_page_count: DEFAULT_DB_MAX_PAGE_COUNT,
             db_batch_ms: DEFAULT_DB_BATCH_MS,
+            db_recovery_ms: DEFAULT_DB_RECOVERY_MS,
             db_queue_capacity: DEFAULT_DB_QUEUE_CAPACITY,
             outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE,
         }
@@ -104,6 +107,7 @@ impl ServerConfig {
             || self.turn_timeout_secs == 0
             || self.send_timeout_secs == 0
             || self.db_batch_ms == 0
+            || self.db_recovery_ms == 0
         {
             return Err(ServerError::Config(
                 "timeout and batch intervals must be positive".to_string(),

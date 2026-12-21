@@ -250,6 +250,8 @@ async fn vanilla_matchmaking_resolves_knockout_and_updates_isolated_leaderboard(
     assert_eq!(snaps.untested.entries.len(), 0);
     assert_eq!(snaps.vanilla.entries[0].key_id, key0);
     assert_eq!(snaps.vanilla.entries[1].key_id, key1);
+    assert_eq!(snaps.vanilla.entries[0].winning_species, [1]);
+    assert_eq!(snaps.vanilla.entries[1].winning_species.len(), 0);
     server.shutdown().await?;
     Ok(())
 }
@@ -649,6 +651,8 @@ async fn failed_sqlite_match_never_announces_uncommitted_points()
         start_matched_pair(server.local_addr(), ([1; 32], [2; 32]), (team, team)).await?;
     server.storage().flush().await?;
     let db = rusqlite::Connection::open(&path)?;
+    assert_eq!(server.hub().active_match_count(), 1);
+    let before = server.storage().snapshots();
     db.execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON matches BEGIN SELECT RAISE(ABORT,'write rejected'); END;")?;
     send_client(&mut a, &ClientMessage::Forfeit { match_id: id }).await?;
     for ws in [&mut a, &mut b] {
@@ -672,6 +676,10 @@ async fn failed_sqlite_match_never_announces_uncommitted_points()
         0
     );
     assert_eq!(server.storage().snapshots().vanilla.entries.len(), 0);
+    assert_eq!(server.hub().active_match_count(), 0);
+    assert_eq!(before, server.storage().snapshots());
+    assert!(server.storage().is_stale());
+    assert_eq!(server.storage().error_count(), 1);
     drop((a, b, db));
     server.shutdown().await?;
     std::fs::remove_file(path)?;

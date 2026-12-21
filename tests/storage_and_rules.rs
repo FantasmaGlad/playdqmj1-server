@@ -8,6 +8,7 @@ use playdqmj1_core::proto::{
 };
 use playdqmj1_server::auth::AuthChallenge;
 use playdqmj1_server::pvp::INITIAL_RATING;
+use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
 use playdqmj1_server::{LoadedRules, ServerConfig, StorageLocation};
 
@@ -36,6 +37,13 @@ fn monster(hp: u16, atk: u16, def: u16, agi: u16) -> TeamMonster {
         resistances: [1; 20],
         evasion_tier: 0,
         crit_denom: 32,
+    }
+}
+
+fn timing(batch_ms: u64) -> WriterTiming {
+    WriterTiming {
+        batch: Duration::from_millis(batch_ms),
+        recovery: Duration::from_secs(1),
     }
 }
 
@@ -86,7 +94,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = temp_dir_path("top500");
     let db = StorageLocation::File(dir.join("board.sqlite3"));
-    let storage = StorageHandle::spawn(&db, 4_096, Duration::from_millis(10), 4_096)?;
+    let storage = StorageHandle::spawn(&db, 4_096, timing(10), 4_096)?;
 
     for i in 1u32..=510 {
         let (key_id, pubkey) = key_for(i);
@@ -109,6 +117,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 2,
+            winning_species: [Some(1), None, None],
             finished_at_s: 1_750_000_000 + mid,
         })?;
         drop(receipt);
@@ -116,6 +125,8 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     storage.flush().await?;
     let snaps = storage.snapshots();
     assert_eq!(snaps.vanilla.entries.len(), 500);
+    assert_eq!(snaps.vanilla.ranked_players, 506);
+    assert_eq!(snaps.vanilla.ranked_matches, 505);
 
     let (k510, _) = key_for(510);
     let rating_510 = storage.rating_for(League::Vanilla, k510);
@@ -130,6 +141,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 2,
+            winning_species: [Some(1), None, None],
             finished_at_s: 1_750_000_000 + match_id,
         })
     };
@@ -160,7 +172,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
     let (k_good, pk_good) = key_for(3);
 
     {
-        let storage = StorageHandle::spawn(&db, 4_096, Duration::from_millis(10), 256)?;
+        let storage = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
         assert_eq!(storage.initial_next_match_id(), 1);
         for (key_id, public_key, nick) in [(k0, pk0, "A"), (k1, pk1, "B")] {
             storage.try_upsert_player(PlayerUpsert {
@@ -179,6 +191,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
+            winning_species: [Some(1), None, None],
             finished_at_s: 101,
         })?;
         let receipt = storage.try_record_match(MatchRecord {
@@ -189,6 +202,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
+            winning_species: [Some(1), None, None],
             finished_at_s: 102,
         })?;
         storage.try_upsert_player(PlayerUpsert {
@@ -204,7 +218,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
         storage.shutdown().await?;
     }
 
-    let reopened = StorageHandle::spawn(&db, 4_096, Duration::from_millis(10), 256)?;
+    let reopened = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
     assert_eq!(reopened.initial_next_match_id(), 2);
     assert!(reopened.rating_for(League::Vanilla, k0) > INITIAL_RATING);
     reopened.shutdown().await?;
@@ -225,12 +239,7 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
 {
     let dir = temp_dir_path("prune");
     let path = dir.join("bounded.sqlite3");
-    let storage = StorageHandle::spawn(
-        &StorageLocation::File(path.clone()),
-        64,
-        Duration::from_millis(5),
-        4_096,
-    )?;
+    let storage = StorageHandle::spawn(&StorageLocation::File(path.clone()), 64, timing(5), 4_096)?;
     for i in 1u32..=1_200 {
         let (key_id, public_key) = key_for(i);
         storage.try_upsert_player(PlayerUpsert {
@@ -270,6 +279,7 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
+        winning_species: [Some(1), None, None],
         finished_at_s: now_s,
     })?;
     storage.flush().await?;
@@ -338,5 +348,69 @@ fn config_validation_and_auth_challenge_boundaries() -> Result<(), Box<dyn std::
     let mut bad_pow = valid_auth;
     bad_pow.pow_nonce = bad_pow.pow_nonce.wrapping_add(1);
     assert!(challenge.verify_response(1_010, &bad_pow).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir_path("public");
+    let path = dir.join("board.sqlite3");
+    let location = StorageLocation::File(path.clone());
+    let open = || StorageHandle::spawn(&location, 4096, timing(5), 64);
+    let store = open()?;
+    for i in [1, 2] {
+        let (key_id, public_key) = key_for(i);
+        store.try_upsert_player(PlayerUpsert {
+            key_id,
+            public_key,
+            alg: SignatureAlgorithm::Ed25519,
+            nickname: "Same".into(),
+            seen_at_s: 100,
+        })?;
+    }
+    let first = key_for(1).0;
+    let second = key_for(2).0;
+    let record = |id, league, winner_side, winning_species| {
+        store.try_record_match(MatchRecord {
+            match_id: id,
+            league,
+            p0_key_id: first,
+            p1_key_id: second,
+            winner_side,
+            winning_species,
+            end_reason: MatchEndReason::Knockout,
+            turns: 1,
+            finished_at_s: id,
+        })
+    };
+    let full = [Some(2), Some(9), Some(9)];
+    record(1, League::Vanilla, 0, full)?.await?;
+    let initial = store.snapshots();
+    let public_id = initial.vanilla.entries[0].public_id;
+    assert_eq!(initial.vanilla.entries[0].winning_species, [2, 9, 9]);
+    record(2, League::Vanilla, 0, [Some(8), None, None])?.await?;
+    record(3, League::Vanilla, 1, full)?.await?;
+    record(4, League::Vanilla, 2, [None; 3])?.await?;
+    record(5, League::Untested, 0, [Some(0), Some(65535), None])?.await?;
+    let current = store.snapshots();
+    let v = &current.vanilla;
+    assert_eq!((v.ranked_players, v.ranked_matches), (2, 4));
+    assert_eq!(v.entries[0].public_id, public_id);
+    assert_eq!(v.entries[0].winning_species, [8]);
+    assert_eq!(v.entries[1].winning_species, [2, 9, 9]);
+    assert_eq!(v.entries[0].draws, 1);
+    assert_eq!(current.untested.ranked_matches, 1);
+    assert_ne!(current.untested.entries[0].public_id, public_id);
+    assert_eq!(current.untested.entries[0].winning_species, [0, 65535]);
+    store.shutdown().await?;
+    let db = rusqlite::Connection::open(path)?;
+    db.execute("DELETE FROM matches", [])?;
+    drop(db);
+    let reopened = open()?;
+    assert_eq!(reopened.snapshots().vanilla, current.vanilla);
+    assert_eq!(reopened.snapshots().untested, current.untested);
+    reopened.shutdown().await?;
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

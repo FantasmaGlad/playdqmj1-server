@@ -50,6 +50,9 @@ impl PvpHub {
         let Some(active) = guard.matches.remove(&match_id) else {
             return Vec::new();
         };
+        guard
+            .match_count
+            .store(guard.matches.len(), std::sync::atomic::Ordering::Relaxed);
         guard.room_to_match.retain(|_, &mut mid| mid != match_id);
         let mut delivery = Delivery::broadcast(
             active.all_recipients(),
@@ -70,12 +73,13 @@ impl PvpHub {
                 winner_side,
                 end_reason: reason,
                 turns: active.state.turn,
+                winning_species: active.winning_species(winner_side),
                 finished_at_s: unix_timestamp_secs(),
             });
             match result {
                 Ok(rx) => delivery.rating = Some(rx),
                 Err(err) => {
-                    tracing::error!(match_id, error=%err,"failed to enqueue match record");
+                    tracing::error!(match_id, error = %err, "failed to enqueue match record");
                     release_players(guard, &delivery.recipients);
                     let error = delivery.failed_rating();
                     return vec![delivery, error];

@@ -16,6 +16,7 @@ use crate::net::ws::{SessionRegistry, WsState, ws_upgrade};
 use crate::pvp::PvpHub;
 use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
+use crate::storage::writer::WriterTiming;
 
 const TURN_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -37,7 +38,10 @@ impl ServerInstance {
         let storage = StorageHandle::spawn(
             &config.storage,
             config.db_max_page_count,
-            Duration::from_millis(config.db_batch_ms),
+            WriterTiming {
+                batch: Duration::from_millis(config.db_batch_ms),
+                recovery: Duration::from_millis(config.db_recovery_ms),
+            },
             config.db_queue_capacity,
         )?;
         let hub = PvpHub::new(
