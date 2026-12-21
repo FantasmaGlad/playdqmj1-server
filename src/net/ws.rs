@@ -146,23 +146,13 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
         return;
     };
     let evict = Arc::new(Notify::new());
-    let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(state.outbound_queue_capacity);
+    let (out_tx, out_rx) = mpsc::channel::<Bytes>(state.outbound_queue_capacity);
     state
         .registry
         .insert(ident.session_id, out_tx, Arc::clone(&evict));
 
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    let writer_evict = Arc::clone(&evict);
-    let send_timeout = state.send_timeout;
-    let mut writer_task = tokio::spawn(async move {
-        while let Some(payload) = out_rx.recv().await {
-            let send_res = timeout(send_timeout, ws_tx.send(Message::Binary(payload))).await;
-            if !matches!(send_res, Ok(Ok(()))) {
-                writer_evict.notify_one();
-                break;
-            }
-        }
-    });
+    let (ws_tx, mut ws_rx) = socket.split();
+    let mut writer_task = spawn_writer(ws_tx, out_rx, state.send_timeout, Arc::clone(&evict));
 
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
@@ -179,6 +169,23 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     } else {
         writer_task.abort();
     }
+}
+
+fn spawn_writer(
+    mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut out_rx: mpsc::Receiver<Bytes>,
+    send_timeout: Duration,
+    evict: Arc<Notify>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(payload) = out_rx.recv().await {
+            let send_res = timeout(send_timeout, ws_tx.send(Message::Binary(payload))).await;
+            if !matches!(send_res, Ok(Ok(()))) {
+                evict.notify_one();
+                break;
+            }
+        }
+    })
 }
 
 async fn read_client_loop(

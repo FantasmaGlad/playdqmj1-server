@@ -1,0 +1,164 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use playdqmj1_core::proto::{
+    BattleTeamSnapshot, ClientMessage, KeyId, League, MatchEndReason, Nickname, RoomCreate,
+    RoomJoin, RoomRole, ServerMessage, SignatureAlgorithm, TeamMonster,
+};
+
+use super::deadlines::{Deadlines, TurnDeadline};
+use super::{Delivery, PvpHub, SessionIdentity, lock};
+use crate::config::StorageLocation;
+use crate::rules::LoadedRules;
+use crate::storage::StorageHandle;
+use crate::storage::writer::WriterTiming;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn hub(turn_timeout: Duration) -> Result<PvpHub, Box<dyn std::error::Error>> {
+    let timing = WriterTiming {
+        batch: Duration::from_millis(5),
+        recovery: Duration::from_millis(5),
+    };
+    let storage = StorageHandle::spawn(&StorageLocation::InMemory, 4096, timing, 16)?;
+    Ok(PvpHub::new(
+        Arc::new(LoadedRules::synthetic()?),
+        storage,
+        8,
+        8,
+        4,
+        turn_timeout,
+    ))
+}
+
+fn identity(hub: &PvpHub, seed: u8) -> Result<SessionIdentity, Box<dyn std::error::Error>> {
+    let session_id = hub.allocate_session_id()?;
+    hub.register_session(session_id)?;
+    Ok(SessionIdentity {
+        session_id,
+        key_id: KeyId::derive(SignatureAlgorithm::Ed25519, &[seed; 32]),
+        nickname: Nickname::from_str_checked("Tester")?,
+    })
+}
+
+fn team() -> Result<BattleTeamSnapshot, Box<dyn std::error::Error>> {
+    Ok(BattleTeamSnapshot::new(&[TeamMonster {
+        species_id: 1,
+        level: 20,
+        max_hp: 500,
+        max_mp: 30,
+        attack: 50,
+        defense: 50,
+        agility: 50,
+        wisdom: 50,
+        resistances: [1; 20],
+        evasion_tier: 0,
+        crit_denom: 32,
+    }])?)
+}
+
+async fn private_match(
+    hub: &PvpHub,
+) -> Result<(SessionIdentity, SessionIdentity, u64), Box<dyn std::error::Error>> {
+    let (host, guest) = (identity(hub, 1)?, identity(hub, 2)?);
+    let create = ClientMessage::RoomCreate(RoomCreate {
+        league: League::Untested,
+        allow_spectators: false,
+        team: team()?,
+    });
+    let [created] = hub
+        .handle_client_message(host, &create)
+        .await
+        .try_into()
+        .map_err(|_| "one reply")?;
+    let ServerMessage::RoomCreated(room) = created.message else {
+        return Err("expected RoomCreated".into());
+    };
+    let join = ClientMessage::RoomJoin(RoomJoin {
+        code: room.code,
+        role: RoomRole::Player,
+        team: Some(team()?),
+    });
+    let started = hub.handle_client_message(guest, &join).await;
+    let Some(ServerMessage::MatchStarted(start)) = started.first().map(|d| &d.message) else {
+        return Err("expected MatchStarted".into());
+    };
+    Ok((host, guest, start.match_id))
+}
+
+fn ended(deliveries: &[Delivery]) -> Option<(u8, MatchEndReason)> {
+    deliveries
+        .iter()
+        .find_map(|delivery| match delivery.message {
+            ServerMessage::MatchEnded(end) => Some((end.winner_side, end.reason)),
+            _ => None,
+        })
+}
+
+#[tokio::test]
+async fn a_pending_ending_wins_over_a_later_disconnect() -> TestResult {
+    let hub = hub(Duration::from_secs(45))?;
+    let (host, _, match_id) = private_match(&hub).await?;
+    let shared = lock(&hub.lobby)?
+        .matches
+        .get(&match_id)
+        .cloned()
+        .ok_or("match")?;
+    lock(&shared)?.ending = Some((0, MatchEndReason::Knockout));
+    let deliveries = hub.handle_disconnect(host.session_id).await;
+    assert_eq!(ended(&deliveries), Some((0, MatchEndReason::Knockout)));
+    assert_eq!(hub.active_match_count(), 0);
+    assert!(hub.handle_disconnect(host.session_id).await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stale_turn_deadline_leaves_the_match_running() -> TestResult {
+    let hub = hub(Duration::ZERO)?;
+    let (_, _, match_id) = private_match(&hub).await?;
+    let shared = lock(&hub.lobby)?
+        .matches
+        .get(&match_id)
+        .cloned()
+        .ok_or("match")?;
+    lock(&shared)?.state.turn = 1;
+    assert!(hub.expire_timed_out_turns(Instant::now()).await.is_empty());
+    assert_eq!(hub.active_match_count(), 1);
+    let deadline = lock(&shared)?.turn_deadline(Duration::ZERO);
+    hub.deadlines.schedule(TurnDeadline {
+        at: deadline,
+        match_id,
+        turn: 1,
+    })?;
+    let deliveries = hub.expire_timed_out_turns(Instant::now()).await;
+    assert_eq!(ended(&deliveries), Some((2, MatchEndReason::Timeout)));
+    assert_eq!(hub.active_match_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deadlines_are_taken_in_order_and_wake_the_waiter() -> TestResult {
+    let deadlines = Arc::new(Deadlines::default());
+    let now = Instant::now();
+    let waiter = tokio::spawn({
+        let deadlines = Arc::clone(&deadlines);
+        async move { deadlines.wait().await }
+    });
+    let later = TurnDeadline {
+        at: now + Duration::from_secs(60),
+        match_id: 1,
+        turn: 0,
+    };
+    let sooner = TurnDeadline {
+        at: now,
+        match_id: 2,
+        turn: 3,
+    };
+    deadlines.schedule(later)?;
+    tokio::time::timeout(Duration::from_secs(1), waiter).await??;
+    deadlines.schedule(sooner)?;
+    assert_eq!(deadlines.take_due(now)?, vec![sooner]);
+    assert_eq!(deadlines.take_due(now)?, Vec::new());
+    assert_eq!(deadlines.take_due(later.at)?, vec![later]);
+    Ok(())
+}

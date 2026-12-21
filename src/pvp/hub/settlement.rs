@@ -3,9 +3,10 @@ use playdqmj1_core::proto::{
 };
 use tokio::sync::oneshot;
 
-use super::{HubInner, PvpHub, SessionId, SessionLocation};
+use super::{Lobby, PvpHub, SessionId, lock};
 use crate::auth::unix_timestamp_secs;
 use crate::pvp::RatingOutcome;
+use crate::pvp::match_state::ActiveMatch;
 use crate::storage::MatchRecord;
 
 #[derive(Debug)]
@@ -40,21 +41,26 @@ impl Delivery {
 }
 
 impl PvpHub {
-    pub(super) fn conclude_match_locked(
+    pub(super) fn conclude(
         &self,
-        guard: &mut HubInner,
+        lobby: &mut Lobby,
         match_id: u64,
-        winner_side: u8,
-        reason: MatchEndReason,
+        decide: impl FnOnce(&ActiveMatch) -> Option<(u8, MatchEndReason)>,
     ) -> Vec<Delivery> {
-        let Some(active) = guard.matches.remove(&match_id) else {
+        let Some(shared) = lobby.matches.get(&match_id).cloned() else {
             return Vec::new();
         };
-        guard
-            .match_count
-            .store(guard.matches.len(), std::sync::atomic::Ordering::Relaxed);
-        guard.room_to_match.retain(|_, &mut mid| mid != match_id);
-        let mut delivery = Delivery::broadcast(
+        let Ok(active) = lock(&shared) else {
+            return Vec::new();
+        };
+        let Some((winner_side, reason)) = active.ending.or_else(|| decide(&active)) else {
+            return Vec::new();
+        };
+        lobby.matches.remove(&match_id);
+        if let Some(code) = active.room_code {
+            lobby.room_to_match.remove(&code);
+        }
+        let delivery = Delivery::broadcast(
             active.all_recipients(),
             ServerMessage::MatchEnded(MatchEnded {
                 match_id,
@@ -65,30 +71,43 @@ impl PvpHub {
             }),
         );
         if active.ranked {
-            let result = self.storage.try_record_match(MatchRecord {
-                match_id,
-                league: active.league,
-                p0_key_id: active.players[0].key_id,
-                p1_key_id: active.players[1].key_id,
-                winner_side,
-                end_reason: reason,
-                turns: active.state.turn,
-                winning_species: active.winning_species(winner_side),
-                finished_at_s: unix_timestamp_secs(),
-            });
-            match result {
-                Ok(rx) => delivery.rating = Some(rx),
-                Err(err) => {
-                    tracing::error!(match_id, error = %err, "failed to enqueue match record");
-                    release_players(guard, &delivery.recipients);
-                    let error = delivery.failed_rating();
-                    return vec![delivery, error];
-                }
-            }
-        } else {
-            release_players(guard, &delivery.recipients);
+            return self.record_ranked(lobby, &active, delivery, winner_side, reason);
         }
+        lobby.release(&delivery.recipients);
         vec![delivery]
+    }
+
+    fn record_ranked(
+        &self,
+        lobby: &mut Lobby,
+        active: &ActiveMatch,
+        mut delivery: Delivery,
+        winner_side: u8,
+        reason: MatchEndReason,
+    ) -> Vec<Delivery> {
+        let result = self.storage.try_record_match(MatchRecord {
+            match_id: active.match_id,
+            league: active.league,
+            p0_key_id: active.players[0].key_id,
+            p1_key_id: active.players[1].key_id,
+            winner_side,
+            end_reason: reason,
+            turns: active.state.turn,
+            winning_species: active.winning_species(winner_side),
+            finished_at_s: unix_timestamp_secs(),
+        });
+        match result {
+            Ok(rx) => {
+                delivery.rating = Some(rx);
+                vec![delivery]
+            }
+            Err(err) => {
+                tracing::error!(match_id = active.match_id, error = %err, "failed to enqueue match record");
+                lobby.release(&delivery.recipients);
+                let error = delivery.failed_rating();
+                vec![delivery, error]
+            }
+        }
     }
 
     pub(super) async fn confirm(&self, mut deliveries: Vec<Delivery>) -> Vec<Delivery> {
@@ -98,10 +117,8 @@ impl PvpHub {
                 continue;
             };
             let result = rx.await;
-            if let Ok(mut guard) = self.inner.lock() {
-                release_players(&mut guard, &delivery.recipients);
-            } else {
-                tracing::error!("failed to release ranked players");
+            if let Ok(mut lobby) = lock(&self.lobby) {
+                lobby.release(&delivery.recipients);
             }
             if let ServerMessage::MatchEnded(ref mut end) = delivery.message {
                 if let Ok(elo) = result {
@@ -115,13 +132,5 @@ impl PvpHub {
         }
         deliveries.extend(errors);
         deliveries
-    }
-}
-
-fn release_players(guard: &mut HubInner, recipients: &[SessionId]) {
-    for sid in recipients {
-        if let Some(loc) = guard.locations.get_mut(sid) {
-            *loc = SessionLocation::Idle;
-        }
     }
 }

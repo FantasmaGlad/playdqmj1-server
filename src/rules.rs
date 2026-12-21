@@ -6,8 +6,9 @@ use playdqmj1_core::formats::tables::growth::{DamageItemTable, DamageTable};
 use playdqmj1_core::formats::tables::item::ItemTable;
 use playdqmj1_core::formats::tables::monster::MonsterSpeciesTable;
 use playdqmj1_core::formats::tables::skill::TokugiTable;
-use playdqmj1_core::proto::{BattleTeamSnapshot, League, Sha256};
+use playdqmj1_core::proto::{BattleTeamSnapshot, League};
 use playdqmj1_core::sim::{ActionKind, BattleRules};
+use sha2::{Digest, Sha256};
 
 use crate::error::ServerError;
 
@@ -243,21 +244,21 @@ fn compute_digest(
     hash_opt(&mut h, damage_item);
     hash_opt(&mut h, items);
     hash_opt(&mut h, species);
-    h.finalize()
+    h.finalize().into()
 }
 
 fn hash_part(h: &mut Sha256, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    h.update(&len.to_le_bytes());
+    h.update(len.to_le_bytes());
     h.update(bytes);
 }
 
 fn hash_opt(h: &mut Sha256, opt: Option<&[u8]>) {
     match opt {
         Some(bytes) => {
-            h.update(&[1]);
+            h.update([1]);
             hash_part(h, bytes);
         }
-        None => h.update(&[0]),
+        None => h.update([0]),
     }
 }
