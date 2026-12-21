@@ -1,9 +1,11 @@
 mod common;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use common::{TestWs, connect_and_auth, monster, recv_server, send_client, single_order};
+use common::{
+    TestWs, connect_and_auth, monster, recv_server, send_client, single_order, test_config,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::SinkExt;
 use playdqmj1_core::proto::{
@@ -15,17 +17,6 @@ use playdqmj1_core::sim::ActionKind;
 use playdqmj1_server::{LoadedRules, ServerConfig, ServerInstance, StorageLocation};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-
-fn test_config() -> ServerConfig {
-    ServerConfig {
-        admin_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        storage: StorageLocation::InMemory,
-        pow_difficulty: 4,
-        db_batch_ms: 10,
-        ..ServerConfig::default()
-    }
-}
 
 async fn start_matched_pair(
     addr: SocketAddr,
