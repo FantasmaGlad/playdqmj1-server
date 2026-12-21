@@ -289,17 +289,12 @@ async fn seed(server: &ServerInstance) -> TestResult<MatchRecord> {
     last.ok_or_else(|| "no match".into())
 }
 
-async fn wait_for_page(addr: SocketAddr, previous: Option<&str>) -> TestResult<Reply> {
-    let path = "/api/v1/leaderboards?league=vanilla";
+async fn wait_for_matches(addr: SocketAddr, expected: u64) -> TestResult<Reply> {
     timeout(Duration::from_secs(8), async {
         loop {
-            let res = get(addr, path).await?;
-            if res.json()?["items"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-                && res.header("etag") != previous
-            {
-                return Ok(res);
+            let stats = get(addr, "/api/v1/stats").await?.json()?;
+            if stats["vanilla"]["rankedMatches"] == expected {
+                return get(addr, "/api/v1/leaderboards?league=vanilla").await;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -309,12 +304,14 @@ async fn wait_for_page(addr: SocketAddr, previous: Option<&str>) -> TestResult<R
 
 #[tokio::test]
 async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
-    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let mut cfg = config();
+    cfg.db_batch_ms = 1;
+    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
     let addr = server.local_addr();
     let schema = spec(addr).await?;
     let path = "/api/v1/leaderboards";
     let mut record = seed(&server).await?;
-    let first = wait_for_page(addr, None).await?;
+    let first = wait_for_matches(addr, 51).await?;
     let page = first.validate(&schema, path)?;
     assert_eq!(page["items"].as_array().ok_or("items")?.len(), 50);
     assert_eq!(page["items"][0]["winningTeam"], serde_json::json!([12, 7]));
@@ -336,7 +333,8 @@ async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
         .storage()
         .try_record_match(MatchRecord { ..record })?
         .await?;
-    wait_for_page(addr, first.header("etag")).await?;
+    let second = wait_for_matches(addr, 52).await?;
+    assert_ne!(second.header("etag"), first.header("etag"));
     assert_eq!(get(addr, &next).await?.body, original.body);
     let totals = get(addr, "/api/v1/stats")
         .await?
