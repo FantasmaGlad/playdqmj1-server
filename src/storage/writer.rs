@@ -1,23 +1,22 @@
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use playdqmj1_core::proto::{KEY_ID_LEN, KeyId, League, Sha256};
-use rusqlite::{Connection, Savepoint, params};
-use tokio::sync::{mpsc, oneshot};
+use playdqmj1_core::proto::{KEY_ID_LEN, KeyId, League};
+use rusqlite::{Connection, Savepoint, TransactionBehavior, params};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::StorageLocation;
 use crate::error::ServerError;
+use crate::storage::Health;
+use crate::storage::idle::Idle;
+use crate::storage::results::{next_match_id, record_match, sql_integer};
 use crate::storage::schema::configure_and_migrate;
-use crate::storage::{
-    LeaderboardEntry, LeaderboardSnapshots, LeagueLeaderboard, MatchRecord, PlayerUpsert,
-    StorageCommand, StorageHandle,
-};
+use crate::storage::snapshots::{LeagueTotals, load_snapshots};
+use crate::storage::{LeaderboardSnapshots, PlayerUpsert, Ratings, StorageCommand, StorageHandle};
 
-const MAX_SNAPSHOT_ENTRIES: usize = 500;
 const PRUNE_BATCH_SIZE: i64 = 256;
 const VACUUM_STEP_PAGES: i64 = 64;
 const UNRANKED_PLAYER_GRACE_SECS: u64 = 3_600;
@@ -25,27 +24,40 @@ const UNRANKED_PLAYER_GRACE_SECS: u64 = 3_600;
 pub fn spawn_writer(
     location: &StorageLocation,
     max_page_count: u32,
-    batch_interval: Duration,
+    timing: WriterTiming,
     queue_capacity: usize,
 ) -> Result<StorageHandle, ServerError> {
     let conn = open_connection(location)?;
     configure_and_migrate(&conn, max_page_count)?;
-    let initial_next_match_id = load_next_match_id(&conn)?;
+    let initial_next_match_id = next_match_id(&conn)?;
     let all_ratings = load_all_ratings(&conn)?;
-    let initial = load_snapshots(&conn)?;
+    let totals = LeagueTotals::load(&conn)?;
+    let mut seed = [0u8; 8];
+    crate::auth::fill_random_bytes(&mut seed)?;
+    let initial = load_snapshots(&conn, u64::from_le_bytes(seed), &totals)?;
+    let (generation, generations) = watch::channel(initial.generation);
     let snapshots = Arc::new(ArcSwap::from_pointee(initial));
     let ratings = Arc::new(Mutex::new(all_ratings));
     let (tx, rx) = mpsc::channel(queue_capacity);
+    let idle = Idle::new(timing.recovery)?;
 
-    let thread_snaps = Arc::clone(&snapshots);
+    let health = Arc::new(Health::default());
+    let publisher = Publisher {
+        snapshots: Arc::clone(&snapshots),
+        ratings: Arc::clone(&ratings),
+        health: Arc::clone(&health),
+        totals,
+        generation,
+    };
     let handle = thread::Builder::new()
         .name("playdqmj1-db-writer".to_string())
-        .spawn(move || writer_loop(conn, rx, &thread_snaps, max_page_count, batch_interval))
+        .spawn(move || writer_loop(conn, rx, publisher, &idle, max_page_count, timing.batch))
         .map_err(ServerError::Io)?;
-
     Ok(StorageHandle {
         tx,
+        health,
         snapshots,
+        generations,
         ratings,
         initial_next_match_id,
         join_handle: Arc::new(Mutex::new(Some(handle))),
@@ -57,15 +69,6 @@ fn open_connection(location: &StorageLocation) -> Result<Connection, ServerError
         StorageLocation::File(path) => Ok(Connection::open(path)?),
         StorageLocation::InMemory => Ok(Connection::open_in_memory()?),
     }
-}
-
-fn load_next_match_id(conn: &Connection) -> Result<u64, ServerError> {
-    let max_id: i64 =
-        conn.query_row("SELECT COALESCE(MAX(match_id), 0) FROM matches", [], |r| {
-            r.get(0)
-        })?;
-    let next = u64::try_from(max_id).unwrap_or(0).saturating_add(1);
-    Ok(next)
 }
 
 fn load_all_ratings(conn: &Connection) -> Result<BTreeMap<(u8, KeyId), i32>, ServerError> {
@@ -94,10 +97,17 @@ fn load_all_ratings(conn: &Connection) -> Result<BTreeMap<(u8, KeyId), i32>, Ser
     Ok(map)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WriterTiming {
+    pub batch: Duration,
+    pub recovery: Duration,
+}
+
 fn writer_loop(
     mut conn: Connection,
     mut rx: mpsc::Receiver<StorageCommand>,
-    snapshots: &Arc<ArcSwap<LeaderboardSnapshots>>,
+    mut publisher: Publisher,
+    idle: &Idle,
     max_page_count: u32,
     batch_interval: Duration,
 ) {
@@ -107,10 +117,10 @@ fn writer_loop(
 
     loop {
         if pending.is_empty() {
-            match rx.blocking_recv() {
+            match idle.wait(&mut rx, || publisher.recover(&mut conn, max_page_count)) {
                 Some(cmd) => {
                     if handle_incoming(cmd, &mut pending, &mut flush_waiters) {
-                        commit_and_refresh(&mut conn, &mut pending, snapshots, max_page_count);
+                        commit_and_refresh(&mut conn, &mut pending, &mut publisher, max_page_count);
                         notify_waiters(&mut flush_waiters);
                         break;
                     }
@@ -124,7 +134,7 @@ fn writer_loop(
             || pending.len() >= 64
             || last_flush.elapsed() >= batch_interval;
         if should_commit {
-            commit_and_refresh(&mut conn, &mut pending, snapshots, max_page_count);
+            commit_and_refresh(&mut conn, &mut pending, &mut publisher, max_page_count);
             notify_waiters(&mut flush_waiters);
             last_flush = Instant::now();
             if shutdown {
@@ -182,39 +192,120 @@ fn notify_waiters(waiters: &mut Vec<oneshot::Sender<()>>) {
 fn commit_and_refresh(
     conn: &mut Connection,
     pending: &mut Vec<StorageCommand>,
-    snapshots: &Arc<ArcSwap<LeaderboardSnapshots>>,
+    publisher: &mut Publisher,
     max_page_count: u32,
 ) {
     if pending.is_empty() {
         return;
     }
-    let result = apply_batch(conn, pending, max_page_count);
-    pending.clear();
-    match result {
-        Ok(true) => match load_snapshots(conn) {
-            Ok(next) => snapshots.store(Arc::new(next)),
-            Err(err) => tracing::error!(error = %err, "failed to refresh leaderboard snapshots"),
-        },
-        Ok(false) => {}
+    let before = publisher.health.error_count();
+    let result = apply_batch(conn, pending, max_page_count, &publisher.health);
+    let refresh = match result {
+        Ok(refresh) => refresh,
         Err(err) => {
+            publisher.health.fail();
+            pending.clear();
             tracing::error!(error = %err, "sqlite batch commit failed");
+            return;
+        }
+    };
+    let retry = publisher.health.is_stale() && before == publisher.health.error_count();
+    if (refresh || retry)
+        && let Err(err) = publisher.publish(conn, pending, before)
+    {
+        publisher.health.fail();
+        tracing::error!(error = %err, "failed to refresh leaderboard snapshots");
+    }
+    for entry in pending.drain(..) {
+        if let StorageCommand::RecordMatch {
+            reply,
+            confirmed: Some(elo),
+            ..
+        } = entry
+            && reply.send(elo).is_err()
+        {
+            tracing::debug!("rating receiver dropped");
+        }
+    }
+}
+
+struct Publisher {
+    snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
+    ratings: Ratings,
+    health: Arc<Health>,
+    totals: LeagueTotals,
+    generation: watch::Sender<u64>,
+}
+
+impl Publisher {
+    fn publish(
+        &mut self,
+        conn: &Connection,
+        batch: &[StorageCommand],
+        before: u64,
+    ) -> Result<(), ServerError> {
+        {
+            let mut map = self.ratings.lock().map_err(|_| ServerError::LockPoisoned)?;
+            for entry in batch {
+                let StorageCommand::RecordMatch {
+                    record,
+                    confirmed: Some(elo),
+                    ..
+                } = entry
+                else {
+                    continue;
+                };
+                let lid = record.league.as_u8();
+                let new_p0 = map.insert((lid, record.p0_key_id), elo.p0_new).is_none();
+                let new_p1 = map.insert((lid, record.p1_key_id), elo.p1_new).is_none();
+                self.totals
+                    .record(record.league, u64::from(new_p0) + u64::from(new_p1));
+            }
+        }
+        let generation = self.snapshots.load().generation.wrapping_add(1);
+        let next = load_snapshots(conn, generation, &self.totals)?;
+        self.snapshots.store(Arc::new(next));
+        self.health.refreshed(before);
+        self.generation.send_replace(generation);
+        Ok(())
+    }
+
+    fn recover(&mut self, conn: &mut Connection, max_page_count: u32) {
+        if !self.health.is_stale() {
+            return;
+        }
+        let before = self.health.error_count();
+        let checked = prune_if_near_cap(conn, max_page_count).and_then(|()| {
+            conn.transaction_with_behavior(TransactionBehavior::Immediate)?
+                .commit()?;
+            self.publish(conn, &[], before)
+        });
+        match checked {
+            Ok(()) => tracing::info!("sqlite storage recovered"),
+            Err(err) => tracing::warn!(error = %err, "sqlite recovery check failed"),
         }
     }
 }
 
 fn apply_batch(
     conn: &mut Connection,
-    batch: &[StorageCommand],
+    batch: &mut [StorageCommand],
     max_page_count: u32,
+    health: &Health,
 ) -> Result<bool, ServerError> {
     prune_if_near_cap(conn, max_page_count)?;
     let mut tx = conn.transaction()?;
     let mut refresh = false;
-    for cmd in batch {
+    for command in batch {
         let mut sp = tx.savepoint()?;
-        let outcome = match cmd {
+        let outcome = match command {
             StorageCommand::UpsertPlayer(p) => upsert_player(&sp, p),
-            StorageCommand::RecordMatch(m) => record_match(&sp, m).map(|()| true),
+            StorageCommand::RecordMatch {
+                record, confirmed, ..
+            } => record_match(&sp, record).map(|elo| {
+                *confirmed = Some(elo);
+                true
+            }),
             StorageCommand::Flush(_) | StorageCommand::Shutdown(_) => Ok(false),
         };
         match outcome {
@@ -223,6 +314,7 @@ fn apply_batch(
                 refresh |= changed;
             }
             Err(err) => {
+                health.fail();
                 tracing::error!(error = %err, "isolated sqlite command failed");
                 sp.rollback()?;
             }
@@ -259,13 +351,13 @@ fn prune_if_near_cap(conn: &Connection, max_page_count: u32) -> Result<(), Serve
         )?;
     }
     if freelist_count > u32::try_from(VACUUM_STEP_PAGES).unwrap_or(64) {
-        let _ = conn.execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_STEP_PAGES});"));
+        conn.execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_STEP_PAGES});"))?;
     }
     Ok(())
 }
 
 fn upsert_player(sp: &Savepoint<'_>, p: &PlayerUpsert) -> Result<bool, ServerError> {
-    let ts = i64::try_from(p.seen_at_s).unwrap_or(i64::MAX);
+    let ts = sql_integer(p.seen_at_s)?;
     let id = p.key_id.as_bytes().as_slice();
     sp.execute(
         "INSERT INTO players (key_id, public_key, alg, nickname, first_seen_s, last_seen_s)
@@ -287,158 +379,4 @@ fn upsert_player(sp: &Savepoint<'_>, p: &PlayerUpsert) -> Result<bool, ServerErr
         |r| r.get(0),
     )?;
     Ok(ranked != 0)
-}
-
-fn record_match(sp: &Savepoint<'_>, m: &MatchRecord) -> Result<(), ServerError> {
-    let ts = i64::try_from(m.finished_at_s).unwrap_or(i64::MAX);
-    let league = i64::from(m.league.as_u8());
-    let match_id = i64::try_from(m.match_id).unwrap_or(i64::MAX);
-    sp.execute(
-        "INSERT INTO matches
-         (match_id, league, p0_key_id, p1_key_id, winner_side, end_reason, turns, p0_delta, p1_delta, finished_at_s)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            match_id,
-            league,
-            m.p0_key_id.as_bytes().as_slice(),
-            m.p1_key_id.as_bytes().as_slice(),
-            i64::from(m.winner_side),
-            i64::from(m.end_reason.as_u8()),
-            i64::from(m.turns),
-            i64::from(m.p0_delta),
-            i64::from(m.p1_delta),
-            ts
-        ],
-    )?;
-    let (d0, d1) = build_rating_updates(m, league, ts);
-    upsert_rating(sp, &d0)?;
-    upsert_rating(sp, &d1)
-}
-
-fn build_rating_updates(m: &MatchRecord, league: i64, ts: i64) -> (RatingUpdate, RatingUpdate) {
-    let (w0, l0, d0, w1, l1, d1) = match m.winner_side {
-        0 => (1, 0, 0, 0, 1, 0),
-        1 => (0, 1, 0, 1, 0, 0),
-        _ => (0, 0, 1, 0, 0, 1),
-    };
-    (
-        RatingUpdate {
-            league,
-            key_id: m.p0_key_id,
-            rating: m.p0_new_rating,
-            win: w0,
-            loss: l0,
-            draw: d0,
-            ts,
-        },
-        RatingUpdate {
-            league,
-            key_id: m.p1_key_id,
-            rating: m.p1_new_rating,
-            win: w1,
-            loss: l1,
-            draw: d1,
-            ts,
-        },
-    )
-}
-
-struct RatingUpdate {
-    league: i64,
-    key_id: KeyId,
-    rating: i32,
-    win: i64,
-    loss: i64,
-    draw: i64,
-    ts: i64,
-}
-
-fn upsert_rating(sp: &Savepoint<'_>, u: &RatingUpdate) -> Result<(), ServerError> {
-    sp.execute(
-        "INSERT INTO league_ratings (league, key_id, rating, wins, losses, draws, updated_at_s)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(league, key_id) DO UPDATE SET
-             rating = excluded.rating,
-             wins = league_ratings.wins + excluded.wins,
-             losses = league_ratings.losses + excluded.losses,
-             draws = league_ratings.draws + excluded.draws,
-             updated_at_s = excluded.updated_at_s",
-        params![
-            u.league,
-            u.key_id.as_bytes().as_slice(),
-            u.rating,
-            u.win,
-            u.loss,
-            u.draw,
-            u.ts
-        ],
-    )?;
-    Ok(())
-}
-
-fn load_snapshots(conn: &Connection) -> Result<LeaderboardSnapshots, ServerError> {
-    Ok(LeaderboardSnapshots {
-        vanilla: load_league_board(conn, League::Vanilla)?,
-        untested: load_league_board(conn, League::Untested)?,
-    })
-}
-
-fn load_league_board(conn: &Connection, league: League) -> Result<LeagueLeaderboard, ServerError> {
-    let mut stmt = conn.prepare(
-        "SELECT r.key_id, p.nickname, r.rating, r.wins, r.losses, r.draws
-         FROM league_ratings r
-         JOIN players p ON p.key_id = r.key_id
-         WHERE r.league = ?1
-         ORDER BY r.rating DESC, r.wins DESC, r.key_id ASC
-         LIMIT ?2",
-    )?;
-    let limit = i64::try_from(MAX_SNAPSHOT_ENTRIES).unwrap_or(500);
-    let rows = stmt.query_map(params![i64::from(league.as_u8()), limit], |row| {
-        let raw_id: Vec<u8> = row.get(0)?;
-        let nickname: String = row.get(1)?;
-        let rating: i32 = row.get(2)?;
-        let wins: u32 = row.get(3)?;
-        let losses: u32 = row.get(4)?;
-        let draws: u32 = row.get(5)?;
-        Ok((raw_id, nickname, rating, wins, losses, draws))
-    })?;
-    let mut entries = Vec::new();
-    for item in rows {
-        let (raw_id, nickname, rating, wins, losses, draws) = item?;
-        if raw_id.len() == KEY_ID_LEN {
-            let mut arr = [0u8; KEY_ID_LEN];
-            arr.copy_from_slice(&raw_id);
-            entries.push(LeaderboardEntry {
-                key_id: KeyId(arr),
-                nickname,
-                rating,
-                wins,
-                losses,
-                draws,
-            });
-        }
-    }
-    let etag = compute_etag(league, &entries);
-    Ok(LeagueLeaderboard { entries, etag })
-}
-
-fn compute_etag(league: League, entries: &[LeaderboardEntry]) -> String {
-    let mut h = Sha256::new();
-    h.update(&[league.as_u8()]);
-    for e in entries {
-        h.update(e.key_id.as_bytes());
-        h.update(&e.rating.to_le_bytes());
-        h.update(&e.wins.to_le_bytes());
-        h.update(&e.losses.to_le_bytes());
-        h.update(&e.draws.to_le_bytes());
-        h.update(e.nickname.as_bytes());
-    }
-    let digest = h.finalize();
-    let mut out = String::with_capacity(34);
-    out.push('"');
-    for byte in &digest[..16] {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out.push('"');
-    out
 }

@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use playdqmj1_core::proto::MAX_POW_DIFFICULTY;
 
 use crate::error::ServerError;
+use crate::net::peer::is_unicast;
 
 pub const DEFAULT_BIND_PORT: u16 = 8080;
+pub const DEFAULT_ADMIN_BIND_PORT: u16 = 9090;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 25_000;
 pub const DEFAULT_MAX_PER_IP: usize = 16;
 pub const DEFAULT_MAX_PER_KEY: usize = 4;
@@ -20,6 +22,7 @@ pub const DEFAULT_MAX_FRAMES_PER_SEC: u32 = 30;
 pub const DEFAULT_FRAME_BURST: u32 = 60;
 pub const DEFAULT_DB_MAX_PAGE_COUNT: u32 = 65_536;
 pub const DEFAULT_DB_BATCH_MS: u64 = 50;
+pub const DEFAULT_DB_RECOVERY_MS: u64 = 1_000;
 pub const DEFAULT_DB_QUEUE_CAPACITY: usize = 4_096;
 pub const DEFAULT_OUTBOUND_QUEUE: usize = 64;
 
@@ -32,6 +35,8 @@ pub enum StorageLocation {
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
+    pub admin_bind_addr: SocketAddr,
+    pub trusted_proxy: Option<IpAddr>,
     pub storage: StorageLocation,
     pub data_dir: Option<PathBuf>,
     pub max_connections: usize,
@@ -48,6 +53,7 @@ pub struct ServerConfig {
     pub frame_burst: u32,
     pub db_max_page_count: u32,
     pub db_batch_ms: u64,
+    pub db_recovery_ms: u64,
     pub db_queue_capacity: usize,
     pub outbound_queue_capacity: usize,
 }
@@ -56,6 +62,11 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_BIND_PORT),
+            admin_bind_addr: SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                DEFAULT_ADMIN_BIND_PORT,
+            ),
+            trusted_proxy: None,
             storage: StorageLocation::File(PathBuf::from("playdqmj1.sqlite3")),
             data_dir: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -72,6 +83,7 @@ impl Default for ServerConfig {
             frame_burst: DEFAULT_FRAME_BURST,
             db_max_page_count: DEFAULT_DB_MAX_PAGE_COUNT,
             db_batch_ms: DEFAULT_DB_BATCH_MS,
+            db_recovery_ms: DEFAULT_DB_RECOVERY_MS,
             db_queue_capacity: DEFAULT_DB_QUEUE_CAPACITY,
             outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE,
         }
@@ -80,6 +92,7 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     pub fn validate(&self) -> Result<(), ServerError> {
+        self.validate_addresses()?;
         if self.max_connections == 0
             || self.max_per_ip == 0
             || self.max_per_key == 0
@@ -94,6 +107,7 @@ impl ServerConfig {
             || self.turn_timeout_secs == 0
             || self.send_timeout_secs == 0
             || self.db_batch_ms == 0
+            || self.db_recovery_ms == 0
         {
             return Err(ServerError::Config(
                 "timeout and batch intervals must be positive".to_string(),
@@ -123,6 +137,20 @@ impl ServerConfig {
         Ok(())
     }
 
+    fn validate_addresses(&self) -> Result<(), ServerError> {
+        if !self.admin_bind_addr.ip().is_loopback() {
+            return Err(ServerError::Config(
+                "admin bind address must be loopback".to_string(),
+            ));
+        }
+        if self.trusted_proxy.is_some_and(|ip| !is_unicast(ip)) {
+            return Err(ServerError::Config(
+                "trusted proxy must be a unicast IP address".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn from_env_and_args<I>(args: I) -> Result<Self, ServerError>
     where
         I: IntoIterator<Item = String>,
@@ -135,11 +163,31 @@ impl ServerConfig {
     }
 }
 
+fn parse_address<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, ServerError> {
+    value
+        .parse()
+        .map_err(|_| ServerError::Config(format!("invalid {key} address")))
+}
+
+fn env_address<T: std::str::FromStr>(key: &str) -> Result<Option<T>, ServerError> {
+    match std::env::var(key) {
+        Ok(value) => parse_address(key, &value).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(ServerError::Config(format!("invalid {key} encoding")))
+        }
+    }
+}
+
 fn apply_env(cfg: &mut ServerConfig) -> Result<(), ServerError> {
-    if let Ok(val) = std::env::var("PLAYDQMJ1_BIND") {
-        cfg.bind_addr = val
-            .parse()
-            .map_err(|_| ServerError::Config(format!("invalid PLAYDQMJ1_BIND: {val}")))?;
+    if let Some(addr) = env_address("PLAYDQMJ1_BIND")? {
+        cfg.bind_addr = addr;
+    }
+    if let Some(addr) = env_address("PLAYDQMJ1_ADMIN_BIND")? {
+        cfg.admin_bind_addr = addr;
+    }
+    if let Some(addr) = env_address("PLAYDQMJ1_TRUSTED_PROXY")? {
+        cfg.trusted_proxy = Some(addr);
     }
     if let Ok(val) = std::env::var("PLAYDQMJ1_DB_PATH") {
         cfg.storage = parse_storage_location(&val);
@@ -167,10 +215,13 @@ where
         };
         match flag.as_str() {
             "--bind" => {
-                let raw = next_val("--bind", &mut iter)?;
-                cfg.bind_addr = raw
-                    .parse()
-                    .map_err(|_| ServerError::Config(format!("invalid --bind: {raw}")))?;
+                cfg.bind_addr = parse_address(&flag, &next_val(&flag, &mut iter)?)?;
+            }
+            "--admin-bind" => {
+                cfg.admin_bind_addr = parse_address(&flag, &next_val(&flag, &mut iter)?)?;
+            }
+            "--trusted-proxy" => {
+                cfg.trusted_proxy = Some(parse_address(&flag, &next_val(&flag, &mut iter)?)?);
             }
             "--db" => {
                 let raw = next_val("--db", &mut iter)?;
@@ -198,5 +249,57 @@ fn parse_storage_location(raw: &str) -> StorageLocation {
         StorageLocation::InMemory
     } else {
         StorageLocation::File(PathBuf::from(raw))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configured(args: &[&str]) -> Result<ServerConfig, ServerError> {
+        let mut cfg = ServerConfig::default();
+        apply_args(&mut cfg, args.iter().map(ToString::to_string))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn network_defaults_only_enable_loopback_listeners() -> Result<(), Box<dyn std::error::Error>> {
+        let defaults = configured(&[])?;
+        assert_eq!(defaults.bind_addr, "127.0.0.1:8080".parse()?);
+        assert_eq!(defaults.admin_bind_addr, "127.0.0.1:9090".parse()?);
+        assert_eq!(defaults.trusted_proxy, None);
+        let cfg = configured(&[
+            "--bind",
+            "0.0.0.0:80",
+            "--admin-bind",
+            "[::1]:0",
+            "--trusted-proxy",
+            "192.0.2.1",
+        ])?;
+        assert_eq!(cfg.bind_addr, "0.0.0.0:80".parse()?);
+        assert_eq!(cfg.admin_bind_addr, "[::1]:0".parse()?);
+        assert_eq!(cfg.trusted_proxy, Some("192.0.2.1".parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_proxy_or_admin_bind_is_rejected() {
+        for addr in ["0.0.0.0:80", "[::]:0", "192.0.2.1:9090", "127.0.0.1"] {
+            assert!(configured(&["--admin-bind", addr]).is_err());
+        }
+        for proxy in [
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1/24",
+            "localhost",
+            "192.0.2.1:80",
+        ] {
+            assert!(configured(&["--trusted-proxy", proxy]).is_err());
+        }
+        assert!(configured(&["--trusted-proxy"]).is_err());
+        assert!(configured(&["--admin-bind"]).is_err());
     }
 }

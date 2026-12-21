@@ -93,6 +93,7 @@ impl SessionRegistry {
 
 #[derive(Debug, Clone)]
 pub struct WsState {
+    pub trusted_proxy: Option<std::net::IpAddr>,
     pub rules: Arc<LoadedRules>,
     pub storage: StorageHandle,
     pub hub: PvpHub,
@@ -109,13 +110,17 @@ pub struct WsState {
 
 pub async fn ws_upgrade(
     ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<WsState>,
 ) -> impl IntoResponse {
     if *state.shutdown_rx.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let Some(ip_lease) = state.limiter.try_acquire_ip(addr.ip()) else {
+    let Ok(ip) = crate::net::peer::client_ip(addr.ip(), state.trusted_proxy, &headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(ip_lease) = state.limiter.try_acquire_ip(ip) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     ws.max_frame_size(MAX_FRAME_LEN)
@@ -162,7 +167,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
     state.registry.remove(ident.session_id);
-    let cleanup = state.hub.handle_disconnect(ident.session_id);
+    let cleanup = state.hub.handle_disconnect(ident.session_id).await;
     state.registry.dispatch(&cleanup);
     if flush_before_close {
         if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
@@ -195,7 +200,7 @@ async fn read_client_loop(
         };
         match frame {
             Message::Binary(bytes) => {
-                if !handle_binary_frame(state, ident, &bytes, &mut rate_limiter) {
+                if !handle_binary_frame(state, ident, &bytes, &mut rate_limiter).await {
                     return true;
                 }
             }
@@ -205,7 +210,7 @@ async fn read_client_loop(
     }
 }
 
-fn handle_binary_frame(
+async fn handle_binary_frame(
     state: &WsState,
     ident: SessionIdentity,
     bytes: &[u8],
@@ -226,7 +231,7 @@ fn handle_binary_frame(
         return true;
     }
     if let Ok(msg) = decode_client_frame(bytes) {
-        let deliveries = state.hub.handle_client_message(ident, &msg);
+        let deliveries = state.hub.handle_client_message(ident, &msg).await;
         state.registry.dispatch(&deliveries);
         true
     } else {

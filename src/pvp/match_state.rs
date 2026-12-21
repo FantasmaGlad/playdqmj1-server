@@ -177,6 +177,18 @@ impl ActiveMatch {
         }
     }
 
+    pub(crate) fn winning_species(&self, winner_side: u8) -> [Option<u16>; MAX_TEAM_SIZE] {
+        let mut species = [None; MAX_TEAM_SIZE];
+        if winner_side < 2 {
+            let base = 4 * usize::from(winner_side);
+            for (slot, entry) in species.iter_mut().enumerate() {
+                let combatant = &self.state.combatants[base + slot];
+                *entry = combatant.is_active().then_some(combatant.species_id);
+            }
+        }
+        species
+    }
+
     pub fn all_recipients(&self) -> Vec<SessionId> {
         let mut out = Vec::with_capacity(2 + self.spectators.len());
         out.push(self.players[0].session_id);

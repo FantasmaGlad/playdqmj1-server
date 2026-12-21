@@ -34,8 +34,15 @@ async fn run() -> Result<(), ServerError> {
         }
     };
     let bind = config.bind_addr;
+    let trusted_proxy = config.trusted_proxy;
     let instance = ServerInstance::start(config, rules).await?;
-    tracing::info!(addr = %instance.local_addr(), configured = %bind, "playdqmj1-server listening");
+    tracing::info!(
+        addr = %instance.local_addr(),
+        configured = %bind,
+        admin_addr = %instance.admin_addr(),
+        trusted_proxy = trusted_proxy.map(tracing::field::display),
+        "playdqmj1-server listening"
+    );
     wait_shutdown_signal().await;
     tracing::info!("shutdown signal received");
     instance.shutdown().await

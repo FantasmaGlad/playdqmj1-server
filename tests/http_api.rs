@@ -1,0 +1,382 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use playdqmj1_server::proto::{KeyId, League, MatchEndReason, SignatureAlgorithm};
+use playdqmj1_server::storage::{MatchRecord, PlayerUpsert};
+use playdqmj1_server::{LoadedRules, ServerConfig, ServerInstance, StorageLocation};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn config() -> ServerConfig {
+    ServerConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        admin_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        storage: StorageLocation::InMemory,
+        db_recovery_ms: 3_600_000,
+        ..ServerConfig::default()
+    }
+}
+
+struct Reply {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    }
+
+    fn json(&self) -> TestResult<Value> {
+        Ok(serde_json::from_str(&self.body)?)
+    }
+
+    fn validate(&self, spec: &Value, path: &str) -> TestResult<Value> {
+        let mut entry = &spec["paths"][path]["get"]["responses"][self.status.to_string()];
+        if let Some(reference) = entry["$ref"].as_str() {
+            entry = spec
+                .pointer(reference.trim_start_matches('#'))
+                .ok_or("response reference")?;
+        }
+        let mime = self.header("content-type").ok_or("content type")?;
+        let mut schema = entry["content"][mime]["schema"].clone();
+        assert!(schema.is_object(), "{path} {} {mime}", self.status);
+        schema["components"] = spec["components"].clone();
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)?;
+        let data = self.json()?;
+        validator.validate(&data).map_err(|e| e.to_string())?;
+        Ok(data)
+    }
+}
+
+async fn request(addr: SocketAddr, method: &str, path: &str, headers: &str) -> TestResult<Reply> {
+    let mut tcp = TcpStream::connect(addr).await?;
+    let message = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n"
+    );
+    tcp.write_all(message.as_bytes()).await?;
+    let mut raw = String::new();
+    timeout(
+        Duration::from_secs(5),
+        tcp.take(131_072).read_to_string(&mut raw),
+    )
+    .await??;
+    let (head, body) = raw.split_once("\r\n\r\n").ok_or("invalid HTTP")?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing status")?
+        .parse()?;
+    Ok(Reply {
+        status,
+        headers: head.to_string(),
+        body: body.to_string(),
+    })
+}
+
+fn assert_cross_origin(reply: &Reply) {
+    assert_eq!(reply.header("access-control-allow-origin"), Some("*"));
+    assert_eq!(
+        reply.header("access-control-expose-headers"),
+        Some("ETag, RateLimit, RateLimit-Policy, Retry-After")
+    );
+    assert!(reply.header("access-control-allow-credentials").is_none());
+}
+
+async fn get(addr: SocketAddr, path: &str) -> TestResult<Reply> {
+    request(addr, "GET", path, "").await
+}
+
+async fn spec(addr: SocketAddr) -> TestResult<Value> {
+    let path = "/api/v1/openapi.json";
+    let res = get(addr, path).await?;
+    let schema = res.json()?;
+    assert_eq!(schema["openapi"], "3.1.0");
+    res.validate(&schema, path)?;
+    Ok(schema)
+}
+
+#[tokio::test]
+async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
+    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let admin = server.admin_addr();
+    let schema = spec(addr).await?;
+    for path in [
+        "/api/v1/",
+        "/api/v1/openapi.json",
+        "/api/v1/replays",
+        "/api/v1/stats",
+        "/api/v1/status",
+        "/api/v1/leaderboards?league=untested",
+    ] {
+        let res = get(addr, path).await?;
+        assert_eq!(res.status, 200);
+        let base = path.split('?').next().ok_or("missing path")?;
+        res.validate(&schema, base)?;
+        assert!(
+            res.header("cache-control")
+                .is_some_and(|h| h.starts_with("public"))
+        );
+        assert!(res.header("ratelimit").is_none());
+        assert!(res.header("ratelimit-policy").is_some());
+        assert_cross_origin(&res);
+        let etag = res.header("etag").ok_or("missing ETag")?;
+        if !path.ends_with("/status") {
+            let conditional = request(
+                addr,
+                "GET",
+                path,
+                &format!("If-None-Match: \"old\", W/{etag}\r\n"),
+            )
+            .await?;
+            assert_eq!(conditional.status, 304);
+            assert_eq!(conditional.header("etag"), Some(etag));
+            assert_eq!(conditional.body, "");
+            assert_cross_origin(&conditional);
+        }
+        let head = request(addr, "HEAD", path, "").await?;
+        assert_eq!(head.status, 200);
+        assert_eq!(head.body, "");
+        let internal = get(admin, path).await?;
+        assert_eq!(internal.status, 404);
+        assert!(internal.header("access-control-allow-origin").is_none());
+    }
+    for path in ["/healthz", "/readyz", "/metrics"] {
+        assert_eq!(get(addr, path).await?.status, 404);
+        let internal = get(admin, path).await?;
+        assert_eq!(internal.status, 200);
+        assert!(internal.header("access-control-allow-origin").is_none());
+    }
+    let metrics = get(admin, "/metrics").await?;
+    assert!(metrics.body.ends_with("# EOF\n"));
+    assert!(
+        metrics
+            .header("content-type")
+            .is_some_and(|v| v.starts_with("application/openmetrics-text"))
+    );
+    assert!(metrics.body.contains("playdqmj1_api_requests_total "));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_requests_are_private_problems() -> TestResult {
+    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let schema = spec(addr).await?;
+    let path = "/api/v1/leaderboards";
+    for (method, params, status) in [
+        ("GET", "", 400),
+        ("GET", "?league=other", 400),
+        ("GET", "?league=vanilla&league=untested", 400),
+        ("GET", "?league=vanilla&cursor=bad", 400),
+        ("GET", "?league=vanilla&limit=501", 400),
+        (
+            "GET",
+            "?league=vanilla&cursor=123456789012345678901234567890ab",
+            409,
+        ),
+        ("POST", "", 405),
+        ("GET", "/unknown", 404),
+    ] {
+        let reply = request(addr, method, &format!("{path}{params}"), "").await?;
+        assert_eq!(reply.status, status);
+        assert_eq!(
+            reply.header("content-type"),
+            Some("application/problem+json")
+        );
+        assert_eq!(reply.header("cache-control"), Some("private, no-store"));
+        assert_cross_origin(&reply);
+        let problem = reply.validate(&schema, path)?;
+        assert_eq!(problem["status"], status);
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusted_proxy_separates_http_and_ws_quotas() -> TestResult {
+    let mut cfg = config();
+    cfg.trusted_proxy = Some(cfg.bind_addr.ip());
+    cfg.max_per_ip = 1;
+    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let path = "/api/v1/status";
+    let first = "X-Real-IP: 192.0.2.1\r\n";
+    let second = "X-Real-IP: 192.0.2.2\r\n";
+    assert_eq!(get(addr, path).await?.status, 400);
+    for _ in 0..120 {
+        assert_eq!(request(addr, "GET", path, first).await?.status, 200);
+    }
+    let limited = request(addr, "GET", path, first).await?;
+    assert_eq!(limited.status, 429);
+    assert!(
+        limited
+            .header("ratelimit")
+            .is_some_and(|v| v.contains("a=0"))
+    );
+    assert!(limited.header("retry-after").is_some());
+    assert_cross_origin(&limited);
+    assert_eq!(request(addr, "GET", path, second).await?.status, 200);
+    let spec = request(addr, "GET", "/api/v1/openapi.json", second)
+        .await?
+        .json()?;
+    limited.validate(&spec, path)?;
+    verify_websocket_pairs(addr).await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_websocket_pairs(addr: SocketAddr) -> TestResult {
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Error, client::IntoClientRequest},
+    };
+    let ws_request = |ip: &str| -> TestResult<_> {
+        let mut req = format!("ws://{addr}/ws").into_client_request()?;
+        req.headers_mut().insert("x-real-ip", ip.parse()?);
+        Ok(req)
+    };
+    let (a, _) = connect_async(ws_request("192.0.2.1")?).await?;
+    let duplicate = connect_async(ws_request("192.0.2.1")?).await;
+    assert!(matches!(duplicate,Err(Error::Http(res)) if res.status()==429));
+    let (b, _) = connect_async(ws_request("192.0.2.2")?).await?;
+    drop((a, b));
+    Ok(())
+}
+
+async fn seed(server: &ServerInstance) -> TestResult<MatchRecord> {
+    let storage = server.storage();
+    let key = |i| KeyId::derive(SignatureAlgorithm::Ed25519, &[i; 32]);
+    for i in 1..=52 {
+        storage.try_upsert_player(PlayerUpsert {
+            key_id: key(i),
+            public_key: [i; 32],
+            alg: SignatureAlgorithm::Ed25519,
+            nickname: format!("P{i}"),
+            seen_at_s: 1_750_000_000,
+        })?;
+    }
+    let mut last = None;
+    for i in 1..=51 {
+        let record = MatchRecord {
+            match_id: u64::from(i),
+            league: League::Vanilla,
+            p0_key_id: key(i),
+            p1_key_id: key(52),
+            winner_side: 0,
+            end_reason: MatchEndReason::Knockout,
+            turns: 4,
+            finished_at_s: 1_750_000_001,
+            winning_species: [Some(12), Some(7), None],
+        };
+        drop(storage.try_record_match(MatchRecord { ..record })?);
+        last = Some(record);
+    }
+    storage.flush().await?;
+    last.ok_or_else(|| "no match".into())
+}
+
+async fn wait_for_page(addr: SocketAddr, previous: Option<&str>) -> TestResult<Reply> {
+    let path = "/api/v1/leaderboards?league=vanilla";
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let res = get(addr, path).await?;
+            if res.json()?["items"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+                && res.header("etag") != previous
+            {
+                return Ok(res);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
+    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let schema = spec(addr).await?;
+    let path = "/api/v1/leaderboards";
+    let mut record = seed(&server).await?;
+    let first = wait_for_page(addr, None).await?;
+    let page = first.validate(&schema, path)?;
+    assert_eq!(page["items"].as_array().ok_or("items")?.len(), 50);
+    assert_eq!(page["items"][0]["winningTeam"], serde_json::json!([12, 7]));
+    let token = page["nextCursor"].as_str().ok_or("cursor")?;
+    let next = format!("{path}?league=vanilla&cursor={token}");
+    let original = get(addr, &next).await?;
+    let data = original.validate(&schema, path)?;
+    assert_eq!(data["items"][0]["rank"], 51);
+    assert_eq!(data["items"][1]["rank"], 52);
+    assert_eq!(data["nextCursor"], Value::Null);
+    assert_eq!(
+        get(addr, &next.replace("vanilla", "untested"))
+            .await?
+            .status,
+        409
+    );
+    record.match_id += 1;
+    server
+        .storage()
+        .try_record_match(MatchRecord { ..record })?
+        .await?;
+    wait_for_page(addr, first.header("etag")).await?;
+    assert_eq!(get(addr, &next).await?.body, original.body);
+    let totals = get(addr, "/api/v1/stats")
+        .await?
+        .validate(&schema, "/api/v1/stats")?;
+    assert_eq!(totals["vanilla"]["rankedPlayers"], 52);
+    assert_eq!(totals["vanilla"]["rankedMatches"], 52);
+    assert_eq!(totals["untested"]["rankedMatches"], 0);
+    assert!(server.storage().try_record_match(record)?.await.is_err());
+    server.storage().flush().await?;
+    let stale = get(addr, &format!("{path}?league=vanilla")).await?;
+    assert_eq!(stale.validate(&schema, path)?["stale"], true);
+    assert_eq!(stale.header("cache-control"), Some("private, no-store"));
+    assert_eq!(get(server.admin_addr(), "/readyz").await?.status, 503);
+    assert_eq!(get(server.admin_addr(), "/healthz").await?.status, 200);
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_storage_command_recovers_readiness_while_idle() -> TestResult {
+    let mut cfg = config();
+    cfg.db_recovery_ms = 20;
+    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let admin = server.admin_addr();
+    let record = seed(&server).await?;
+    assert!(server.storage().try_record_match(record)?.await.is_err());
+    timeout(Duration::from_secs(5), async {
+        while get(admin, "/readyz").await?.status != 200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    let board = get(server.local_addr(), "/api/v1/leaderboards?league=vanilla").await?;
+    assert_eq!(board.json()?["stale"], false);
+    assert!(
+        board
+            .header("cache-control")
+            .is_some_and(|h| h.starts_with("public"))
+    );
+    server.shutdown().await?;
+    Ok(())
+}

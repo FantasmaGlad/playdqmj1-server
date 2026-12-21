@@ -20,6 +20,7 @@ type TestWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn test_config() -> ServerConfig {
     ServerConfig {
+        admin_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         storage: StorageLocation::InMemory,
         pow_difficulty: 4,
@@ -250,6 +251,8 @@ async fn vanilla_matchmaking_resolves_knockout_and_updates_isolated_leaderboard(
     assert_eq!(snaps.untested.entries.len(), 0);
     assert_eq!(snaps.vanilla.entries[0].key_id, key0);
     assert_eq!(snaps.vanilla.entries[1].key_id, key1);
+    assert_eq!(snaps.vanilla.entries[0].winning_species, [1]);
+    assert_eq!(snaps.vanilla.entries[1].winning_species.len(), 0);
     server.shutdown().await?;
     Ok(())
 }
@@ -628,5 +631,58 @@ async fn malformed_frame_delivers_error_and_max_rooms_caps_queue_matches()
     assert_eq!(full.code, ProtocolErrorCode::RoomFull);
 
     server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_sqlite_match_never_announces_uncommitted_points()
+-> Result<(), Box<dyn std::error::Error>> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("match-reject-{nonce}.sqlite"));
+    assert!(!path.exists());
+    let cfg = ServerConfig {
+        storage: StorageLocation::File(path.clone()),
+        ..test_config()
+    };
+    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let team = BattleTeamSnapshot::new(&[monster(200, 100, 100, 100)])?;
+    let (mut a, mut b, id) =
+        start_matched_pair(server.local_addr(), ([1; 32], [2; 32]), (team, team)).await?;
+    server.storage().flush().await?;
+    let db = rusqlite::Connection::open(&path)?;
+    assert_eq!(server.hub().active_match_count(), 1);
+    let before = server.storage().snapshots();
+    db.execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON matches BEGIN SELECT RAISE(ABORT,'write rejected'); END;")?;
+    send_client(&mut a, &ClientMessage::Forfeit { match_id: id }).await?;
+    for ws in [&mut a, &mut b] {
+        let ServerMessage::MatchEnded(end) = recv_server(ws).await? else {
+            return Err("missing end".into());
+        };
+        assert_eq!((end.rating_delta_p0, end.rating_delta_p1), (0, 0));
+        assert_eq!(end.match_id, id);
+        assert_eq!(end.winner_side, 1);
+        assert_eq!(end.reason, MatchEndReason::Forfeit);
+        let ServerMessage::Error(error) = recv_server(ws).await? else {
+            return Err("missing persistence error".into());
+        };
+        assert_eq!(error.code, ProtocolErrorCode::InternalError);
+        assert_eq!(error.detail_code, 3);
+    }
+    server.storage().flush().await?;
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM matches", [], |row| row
+            .get::<_, u32>(0))?,
+        0
+    );
+    assert_eq!(server.storage().snapshots().vanilla.entries.len(), 0);
+    assert_eq!(server.hub().active_match_count(), 0);
+    assert_eq!(before, server.storage().snapshots());
+    assert!(server.storage().is_stale());
+    assert_eq!(server.storage().error_count(), 1);
+    drop((a, b, db));
+    server.shutdown().await?;
+    std::fs::remove_file(path)?;
     Ok(())
 }
