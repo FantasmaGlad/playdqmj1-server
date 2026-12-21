@@ -42,7 +42,7 @@ Public responses accept `GET` and `HEAD` only, carry `ETag`, `Cache-Control`, `R
 
 ## Verification
 
-1. Run unit and end-to-end tests (`tests/pvp_e2e.rs`, `tests/http_api.rs`, `tests/storage_and_rules.rs`): `cargo test --workspace --locked`
+1. Run unit and end-to-end tests (`tests/pvp_e2e.rs`, `tests/ws_lifecycle.rs`, `tests/http_api.rs`, `tests/storage_and_rules.rs`): `cargo test --workspace --locked`
 2. Check formatting and lints: `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings`
 3. Audit locked dependencies: `cargo deny --all-features --locked check`
 4. Measure concurrent turn resolution over loopback WebSockets: `cargo test --release --test hub_load -- --ignored --nocapture`. `HUB_LOAD_MATCHES` (default 200) and `HUB_LOAD_TURNS` (default 100, at most 199) set the load; the test prints turns per second and the p50, p99 and maximum latency of a turn.

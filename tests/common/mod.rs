@@ -1,4 +1,9 @@
-use std::net::SocketAddr;
+#![allow(
+    dead_code,
+    reason = "each test crate uses a different subset of these helpers"
+)]
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -9,6 +14,7 @@ use playdqmj1_core::proto::{
     build_auth_transcript, decode_server_frame, encode_client_frame, solve_pow,
 };
 use playdqmj1_core::sim::ActionKind;
+use playdqmj1_server::{ServerConfig, StorageLocation};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -123,4 +129,15 @@ pub fn single_order(
         count: 1,
         actions,
     })
+}
+
+pub fn test_config() -> ServerConfig {
+    ServerConfig {
+        admin_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        storage: StorageLocation::InMemory,
+        pow_difficulty: 4,
+        db_batch_ms: 10,
+        ..ServerConfig::default()
+    }
 }

@@ -143,6 +143,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     }
     let Some((ident, _key_lease)) = authenticate_socket(&mut socket, &state, &challenge).await
     else {
+        let _ = timeout(CLOSE_FLUSH_TIMEOUT, socket.close()).await;
         return;
     };
     let evict = Arc::new(Notify::new());
@@ -182,9 +183,10 @@ fn spawn_writer(
             let send_res = timeout(send_timeout, ws_tx.send(Message::Binary(payload))).await;
             if !matches!(send_res, Ok(Ok(()))) {
                 evict.notify_one();
-                break;
+                return;
             }
         }
+        let _ = timeout(send_timeout, ws_tx.close()).await;
     })
 }
 
@@ -199,7 +201,7 @@ async fn read_client_loop(
         let next = tokio::select! {
             biased;
             () = evict.notified() => return false,
-            _ = state.shutdown_rx.changed() => return false,
+            _ = state.shutdown_rx.changed() => return true,
             item = ws_rx.next() => item,
         };
         let Some(Ok(frame)) = next else {
@@ -211,7 +213,7 @@ async fn read_client_loop(
                     return true;
                 }
             }
-            Message::Close(_) | Message::Text(_) => return false,
+            Message::Close(_) | Message::Text(_) => return true,
             Message::Ping(_) | Message::Pong(_) => {}
         }
     }
