@@ -1,0 +1,185 @@
+mod admin;
+mod boards;
+mod response;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+
+use crate::auth::unix_timestamp_secs;
+use crate::net::limits::ConnectionLimiter;
+use crate::net::peer::client_ip;
+use crate::net::quota::{self, HttpQuota, QuotaError};
+use crate::net::ws::WsState;
+use crate::pvp::PvpHub;
+use crate::storage::StorageHandle;
+use boards::Boards;
+use response::{Document, PRIVATE, Problem, Result, SHARED, allow_cross_origin, utc};
+
+pub use boards::Query;
+pub use response::matches_tag;
+
+const SPEC: &[u8] = include_bytes!("openapi.json");
+
+#[derive(Debug)]
+pub(crate) struct Api {
+    storage: StorageHandle,
+    hub: PvpHub,
+    limiter: ConnectionLimiter,
+    trusted_proxy: Option<IpAddr>,
+    quota: HttpQuota,
+    boards: Boards,
+    spec: Document,
+    requests: AtomicU64,
+    limited: AtomicU64,
+    failures: AtomicU64,
+}
+
+impl Api {
+    pub(crate) fn new(ws: &WsState) -> std::result::Result<Arc<Self>, crate::ServerError> {
+        Self::build(ws).map(Arc::new).map_err(|_| {
+            crate::ServerError::Config("failed to prepare public documents".to_owned())
+        })
+    }
+
+    fn build(ws: &WsState) -> Result<Self> {
+        Ok(Self {
+            storage: ws.storage.clone(),
+            hub: ws.hub.clone(),
+            limiter: ws.limiter.clone(),
+            trusted_proxy: ws.trusted_proxy,
+            quota: HttpQuota::default(),
+            boards: Boards::new(&ws.storage)?,
+            spec: Document::new(Bytes::from_static(SPEC))?,
+            requests: AtomicU64::default(),
+            limited: AtomicU64::default(),
+            failures: AtomicU64::default(),
+        })
+    }
+
+    pub(crate) fn public(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/api/v1", any(handle))
+            .route("/api/v1/", any(handle))
+            .route("/api/v1/{*path}", any(handle))
+            .with_state(self.clone())
+    }
+
+    pub(crate) fn publish(
+        &self,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        self.boards.run(self.storage.clone(), shutdown)
+    }
+
+    fn status(&self, headers: &HeaderMap) -> Result<Response> {
+        let ready = self.ready();
+        let doc = Document::json(&serde_json::json!({
+            "status": if ready { "ok" } else { "degraded" },
+            "playersOnline": self.limiter.active_players(),
+            "activeMatches": self.hub.active_match_count(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "updatedAt": utc(unix_timestamp_secs())?,
+        }))?;
+        Ok(doc.respond(headers, if ready { SHARED } else { PRIVATE }))
+    }
+
+    fn route(&self, req: &Request) -> Result<Response> {
+        if !matches!(*req.method(), Method::GET | Method::HEAD) {
+            return Err(Problem(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method-not-allowed",
+            ));
+        }
+        let headers = req.headers();
+        if headers.contains_key(header::TRANSFER_ENCODING)
+            || headers
+                .get(header::CONTENT_LENGTH)
+                .is_some_and(|l| l != "0")
+        {
+            return Err(Problem(StatusCode::PAYLOAD_TOO_LARGE, "unexpected-body"));
+        }
+        let path = req.uri().path();
+        let query = req.uri().query();
+        if path == "/api/v1/leaderboards" {
+            let params = query.and_then(Query::parse).ok_or(Problem::INVALID)?;
+            return self.boards.respond(Some(params), headers, &self.storage);
+        }
+        if query.is_some() {
+            return Err(Problem::INVALID);
+        }
+        match path {
+            "/api/v1" | "/api/v1/" => Ok(Document::new(Bytes::from_static(
+                br#"{"openapi":"/api/v1/openapi.json"}"#,
+            ))?
+            .respond(headers, SHARED)),
+            "/api/v1/openapi.json" => Ok(self
+                .spec
+                .respond(headers, "public, max-age=300, must-revalidate")),
+            "/api/v1/status" => self.status(headers),
+            "/api/v1/stats" => self.boards.respond(None, headers, &self.storage),
+            "/api/v1/replays" => Ok(Document::new(Bytes::from_static(
+                br#"{"available":false,"items":[],"nextCursor":null}"#,
+            ))?
+            .respond(headers, SHARED)),
+            _ => Err(Problem(StatusCode::NOT_FOUND, "not-found")),
+        }
+    }
+
+    fn serve(&self, ip: IpAddr, req: &Request) -> Result<Response> {
+        let Ok(ip) = client_ip(ip, self.trusted_proxy, req.headers()) else {
+            let mut response =
+                Problem(StatusCode::BAD_REQUEST, "invalid-client-address").into_response();
+            quota::write_policy(response.headers_mut());
+            return Ok(response);
+        };
+        match self.quota.acquire(ip) {
+            Ok(permit) => {
+                let mut res = self.route(req).unwrap_or_else(IntoResponse::into_response);
+                let shared = res
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .is_some_and(|v| v.as_bytes().starts_with(b"public,"));
+                permit
+                    .write_headers(res.headers_mut(), shared)
+                    .map_err(|_| Problem::INTERNAL)?;
+                Ok(res)
+            }
+            Err(err) => {
+                let problem = if matches!(err, QuotaError::Limited { .. }) {
+                    self.limited.fetch_add(1, Ordering::Relaxed);
+                    Problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited")
+                } else {
+                    Problem::UNAVAILABLE
+                };
+                let mut res = problem.into_response();
+                err.write_headers(res.headers_mut())
+                    .map_err(|_| Problem::INTERNAL)?;
+                Ok(res)
+            }
+        }
+    }
+}
+
+async fn handle(
+    State(api): State<Arc<Api>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Response {
+    api.requests.fetch_add(1, Ordering::Relaxed);
+    let mut response = api
+        .serve(peer.ip(), &req)
+        .unwrap_or_else(IntoResponse::into_response);
+    allow_cross_origin(response.headers_mut());
+    if response.status().is_server_error() {
+        api.failures.fetch_add(1, Ordering::Relaxed);
+    }
+    response
+}

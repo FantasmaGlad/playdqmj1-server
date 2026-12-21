@@ -23,6 +23,9 @@ const TURN_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub struct ServerInstance {
     local_addr: SocketAddr,
+    admin_addr: SocketAddr,
+    publish_task: JoinHandle<()>,
+    admin_task: JoinHandle<Result<(), std::io::Error>>,
     storage: StorageHandle,
     hub: PvpHub,
     limiter: ConnectionLimiter,
@@ -34,49 +37,41 @@ pub struct ServerInstance {
 impl ServerInstance {
     pub async fn start(config: ServerConfig, rules: LoadedRules) -> Result<Self, ServerError> {
         config.validate()?;
-        let rules = Arc::new(rules);
-        let storage = StorageHandle::spawn(
-            &config.storage,
-            config.db_max_page_count,
-            WriterTiming {
-                batch: Duration::from_millis(config.db_batch_ms),
-                recovery: Duration::from_millis(config.db_recovery_ms),
-            },
-            config.db_queue_capacity,
-        )?;
-        let hub = PvpHub::new(
-            Arc::clone(&rules),
-            storage.clone(),
-            config.max_rooms,
-            config.max_queue_size,
-            config.max_spectators_per_room,
-            Duration::from_secs(config.turn_timeout_secs),
-        );
-        let limiter = ConnectionLimiter::new(
-            config.max_connections,
-            config.max_per_ip,
-            config.max_per_key,
-        );
-        let registry = SessionRegistry::new();
+        let public = TcpListener::bind(config.bind_addr).await?;
+        let internal = TcpListener::bind(config.admin_bind_addr).await?;
+        let local_addr = public.local_addr()?;
+        let admin_addr = internal.local_addr()?;
+        Self::serve(&config, rules, public, internal, local_addr, admin_addr)
+    }
+
+    fn serve(
+        config: &ServerConfig,
+        rules: LoadedRules,
+        public: TcpListener,
+        internal: TcpListener,
+        local_addr: SocketAddr,
+        admin_addr: SocketAddr,
+    ) -> Result<Self, ServerError> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let ws_state = WsState {
-            rules,
-            storage: storage.clone(),
-            hub: hub.clone(),
-            limiter: limiter.clone(),
-            registry: registry.clone(),
-            pow_difficulty: config.pow_difficulty,
-            auth_timeout: Duration::from_secs(config.auth_timeout_secs),
-            send_timeout: Duration::from_secs(config.send_timeout_secs),
-            max_frames_per_sec: config.max_frames_per_sec,
-            frame_burst: config.frame_burst,
-            outbound_queue_capacity: config.outbound_queue_capacity,
-            shutdown_rx: shutdown_rx.clone(),
-        };
-        let sweep_task = spawn_turn_sweep(hub.clone(), registry, shutdown_rx.clone());
-        let (local_addr, task) = spawn_http_server(config.bind_addr, ws_state, shutdown_rx).await?;
+        let ws_state = build_state(config, rules, shutdown_rx.clone())?;
+        let storage = ws_state.storage.clone();
+        let hub = ws_state.hub.clone();
+        let limiter = ws_state.limiter.clone();
+        let api = crate::api::Api::new(&ws_state)?;
+        let sweep_task =
+            spawn_turn_sweep(hub.clone(), ws_state.registry.clone(), shutdown_rx.clone());
+        let publish_task = api.publish(shutdown_rx.clone());
+        let app = Router::new()
+            .route("/ws", get(ws_upgrade))
+            .with_state(ws_state)
+            .merge(api.public());
+        let admin_task = spawn_http_server(internal, api.internal(), shutdown_rx.clone());
+        let task = spawn_http_server(public, app, shutdown_rx);
         Ok(Self {
             local_addr,
+            admin_addr,
+            publish_task,
+            admin_task,
             storage,
             hub,
             limiter,
@@ -88,6 +83,10 @@ impl ServerInstance {
 
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub const fn admin_addr(&self) -> SocketAddr {
+        self.admin_addr
     }
 
     pub const fn storage(&self) -> &StorageHandle {
@@ -104,32 +103,27 @@ impl ServerInstance {
 
     pub async fn shutdown(self) -> Result<(), ServerError> {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.sweep_task.await;
-        match self.task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(io_err)) => {
-                let _ = self.storage.shutdown().await;
-                return Err(ServerError::Io(io_err));
-            }
-            Err(join_err) => {
-                tracing::error!(error = %join_err, "http server task join error");
-            }
-        }
-        self.storage.shutdown().await
+        let (sweep, publish, public, admin) = tokio::join!(
+            self.sweep_task,
+            self.publish_task,
+            self.task,
+            self.admin_task
+        );
+        let result = self.storage.shutdown().await;
+        sweep.map_err(std::io::Error::other)?;
+        publish.map_err(std::io::Error::other)?;
+        public.map_err(std::io::Error::other)??;
+        admin.map_err(std::io::Error::other)??;
+        result
     }
 }
 
-async fn spawn_http_server(
-    bind_addr: SocketAddr,
-    ws_state: WsState,
+fn spawn_http_server(
+    listener: TcpListener,
+    app: Router,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(SocketAddr, JoinHandle<Result<(), std::io::Error>>), ServerError> {
-    let app = Router::new()
-        .route("/ws", get(ws_upgrade))
-        .with_state(ws_state);
-    let listener = TcpListener::bind(bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    let task = tokio::spawn(async move {
+) -> JoinHandle<Result<(), std::io::Error>> {
+    tokio::spawn(async move {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -138,8 +132,7 @@ async fn spawn_http_server(
             let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
         })
         .await
-    });
-    Ok((local_addr, task))
+    })
 }
 
 fn spawn_turn_sweep(
@@ -162,5 +155,52 @@ fn spawn_turn_sweep(
                 }
             }
         }
+    })
+}
+
+fn build_state(
+    config: &ServerConfig,
+    rules: LoadedRules,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<WsState, ServerError> {
+    let rules = Arc::new(rules);
+    let storage = StorageHandle::spawn(
+        &config.storage,
+        config.db_max_page_count,
+        WriterTiming {
+            batch: Duration::from_millis(config.db_batch_ms),
+            recovery: Duration::from_millis(config.db_recovery_ms),
+        },
+        config.db_queue_capacity,
+    )?;
+    let hub = PvpHub::new(
+        Arc::clone(&rules),
+        storage.clone(),
+        config.max_rooms,
+        config.max_queue_size,
+        config.max_spectators_per_room,
+        Duration::from_secs(config.turn_timeout_secs),
+    );
+    let limiter = ConnectionLimiter::new(
+        config.max_connections,
+        config.max_per_ip,
+        config.max_per_key,
+    );
+    let registry = SessionRegistry::new();
+
+    Ok(WsState {
+        trusted_proxy: config.trusted_proxy,
+        rules,
+        storage,
+        hub,
+        limiter,
+        registry,
+        pow_difficulty: config.pow_difficulty,
+        auth_timeout: Duration::from_secs(config.auth_timeout_secs),
+        send_timeout: Duration::from_secs(config.send_timeout_secs),
+        max_frames_per_sec: config.max_frames_per_sec,
+        frame_burst: config.frame_burst,
+        outbound_queue_capacity: config.outbound_queue_capacity,
+        shutdown_rx,
     })
 }

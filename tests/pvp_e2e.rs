@@ -20,6 +20,7 @@ type TestWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn test_config() -> ServerConfig {
     ServerConfig {
+        admin_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         storage: StorageLocation::InMemory,
         pow_difficulty: 4,

@@ -61,6 +61,10 @@ impl ConnectionLimiter {
         })
     }
 
+    pub fn active_players(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.per_key.len())
+    }
+
     pub fn active_connections(&self) -> usize {
         self.inner.lock().map_or(0, |g| g.total)
     }
