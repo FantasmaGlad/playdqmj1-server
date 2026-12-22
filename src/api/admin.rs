@@ -41,22 +41,20 @@ impl Api {
         page.counter("playdqmj1_api_requests", self.requests.value())?;
         page.counter("playdqmj1_api_limited", self.limited.value())?;
         page.counter("playdqmj1_api_failures", self.failures.value())?;
-        page.counter(
-            "playdqmj1_websocket_evictions",
-            self.limiter.refusals().evictions.value(),
-        )?;
+        page.counter("playdqmj1_websocket_evictions", self.registry.evictions())?;
         page.causes("playdqmj1_rejections", &self.rejections())?;
         self.durations(&mut page)?;
         Ok(page.finish())
     }
 
-    fn rejections(&self) -> [(&'static str, u64); 8] {
+    fn rejections(&self) -> [(&'static str, u64); 9] {
         let websocket = self.limiter.refusals();
         [
             ("tcp_capacity", self.sockets.refused()),
             ("websocket_capacity", websocket.capacity.value()),
             ("websocket_client", websocket.client.value()),
             ("websocket_player", websocket.player.value()),
+            ("websocket_invalid_address", websocket.address.value()),
             ("http_client", self.limited.value()),
             ("http_capacity", self.saturated.value()),
             ("http_invalid_address", self.unidentified.value()),

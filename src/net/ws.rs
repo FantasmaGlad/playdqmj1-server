@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::error::Error;
+use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -11,7 +12,7 @@ use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use playdqmj1_core::proto::{
     AuthAccepted, ClientMessage, MAX_FRAME_LEN, ProtocolErrorCode, ProtocolErrorFrame,
-    ServerMessage, decode_client_frame, encode_server_frame,
+    ServerMessage, decode_client_frame,
 };
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
@@ -19,86 +20,12 @@ use tokio::time::timeout;
 use crate::auth::{AuthChallenge, Player, unix_timestamp_secs};
 use crate::error::ServerError;
 use crate::net::limits::{ConnectionLimiter, FrameRateLimiter, IpLease, KeyLease};
+use crate::net::registry::{SessionRegistry, encode_message_bytes};
 use crate::pvp::{Delivery, PvpHub, SessionId, SessionIdentity};
 use crate::rules::LoadedRules;
 use crate::storage::{PlayerUpsert, StorageHandle};
 
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-
-#[derive(Debug, Clone)]
-struct SessionSlot {
-    tx: mpsc::Sender<Bytes>,
-    evict: Arc<Notify>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionRegistry {
-    slots: Arc<Mutex<BTreeMap<SessionId, SessionSlot>>>,
-}
-
-impl Default for SessionRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SessionRegistry {
-    pub fn new() -> Self {
-        Self {
-            slots: Arc::new(Mutex::new(BTreeMap::new())),
-        }
-    }
-
-    pub fn insert(&self, id: SessionId, tx: mpsc::Sender<Bytes>, evict: Arc<Notify>) {
-        if let Ok(mut guard) = self.slots.lock() {
-            guard.insert(id, SessionSlot { tx, evict });
-        }
-    }
-
-    pub fn remove(&self, id: SessionId) {
-        if let Ok(mut guard) = self.slots.lock() {
-            guard.remove(&id);
-        }
-    }
-
-    pub async fn deliver(&self, hub: &PvpHub, deliveries: Vec<Delivery>) {
-        let (awaiting, ready): (Vec<_>, Vec<_>) =
-            deliveries.into_iter().partition(Delivery::awaits_rating);
-        self.dispatch(&ready);
-        for delivery in awaiting {
-            self.dispatch(&hub.confirm(delivery).await);
-        }
-    }
-
-    fn dispatch(&self, deliveries: &[Delivery]) {
-        for delivery in deliveries {
-            if delivery.recipients.is_empty() {
-                continue;
-            }
-            let Some(encoded) = encode_message_bytes(&delivery.message) else {
-                continue;
-            };
-            let targets = self.lookup_slots(&delivery.recipients);
-            for (session_id, slot) in targets {
-                if slot.tx.try_send(encoded.clone()).is_err() {
-                    tracing::warn!(session_id, "evicting slow ws consumer");
-                    self.remove(session_id);
-                    slot.evict.notify_one();
-                }
-            }
-        }
-    }
-
-    fn lookup_slots(&self, recipients: &[SessionId]) -> Vec<(SessionId, SessionSlot)> {
-        let Ok(guard) = self.slots.lock() else {
-            return Vec::new();
-        };
-        recipients
-            .iter()
-            .filter_map(|&id| guard.get(&id).cloned().map(|slot| (id, slot)))
-            .collect()
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct WsState {
@@ -126,6 +53,7 @@ pub async fn ws_upgrade(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let Ok(ip) = crate::net::peer::client_ip(addr.ip(), state.trusted_proxy, &headers) else {
+        state.limiter.refusals().address.increment();
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Some(ip_lease) = state.limiter.try_acquire_ip(ip) else {
@@ -155,7 +83,8 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
         .insert(ident.session_id, out_tx, Arc::clone(&evict));
 
     let (ws_tx, mut ws_rx) = socket.split();
-    let mut writer_task = spawn_writer(ws_tx, out_rx, Arc::clone(&evict));
+    let registry = state.registry.clone();
+    let mut writer_task = tokio::spawn(write_frames(ws_tx, out_rx, registry, ident.session_id));
 
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
@@ -185,20 +114,29 @@ async fn open_session(
     authenticate_socket(socket, state, &challenge).await
 }
 
-fn spawn_writer(
+async fn write_frames(
     mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
     mut out_rx: mpsc::Receiver<Bytes>,
-    evict: Arc<Notify>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(payload) = out_rx.recv().await {
-            if ws_tx.send(Message::Binary(payload)).await.is_err() {
-                evict.notify_one();
-                return;
+    registry: SessionRegistry,
+    session_id: SessionId,
+) {
+    while let Some(payload) = out_rx.recv().await {
+        if let Err(err) = ws_tx.send(Message::Binary(payload)).await {
+            if is_stalled(&err) {
+                registry.evict(session_id);
+            } else if let Some(slot) = registry.take(session_id) {
+                slot.evict.notify_one();
             }
+            return;
         }
-        let _ = ws_tx.close().await;
-    })
+    }
+    let _ = ws_tx.close().await;
+}
+
+fn is_stalled(err: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |&err| err.source())
+        .filter_map(|err| err.downcast_ref::<io::Error>())
+        .any(|err| err.kind() == io::ErrorKind::TimedOut)
 }
 
 async fn read_client_loop(
@@ -351,12 +289,6 @@ async fn recv_and_verify_auth(
     Some(auth)
 }
 
-fn encode_message_bytes(msg: &ServerMessage) -> Option<Bytes> {
-    let mut buf = [0u8; MAX_FRAME_LEN];
-    let len = encode_server_frame(msg, &mut buf).ok()?;
-    Some(Bytes::copy_from_slice(&buf[..len]))
-}
-
 async fn send_direct(
     socket: &mut WebSocket,
     msg: &ServerMessage,
@@ -387,20 +319,14 @@ async fn send_error(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn slow_consumer_triggers_evict_notify_and_removes_slot() {
-        let registry = SessionRegistry::new();
-        let (tx, _rx_stalled) = mpsc::channel::<Bytes>(1);
-        let evict = Arc::new(Notify::new());
-        registry.insert(42, tx, Arc::clone(&evict));
-
-        let d1 = [Delivery::single(42, ServerMessage::Pong { seq: 1 })];
-        let d2 = [Delivery::single(42, ServerMessage::Pong { seq: 2 })];
-        registry.dispatch(&d1);
-        registry.dispatch(&d2);
-
-        let notified = timeout(Duration::from_millis(100), evict.notified()).await;
-        assert!(notified.is_ok());
-        assert!(registry.lookup_slots(&[42]).is_empty());
+    #[test]
+    fn only_a_stalled_socket_is_a_slow_consumer() {
+        for (kind, stalled) in [
+            (io::ErrorKind::TimedOut, true),
+            (io::ErrorKind::ConnectionReset, false),
+        ] {
+            let nested = axum::Error::new(axum::Error::new(io::Error::from(kind)));
+            assert_eq!(is_stalled(&nested), stalled, "{kind}");
+        }
     }
 }

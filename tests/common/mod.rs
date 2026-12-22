@@ -15,6 +15,7 @@ use playdqmj1_core::proto::{
 };
 use playdqmj1_core::sim::ActionKind;
 use playdqmj1_server::{ServerConfig, StorageLocation};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -108,6 +109,19 @@ pub async fn connect_and_auth(
         return Err("expected AuthAccepted".into());
     };
     Ok((ws, key_id, hello))
+}
+
+pub async fn metric(admin: SocketAddr, name: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut tcp = TcpStream::connect(admin).await?;
+    tcp.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut page = String::new();
+    timeout(Duration::from_secs(5), tcp.read_to_string(&mut page)).await??;
+    let value = page
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .ok_or_else(|| format!("no metric {name}"))?;
+    Ok(value.parse()?)
 }
 
 pub fn single_order(

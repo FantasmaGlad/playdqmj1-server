@@ -268,6 +268,7 @@ async fn trusted_proxy_separates_http_and_ws_quotas() -> TestResult {
     for rejection in [
         "{cause=\"websocket_client\"} 4",
         "{cause=\"websocket_capacity\"} 0",
+        "{cause=\"websocket_invalid_address\"} 1",
         "{cause=\"http_client\"} 1",
         "{cause=\"http_invalid_address\"} 1",
     ] {
@@ -288,6 +289,8 @@ async fn verify_websocket_pairs(addr: SocketAddr) -> TestResult {
         req.headers_mut().insert("x-real-ip", ip.parse()?);
         Ok(req)
     };
+    let unidentified = connect_async(format!("ws://{addr}/ws")).await;
+    assert!(matches!(unidentified, Err(Error::Http(res)) if res.status() == 400));
     let mut open = Vec::new();
     for (first, same_client) in [
         ("192.0.2.1", "192.0.2.1"),

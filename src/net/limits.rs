@@ -31,7 +31,7 @@ pub(crate) struct Refusals {
     pub(crate) capacity: Counter,
     pub(crate) client: Counter,
     pub(crate) player: Counter,
-    pub(crate) evictions: Counter,
+    pub(crate) address: Counter,
 }
 
 impl ConnectionLimiter {
@@ -89,10 +89,6 @@ impl ConnectionLimiter {
             limiter: Arc::clone(&self.inner),
             key_id,
         })
-    }
-
-    pub fn record_eviction(&self) {
-        self.refusals.evictions.increment();
     }
 
     pub(crate) fn refusals(&self) -> &Refusals {
