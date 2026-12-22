@@ -103,6 +103,42 @@ check_restoration() {
   rm "$work/behaviour/1.0.0/unhealthy"
 }
 
+check_return_to_the_replaced_database() {
+  begin
+  run --restore "$(newest_copy)"
+  sqlite3 "$(kept_databases replaced)" "VACUUM INTO '$work/undone'"
+  zstd --quiet "$work/undone"
+  accepts "the replaced database is a copy like another" "server 1.0.0 none" --restore "$work/undone.zst"
+  holds "its later writes are back" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 player 1.0.0"
+}
+
+check_large_copy() {
+  local size
+  begin
+  size=$(zstd --quiet --decompress --stdout "$(newest_copy)" | wc -c)
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES="$((size - 1))"
+  refuses "a copy larger than any database of the server" "holds more than $((size - 1)) bytes" --restore "$(newest_copy)"
+  holds "the server keeps its database after it" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 player"
+  holds "nothing is left of the large copy" nothing_is_prepared
+  adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES="$size"
+  accepts "a copy of the largest size is restored" "server 1.0.0 none" --restore "$(newest_copy)"
+  mv "$work/complete" "$work/playdqmj1-install"
+}
+
+check_other_file_system() {
+  local shared
+  shared="/dev/shm/playdqmj1-restore-$$.sqlite"
+  begin
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" DATABASE="$shared"
+  sqlite3 "$shared" "CREATE TABLE log(version)"
+  refuses "a restoration on a file system of its own" "/dev/shm is a file system of its own" --restore "$(newest_copy)"
+  holds "the server is not stopped for it" test -z "$(grep '^stop' "$work/state/systemctl")"
+  rm "$shared"
+  mv "$work/complete" "$work/playdqmj1-install"
+}
+
 check_lost_databases() {
   local name
   for name in damaged empty absent; do
@@ -116,6 +152,25 @@ check_lost_databases() {
     accepts "a database that is $name is replaced" "server 1.0.0 none" --restore "$(newest_copy)"
     holds "the server runs on the copy ($name)" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
   done
+  begin
+  power_off
+  rm "$work"/var/playdqmj1.sqlite*
+  head -c 8192 /dev/urandom > "$work/var/playdqmj1.sqlite"
+  echo /restored > "$work/state/no-move"
+  run --restore "$(newest_copy)"
+  rm "$work/state/no-move"
+  power_on
+  holds "the replacement of a damaged database is finished at the next start" \
+    world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  begin
+  cp "$(newest_copy)" "$work/older.sqlite.zst"
+  compress_newer_schema
+  power_off
+  rm "$work"/var/playdqmj1.sqlite*
+  run --restore "$(newest_copy)"
+  holds "a copy that is newer than the server takes the place of a lost database" test "$status $(rows schema_meta)" = "1 2 3"
+  accepts "a second restoration corrects it" "server 1.0.0 none" --restore "$work/older.sqlite.zst"
+  holds "the server runs on the second copy" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
 }
 
 check_arguments() {
@@ -124,8 +179,20 @@ check_arguments() {
   refuses "a restoration of two copies" "Usage:" --restore "$(newest_copy)" "$(newest_copy)"
   refuses "a copy given by a relative path" "is not the absolute path of a copy" --restore backups/copy.zst
   refuses "a copy whose name cannot be recorded" "is not the absolute path of a copy" --restore "$(newest_copy)"$'\nblocked=yes'
+  ln -s "$(newest_copy)" "$work/link.zst"
+  refuses "a copy given by a symbolic link" "is a symbolic link" --restore "$work/link.zst"
   rm "$work/root/current/server"
   refuses "a restoration before any installation" "no version of server is active" --restore "$(newest_copy)"
+}
+
+check_cut_during_the_start() {
+  begin
+  cut_during_health_check server 1.0.0 --restore "$(newest_copy)"
+  power_on
+  holds "a restoration that is cut while the server starts is finished" \
+    world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0 1.0.0"
+  holds "the journal does not deny it" test "$(grep -c 'did not begin' "$work/state/journal")" = 0
+  holds "it says that the database is restored" says "the database is restored from $(newest_copy)"
 }
 
 check_unfinished_restoration() {
@@ -199,10 +266,37 @@ check_interrupted_activation() {
   rm "$work/behaviour/2.0.0/unhealthy"
 }
 
+check_restoration_of_a_choice() {
+  local older="$work/original.sqlite.zst" marker
+  wait_for_a_choice
+  marker=$(cat "$work/root/pending/server")
+  cp "$(newest_copy)" "$older"
+  echo /current/server > "$work/state/no-remove"
+  run --restore "$older"
+  rm "$work/state/no-remove"
+  holds "a restoration that cannot begin leaves the choice and its copy" test "$status $(cat "$work/root/pending/server")" = "1 $marker"
+  holds "the refused version runs again after it" running_is 2.0.0
+  echo /current/server > "$work/state/kill-before-removal"
+  run --restore "$older"
+  rm "$work/state/kill-before-removal"
+  holds "the copy that the choice needs is still recorded" grep -qxF "$(grep '^copy=' <<< "$marker")" "$work/root/pending/server"
+  power_on
+  holds "a restoration that is cut before its first change leaves the choice and its copy" \
+    test "$(active server) $(cat "$work/root/pending/server")" = "server 2.0.0 1.0.0 $marker"
+  holds "the journal says that nothing began" says "the restoration from $older did not begin, the database is kept"
+  accepts "the rollback uses the copy of the activation" "server 1.0.0 none" --rollback server
+  holds "it names this copy" says "the database is restored from $(newest_copy)"
+}
+
 check_unusable_copies
 check_restoration
+check_return_to_the_replaced_database
+check_large_copy
+check_other_file_system
 check_lost_databases
 check_arguments
+check_cut_during_the_start
 check_unfinished_restoration
 check_interrupted_activation
+check_restoration_of_a_choice
 [ "$failures" -eq 0 ]

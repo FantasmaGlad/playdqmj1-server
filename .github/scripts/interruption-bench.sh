@@ -31,7 +31,7 @@ STUB
 export PATH=$REAL_PATH
 [[ "$*" == *--decompress* ]] || exec zstd "$@"
 if [ -e "$WORK/state/no-room" ]; then
-  exec zstd "${@:1:$#-2}" --stdout > /dev/full
+  exec zstd "$@" > /dev/full
 fi
 if [ -e "$WORK/state/write-meanwhile" ]; then
   rm "$WORK/state/write-meanwhile"
@@ -54,10 +54,13 @@ restore_world() {
 }
 
 cut_during_health_check() {
-  local pid
+  local pid command=("$1" "$2")
+  if [ "$#" -gt 2 ]; then
+    command=("${@:3}")
+  fi
   touch "$work/behaviour/$2/unhealthy"
   rm -f "$work/state/probed"
-  PATH="$work/bin:$PATH" setsid "$work/playdqmj1-install" "$1" "$2" > "$work/first" 2>&1 &
+  PATH="$work/bin:$PATH" setsid "$work/playdqmj1-install" "${command[@]}" > "$work/first" 2>&1 &
   pid=$!
   wait_for "$work/root/pending/$1"
   if [ "$1" = server ]; then

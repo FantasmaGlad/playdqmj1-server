@@ -20,6 +20,7 @@ readonly RESUME_TOOLS=(zstd sqlite3 flock logger systemctl)
 readonly MAX_PROOF_BYTES=1048576
 readonly MAX_ARCHIVE_BYTES=134217728
 readonly MAX_TREE_BYTES=268435456
+readonly MAX_DATABASE_BYTES=268435456
 readonly BLOCK_BYTES=4096
 readonly HEALTH_ATTEMPTS=20
 readonly LONGEST_ACTIVATION=600
@@ -40,6 +41,7 @@ former=
 former_previous=
 schema=
 copy=
+waiting=
 moving=
 blocked=
 began=
@@ -312,7 +314,7 @@ save_database() {
 write_marker() {
   local marker="$PENDING/$component"
   printf '%s=%s\n' refused "$refused" former "$former" former_previous "$former_previous" \
-    schema "$schema" copy "$copy" moving "$moving" blocked "$blocked" began "$began" replaced "$replaced" > "$marker.new" \
+    schema "$schema" copy "${waiting:-$copy}" asked "${waiting:+$copy}" moving "$moving" blocked "$blocked" began "$began" replaced "$replaced" > "$marker.new" \
     && sync "$marker.new" \
     && mv --no-target-directory "$marker.new" "$marker" \
     && sync "$PENDING"
@@ -324,11 +326,11 @@ clear_marker() {
 }
 
 read_marker() {
-  local name value path="^($PATH_FORM)?\$" number='((0|[1-9][0-9]{0,5})\.){2}(0|[1-9][0-9]{0,5})'
-  refused='' former='' former_previous='' schema='' copy='' moving='' blocked='' began='' replaced=''
+  local name value asked='' path="^($PATH_FORM)?\$" number='((0|[1-9][0-9]{0,5})\.){2}(0|[1-9][0-9]{0,5})'
+  refused='' former='' former_previous='' schema='' copy='' waiting='' moving='' blocked='' began='' replaced=''
   while IFS='=' read -r name value; do
     case "$name" in
-      refused | former | former_previous | schema | copy | moving | blocked | began | replaced) printf -v "$name" '%s' "$value" ;;
+      refused | former | former_previous | schema | copy | asked | moving | blocked | began | replaced) printf -v "$name" '%s' "$value" ;;
       *) return 1 ;;
     esac
   done < "$PENDING/$component"
@@ -339,17 +341,27 @@ read_marker() {
   if [ -n "$copy" ]; then
     [ -n "$schema" ] || return 1
   else
-    [ -z "$schema$moving$blocked" ] || return 1
+    [ -z "$schema$asked$moving$blocked" ] || return 1
   fi
-  [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]]
+  [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$asked" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]] \
+    || return 1
+  if [ -n "$asked" ]; then
+    [ -n "$moving" ] || return 1
+    waiting=$copy
+    copy=$asked
+  fi
 }
 
 is_restoration() {
   [ "$refused" = "$former" ]
 }
 
+is_asked() {
+  is_restoration || [ -n "$waiting" ]
+}
+
 operation() {
-  if is_restoration; then
+  if is_asked; then
     echo "the restoration from $copy"
   else
     echo "the activation of ${1:-$component $refused}"
@@ -367,7 +379,9 @@ return_database() {
     file+="/$(basename "$DATABASE")"
     if half_moved "$file"; then
       stop_server && swap_database "$file" "$moving"
-    elif is_restoration; then
+    elif is_moved "$file"; then
+      say "the database is restored from $copy"
+    elif is_asked; then
       finish_restoration "$file"
     else
       moving=
@@ -377,13 +391,18 @@ return_database() {
 }
 
 finish_restoration() {
-  if [ -L "$ROOT/current/$component" ]; then
+  if [ -L "$ROOT/current/$component" ] || [ -z "$moving" ]; then
     say "$(operation) did not begin, the database is kept"
-  elif [ -n "$moving" ] && [ -f "$moving/restored" ]; then
-    stop_server && put_back_copy "$1"
   else
-    say "the database is restored from $copy"
+    stop_server && put_back_copy "$1"
   fi
+}
+
+forget_request() {
+  copy=$waiting
+  waiting=
+  moving=
+  blocked=yes
 }
 
 return_whole_database() {
@@ -470,6 +489,10 @@ half_moved() {
   done
 }
 
+is_moved() {
+  [ -n "$moving" ] && [ -e "$1" ] && [ ! -e "$moving/restored" ]
+}
+
 forget_prepared() {
   rm -rf "$(dirname "$(dirname "$1")")"/.playdqmj1-restore.*
   prepared=
@@ -505,8 +528,10 @@ copy_state() {
 }
 
 try_copy() {
-  if ! zstd --quiet --decompress "$copy" -o "$1"; then
+  if ! decompress "$1"; then
     echo unchecked
+  elif is_oversized "$1"; then
+    echo unusable
   elif is_sound "$1"; then
     echo sound
   elif [ ! -e "$1" ]; then
@@ -516,9 +541,22 @@ try_copy() {
   fi
 }
 
+decompress() {
+  zstd --quiet --decompress --stdout "$copy" | head --bytes="$((MAX_DATABASE_BYTES + 1))" > "$1" || is_oversized "$1"
+}
+
+is_oversized() {
+  [ "$(stat --format=%s "$1")" -gt "$MAX_DATABASE_BYTES" ]
+}
+
 check_copy() {
   local directory=$1 restored=$2
-  zstd --quiet --decompress "$copy" -o "$restored" && is_sound "$restored" || return 1
+  decompress "$restored" || return 1
+  if is_oversized "$restored"; then
+    complain "$copy holds more than $MAX_DATABASE_BYTES bytes, the limit of the database"
+    return 1
+  fi
+  is_sound "$restored" || return 1
   chown --reference="$directory" "$restored" && chmod 0600 "$restored" \
     && sync "$restored" \
     && sync "$(dirname "$restored")"
@@ -555,8 +593,6 @@ swap_database() {
     return 1
   fi
   say "the database is restored from $copy"
-  moving=
-  write_marker
 }
 
 begin_move() {
@@ -566,6 +602,9 @@ begin_move() {
   if ! write_marker || ! point "$ROOT/current/$component" ''; then
     moving=$former_moving
     blocked=$former_blocked
+    if [ -n "$waiting" ] && [ -z "$moving" ]; then
+      forget_request
+    fi
     write_marker || complain "$PENDING/$component could not be written"
     return 1
   fi
@@ -660,6 +699,7 @@ settle_marker() {
   else
     refused=$former
     IFS=, read -r former former_previous schema copy began <<< "$replaced"
+    waiting=
     moving=
     blocked=yes
     replaced=
@@ -768,6 +808,11 @@ recover_component() {
 
 read_interrupted() {
   read_marker || fail "$PENDING/$component does not describe an activation: compare --status with the running version, then remove this file"
+  if [ -n "$waiting" ] && [ -L "$ROOT/current/$component" ] && [ -e "$moving/restored" ]; then
+    say "$(operation) did not begin, the database is kept"
+    forget_request
+    write_marker || fail "$PENDING/$component could not be written"
+  fi
 }
 
 resume() {
@@ -802,6 +847,7 @@ accept_interrupted() {
 }
 
 require_copy() {
+  [ ! -L "$1" ] || fail "$1 is a symbolic link, give the path of the copy itself: the database is left as it is"
   [[ "$1" =~ ^$PATH_FORM$ && -f "$1" ]] || fail "\"$1\" is not the absolute path of a copy, the database is left as it is"
 }
 
@@ -811,6 +857,7 @@ describe_restoration() {
   former=$refused
   former_previous=$(version_at "$ROOT/previous/$component")
   schema=$(schema_version 2> /dev/null) || schema=
+  waiting=
   moving=
   blocked=
   began=$(date +%s)
@@ -836,6 +883,7 @@ restore_database() {
   file="$(state_directory)/$(basename "$DATABASE")"
   if [ -e "$PENDING/$component" ]; then
     read_interrupted
+    waiting=$copy
   else
     describe_restoration
   fi
@@ -874,6 +922,7 @@ activate() {
   refused=$1
   schema=
   copy=
+  waiting=
   moving=
   blocked=
   former=$(version_at "$ROOT/current/$component")
