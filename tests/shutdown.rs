@@ -11,6 +11,7 @@ use common::{
     Folder, TestResult, TestWs, close_frame, ended, login, send_client, single_order,
     start_private, start_ranked, team,
 };
+use futures_util::StreamExt;
 use playdqmj1_core::proto::{ClientMessage, MatchEndReason};
 use playdqmj1_core::sim::ActionKind;
 use tokio::time::timeout;
@@ -152,7 +153,7 @@ async fn a_server_stopped_during_matches_writes_no_result() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_result_acquired_before_the_stop_is_written() -> TestResult {
+async fn a_result_acquired_before_the_stop_is_written_and_told() -> TestResult {
     let folder = Folder::new()?;
     let server = folder.serve(|_| {}).await?;
     let addr = server.local_addr();
@@ -168,14 +169,17 @@ async fn a_result_acquired_before_the_stop_is_written() -> TestResult {
     })
     .await?;
     let stopping = tokio::spawn(server.shutdown());
-    assert_told_of_the_stop(&mut first).await?;
+    let early = timeout(Duration::from_millis(50), first.next()).await;
+    assert!(early.is_err(), "the stop awaits the result: {early:?}");
     external.execute_batch("COMMIT")?;
-    let end = ended(&mut second).await?;
-    assert_eq!(
-        (end.reason, end.rating_delta_p0),
-        (MatchEndReason::Forfeit, 16)
-    );
-    assert_told_of_the_stop(&mut second).await?;
+    for ws in [&mut first, &mut second] {
+        let end = ended(ws).await?;
+        assert_eq!(
+            (end.reason, end.rating_delta_p0),
+            (MatchEndReason::Forfeit, 16)
+        );
+        assert_told_of_the_stop(ws).await?;
+    }
     timeout(PATIENCE, stopping).await???;
     assert_eq!(written(&folder)?, one_result());
     Ok(())

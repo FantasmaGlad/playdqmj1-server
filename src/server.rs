@@ -127,16 +127,9 @@ impl ServerInstance {
         self.sockets.open()
     }
 
-    async fn close_matches(&self) {
-        let WsState { hub, registry, .. } = &self.state;
-        let closed = registry.deliver(hub, hub.stop());
-        if timeout(self.shutdown_timeout, closed).await.is_err() {
-            tracing::error!("ranked results still unwritten when stopping");
-        }
-    }
-
     pub async fn shutdown(self) -> Result<(), ServerError> {
-        self.close_matches().await;
+        let WsState { hub, registry, .. } = &self.state;
+        close_matches(hub, registry, self.shutdown_timeout).await;
         let _ = self.shutdown_tx.send(true);
         let (sweep, publish, public, admin) = tokio::join!(
             self.sweep_task,
@@ -150,6 +143,16 @@ impl ServerInstance {
         public.map_err(std::io::Error::other)?;
         admin.map_err(std::io::Error::other)?;
         result
+    }
+}
+
+async fn close_matches(hub: &PvpHub, registry: &SessionRegistry, limit: Duration) {
+    let closed = async {
+        registry.deliver(hub, hub.stop()).await;
+        hub.results_told().await;
+    };
+    if timeout(limit, closed).await.is_err() {
+        tracing::error!("ranked results still unwritten when stopping");
     }
 }
 
@@ -319,6 +322,24 @@ mod tests {
             return Err("expected MatchEnded".into());
         };
         assert_eq!((end.rating_delta_p0, end.rating_delta_p1), (7, -7));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_result_that_storage_never_confirms_does_not_hold_the_stop() -> TestResult {
+        let (storage, _commands) = StorageHandle::unserved(4);
+        let rules = Arc::new(LoadedRules::synthetic()?);
+        let hub = PvpHub::new(rules, storage, 8, 8, 4, Duration::ZERO);
+        let registry = SessionRegistry::new();
+        let _player = queue_player(&hub, &registry, 1)?;
+        let _opponent = queue_player(&hub, &registry, 2)?;
+        let unconfirmed = hub.expire_timed_out_turns(Instant::now());
+        assert!(unconfirmed[0].awaits_rating());
+        let closed = close_matches(&hub, &registry, Duration::from_millis(20));
+        timeout(Duration::from_secs(5), closed).await?;
+        let told = hub.results_told();
+        drop(unconfirmed);
+        timeout(Duration::from_secs(5), told).await?;
         Ok(())
     }
 }

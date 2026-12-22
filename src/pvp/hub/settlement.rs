@@ -1,7 +1,7 @@
 use playdqmj1_core::proto::{
     MatchEndReason, MatchEnded, ProtocolErrorCode, ProtocolErrorFrame, ServerMessage,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::{Lobby, PvpHub, SessionId, lock};
 use crate::auth::unix_timestamp_secs;
@@ -14,6 +14,7 @@ pub struct Delivery {
     pub recipients: Vec<SessionId>,
     pub message: ServerMessage,
     rating: Option<oneshot::Receiver<RatingOutcome>>,
+    settling: Option<watch::Receiver<()>>,
 }
 
 impl Delivery {
@@ -26,6 +27,7 @@ impl Delivery {
             recipients,
             message,
             rating: None,
+            settling: None,
         }
     }
 
@@ -104,6 +106,7 @@ impl PvpHub {
         match result {
             Ok(rx) => {
                 delivery.rating = Some(rx);
+                delivery.settling = Some(self.settling.subscribe());
                 vec![delivery]
             }
             Err(err) => {

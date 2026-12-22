@@ -17,6 +17,10 @@ impl PvpHub {
             .collect()
     }
 
+    pub async fn results_told(&self) {
+        self.settling.closed().await;
+    }
+
     fn close_match(&self, lobby: &mut Lobby, match_id: u64) -> Vec<Delivery> {
         if let Some(shared) = lobby.matches.get(&match_id)
             && let Ok(mut active) = lock(shared)

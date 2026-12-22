@@ -9,12 +9,13 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgr
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use playdqmj1_core::proto::{
     AuthAccepted, ClientMessage, MAX_FRAME_LEN, ProtocolErrorCode, ProtocolErrorFrame,
     ServerMessage, decode_client_frame,
 };
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::auth::{AuthChallenge, Player, unix_timestamp_secs};
@@ -84,7 +85,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
 
     let (ws_tx, mut ws_rx) = socket.split();
     let registry = state.registry.clone();
-    let mut writer_task = tokio::spawn(write_frames(
+    let writer_task = tokio::spawn(write_frames(
         ws_tx,
         out_rx,
         registry,
@@ -98,16 +99,24 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     let cleanup = state.hub.handle_disconnect(ident.session_id);
     state.registry.deliver(&state.hub, cleanup).await;
     if flush_before_close {
-        if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
-            .await
-            .is_err()
-        {
-            writer_task.abort();
-        }
-        let _ = timeout(CLOSE_FLUSH_TIMEOUT, read_to_the_end(&mut ws_rx)).await;
+        hang_up(writer_task, ws_rx).await;
     } else {
         writer_task.abort();
     }
+}
+
+async fn hang_up(
+    mut writer_task: JoinHandle<()>,
+    mut unread: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+) {
+    if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
+    let read_to_the_end = async { while let Some(Ok(_)) = unread.next().await {} };
+    let _ = timeout(CLOSE_FLUSH_TIMEOUT, read_to_the_end).await;
 }
 
 async fn open_session(
@@ -153,10 +162,6 @@ async fn close(
         socket.send(Message::Close(Some(going_away))).await?;
     }
     socket.close().await
-}
-
-async fn read_to_the_end(ws_rx: &mut futures_util::stream::SplitStream<WebSocket>) {
-    while let Some(Ok(_)) = ws_rx.next().await {}
 }
 
 fn is_stalled(err: &(dyn Error + 'static)) -> bool {
@@ -365,5 +370,16 @@ mod tests {
             assert!(ended.notified().now_or_never().is_some(), "{kind}");
             assert_eq!(registry.evictions(), evictions, "{kind}");
         }
+    }
+
+    #[tokio::test]
+    async fn frames_that_arrive_during_the_close_are_read() {
+        let mut read = 0;
+        let late = futures_util::stream::iter([1, 2, 3].map(|_| Ok(Message::Ping(Bytes::new()))));
+        hang_up(tokio::spawn(async {}), late.inspect(|_| read += 1)).await;
+        assert_eq!(read, 3);
+        let silent = futures_util::stream::pending();
+        let left = hang_up(tokio::spawn(std::future::pending()), silent);
+        assert!(timeout(Duration::from_secs(5), left).await.is_ok());
     }
 }
