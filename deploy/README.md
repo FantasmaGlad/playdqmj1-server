@@ -120,12 +120,14 @@ An older server refuses a newer database schema. The installer saves the databas
 
 ## Interrupted activation
 
-After a power cut, `playdqmj1-resume.service` returns to the former version before the server and nginx start. After a killed command, the next installation or rollback does it first, and `--rollback` then goes no further.
+After a power cut, `playdqmj1-resume.service` returns to the former version before the server and nginx start. After a killed command, the next installation or rollback does it first, even that of the other component, and `--rollback` then goes no further.
+
+A killed command leaves the server running on the version that was being installed. When this version changed the schema and players write during the ten minutes after its activation began, the return takes these writes out of the active database. To keep them, run `playdqmj1-install --accept server` before any other command.
 
 The return waits for a choice, and the version that was being installed keeps running on its own database, in two cases:
 
 1. The refused version changed the schema, and the copy made before it is missing or damaged.
-2. The refused version changed the schema, and the dates of its database do not show that every write was made in the ten minutes after its activation began. An activation ends sooner than that, so later writes are those of players. A clock that went back gives the same doubt.
+2. The refused version changed the schema, and its last write is dated before its activation began, more than ten minutes after, or in the future. An activation ends in less than ten minutes, so later writes are those of players. A clock that went back is noticed only when it leaves such a date.
 
 `--status`, run by root, checks the copy and names what is possible. To keep the version that runs, if it answers:
 
@@ -135,6 +137,15 @@ playdqmj1-install --accept server
 ```
 
 To return to the former version and to the copy instead, run `playdqmj1-install --rollback server`. The later writes are then moved with the refused database.
+
+A return moves the refused database, with every write that is not in the copy, to `/var/lib/private/playdqmj1-refused-<date>/`. To read the most recent one:
+
+```bash
+kept=$(find /var/lib/private -maxdepth 1 \
+  -name 'playdqmj1-refused-*' -printf '%T@ %p\n' |
+  sort -n | tail -n 1 | cut -d ' ' -f 2)
+sqlite3 -readonly "$kept/playdqmj1.sqlite" .tables
+```
 
 When the copy is missing or damaged, `--rollback` fails. A newer version, given by its number, can then replace the refused one, for example `playdqmj1-install server 1.2.4`. It starts on the database as it is, saved first, and the refused version becomes the previous one. This is refused while the copy is usable, and for a version that is not newer than the refused one. When the newer version does not answer, or when the power is cut before it does, the refused version is active again and waits for the same choice.
 
