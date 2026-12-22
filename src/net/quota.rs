@@ -7,11 +7,12 @@ use axum::http::header::{InvalidHeaderValue, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use crate::net::peer::quota_key;
+use crate::net::peer::{quota_key, site_of};
 
 const LIMIT: u16 = 120;
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_ADDRESSES: usize = 65_536;
+const MAX_PER_SITE: usize = 256;
 const MAX_IN_FLIGHT: usize = 256;
 
 #[derive(Debug, Clone)]
@@ -98,7 +99,10 @@ impl Windows {
                 return Ok((counter.remaining, window_secs));
             }
             self.by_start.remove(&(counter.start, ip));
-        } else if self.counters.len() >= capacity {
+            self.counters.remove(&ip);
+        }
+        self.check_site(ip, now)?;
+        if self.counters.len() >= capacity {
             return Err(QuotaError::Saturated);
         }
         let remaining = LIMIT - 1;
@@ -111,6 +115,31 @@ impl Windows {
             },
         );
         Ok((remaining, WINDOW.as_secs()))
+    }
+
+    fn check_site(&mut self, ip: IpAddr, now: Instant) -> Result<(), QuotaError> {
+        let Some(site) = site_of(ip) else {
+            return Ok(());
+        };
+        let age = |counter: &Counter| now.saturating_duration_since(counter.start);
+        let expired = self
+            .counters
+            .extract_if(site.clone(), |_, counter| age(counter) >= WINDOW);
+        for (network, counter) in expired {
+            self.by_start.remove(&(counter.start, network));
+        }
+        let (networks, oldest) = self
+            .counters
+            .range(site)
+            .fold((0, Duration::ZERO), |(count, oldest), (_, counter)| {
+                (count + 1, oldest.max(age(counter)))
+            });
+        if networks < MAX_PER_SITE {
+            return Ok(());
+        }
+        Err(QuotaError::Limited {
+            retry_after: WINDOW.as_secs() - oldest.as_secs(),
+        })
     }
 }
 
@@ -268,6 +297,49 @@ mod tests {
         ));
         let windows = quota.windows.lock().map_err(|_| QuotaError::Unavailable)?;
         assert_eq!(windows.counters.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_site_gets_a_network_back_when_its_oldest_window_ends() {
+        let start = Instant::now();
+        let mut windows = Windows::default();
+        let network = |subnet: u16| IpAddr::from([0x2001, 0xdb8, 1, subnet, 0, 0, 0, 0]);
+        for subnet in 0..256 {
+            let at = start + Duration::from_secs(u64::from(subnet / 64));
+            assert_eq!(windows.charge(network(subnet), at, 1_000), Ok((119, 60)));
+        }
+        let later = start + Duration::from_secs(20);
+        assert_eq!(
+            windows.charge(network(256), later, 1_000),
+            Err(QuotaError::Limited { retry_after: 40 })
+        );
+        assert_eq!(windows.charge(network(0), later, 1_000), Ok((118, 40)));
+        assert_eq!(
+            windows.charge(network(256), start + WINDOW, 1_000),
+            Ok((119, 60))
+        );
+        assert_eq!(windows.counters.len(), 193);
+        assert_eq!(windows.by_start.len(), 193);
+    }
+
+    #[test]
+    fn one_ipv6_site_leaves_the_table_to_other_clients() -> Result<(), QuotaError> {
+        let quota = HttpQuota::default();
+        let network =
+            |site: u16, subnet: u16| IpAddr::from([0x2001, 0xdb8, site, subnet, 0, 0, 0, 1]);
+        for subnet in 0..256 {
+            quota.acquire(network(1, subnet))?;
+        }
+        for subnet in 256..1_024 {
+            assert!(matches!(
+                quota.acquire(network(1, subnet)),
+                Err(QuotaError::Limited { .. })
+            ));
+        }
+        quota.acquire(network(1, 0))?;
+        quota.acquire(network(2, 0))?;
+        quota.acquire(A)?;
         Ok(())
     }
 

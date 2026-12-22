@@ -6,7 +6,9 @@ use std::time::Instant;
 use playdqmj1_core::proto::KeyId;
 
 use crate::metrics::Counter;
-use crate::net::peer::quota_key;
+use crate::net::peer::{quota_key, site_of};
+
+pub(crate) const SITE_SHARE: usize = 16;
 
 #[derive(Debug)]
 struct LimiterInner {
@@ -51,11 +53,19 @@ impl ConnectionLimiter {
         let ip = quota_key(ip);
         let mut guard = self.inner.lock().ok()?;
         let current_ip = guard.per_ip.get(&ip).copied().unwrap_or(0);
+        let current_site = site_of(ip).map_or(0, |site| {
+            guard
+                .per_ip
+                .range(site)
+                .map(|(_, open)| open)
+                .sum::<usize>()
+        });
         if guard.total >= guard.max_total {
             self.refusals.capacity.increment();
             return None;
         }
-        if current_ip >= guard.max_per_ip {
+        let max_per_site = guard.max_per_ip.saturating_mul(SITE_SHARE);
+        if current_ip >= guard.max_per_ip || current_site >= max_per_site {
             self.refusals.client.increment();
             return None;
         }
@@ -186,5 +196,37 @@ impl FrameRateLimiter {
         }
         self.tokens_millis -= 1_000;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_ipv6_site_leaves_sessions_to_other_clients() {
+        let limiter = ConnectionLimiter::new(1_000, 2, 1);
+        let mut leases = Vec::new();
+        for subnet in 0..100 {
+            for _ in 0..2 {
+                let address = IpAddr::from([0x2001, 0xdb8, 1, subnet, 0, 0, 0, 1]);
+                leases.extend(limiter.try_acquire_ip(address));
+            }
+        }
+        assert_eq!(leases.len(), 32);
+        assert_eq!(limiter.refusals().client.value(), 168);
+        for other in [
+            IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]),
+            IpAddr::from([192, 0, 2, 1]),
+        ] {
+            leases.extend(limiter.try_acquire_ip(other));
+        }
+        assert_eq!(leases.len(), 34);
+        leases.truncate(31);
+        assert!(
+            limiter
+                .try_acquire_ip(IpAddr::from([0x2001, 0xdb8, 1, 99, 0, 0, 0, 1]))
+                .is_some()
+        );
     }
 }

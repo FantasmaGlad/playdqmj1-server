@@ -1,8 +1,10 @@
 use std::net::{IpAddr, Ipv6Addr};
+use std::ops::RangeInclusive;
 
 use axum::http::HeaderMap;
 
 const CLIENT_PREFIX: u128 = u128::MAX << 64;
+const SITE_PREFIX: u128 = u128::MAX << 80;
 const MAX_ADDRESS_LEN: usize = 45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +20,15 @@ pub fn quota_key(ip: IpAddr) -> IpAddr {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & CLIENT_PREFIX)),
         v4 @ IpAddr::V4(_) => v4,
     }
+}
+
+pub(crate) fn site_of(client: IpAddr) -> Option<RangeInclusive<IpAddr>> {
+    let IpAddr::V6(v6) = client else {
+        return None;
+    };
+    let first = v6.to_bits() & SITE_PREFIX;
+    let bound = |bits| IpAddr::V6(Ipv6Addr::from_bits(bits));
+    Some(bound(first)..=bound(first | !SITE_PREFIX))
 }
 
 pub fn client_ip(
@@ -125,6 +136,24 @@ mod tests {
         assert_ne!(key("2001:db8:0:1::1")?, key("2001:db8:0:2::1")?);
         assert_eq!(key("::ffff:192.0.2.1")?, REMOTE);
         assert_ne!(key("192.0.2.1")?, key("192.0.2.2")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_site_holds_the_65536_networks_of_its_48_bit_prefix() -> Result<(), std::net::AddrParseError>
+    {
+        let site = site_of("2001:db8:1:1234::".parse()?);
+        let holds = |raw: &str| -> Result<bool, std::net::AddrParseError> {
+            let network: IpAddr = raw.parse()?;
+            Ok(site.as_ref().is_some_and(|site| site.contains(&network)))
+        };
+        for inside in ["2001:db8:1::", "2001:db8:1:ffff::"] {
+            assert!(holds(inside)?, "{inside}");
+        }
+        for outside in ["2001:db8:0:ffff::", "2001:db8:2::", "192.0.2.1"] {
+            assert!(!holds(outside)?, "{outside}");
+        }
+        assert!(site_of(REMOTE).is_none());
         Ok(())
     }
 }

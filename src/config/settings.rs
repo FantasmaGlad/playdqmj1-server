@@ -74,7 +74,7 @@ const SETTINGS: [Setting; 16] = [
         flag: "--max-per-ip",
         variable: "PLAYDQMJ1_MAX_PER_IP",
         value: "<count>",
-        role: "WebSocket sessions per IPv4 address or IPv6 /64",
+        role: "WebSocket sessions per IPv4 address or IPv6 /64, 16 times as many per /48",
         set: |config, raw| parse(&mut config.max_per_ip, raw),
     },
     Setting {
