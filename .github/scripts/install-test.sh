@@ -211,6 +211,10 @@ check_hostile_service() {
   refuses "a service that replaces its database by a directory" "2.1.0 was refused, 2.0.0 is active again" server 2.1.0
   holds "the writes made before are still all there" test "$(rows log)" = "$before 2.0.0 2.0.0"
   chown -R root "$state"
+  mv "$state/playdqmj1.sqlite" "$state/aside"
+  ln -s "$work/outside/absent" "$state/playdqmj1.sqlite"
+  refuses "a database that is a broken link" "the database could not be saved, server is left as it is" server 2.1.0
+  mv --no-target-directory "$state/aside" "$state/playdqmj1.sqlite"
 }
 
 check_unfinished_return() {

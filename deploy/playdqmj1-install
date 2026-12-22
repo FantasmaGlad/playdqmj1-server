@@ -260,7 +260,7 @@ state_directory() {
 
 save_database() {
   local directory
-  if [ -f "$DATABASE" ]; then
+  if [ -e "$DATABASE" ] || [ -L "$DATABASE" ]; then
     directory=$(state_directory) || fail "the directory of $DATABASE is unreadable, $component is left as it is"
     [ "$(stat --format=%d "$directory")" = "$(stat --format=%d "$directory/..")" ] \
       || fail "$directory is a file system of its own: the database could not be put back after a refused migration, $component is left as it is"
