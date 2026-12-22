@@ -182,9 +182,13 @@ async fn read_client_loop(
         let Some(Ok(frame)) = next else {
             return false;
         };
+        if !rate_limiter.allow(Instant::now()) {
+            refuse(state, ident, ProtocolErrorCode::RateLimited, 3);
+            return true;
+        }
         match frame {
             Message::Binary(bytes) => {
-                if !handle_binary_frame(state, ident, &bytes, &mut rate_limiter).await {
+                if !handle_binary_frame(state, ident, &bytes).await {
                     return true;
                 }
             }
@@ -194,39 +198,22 @@ async fn read_client_loop(
     }
 }
 
-async fn handle_binary_frame(
-    state: &WsState,
-    ident: SessionIdentity,
-    bytes: &[u8],
-    rate_limiter: &mut FrameRateLimiter,
-) -> bool {
+fn refuse(state: &WsState, ident: SessionIdentity, code: ProtocolErrorCode, detail_code: u16) {
+    let error = ServerMessage::Error(ProtocolErrorFrame { code, detail_code });
+    let refusal = [Delivery::single(ident.session_id, error)];
+    state.registry.dispatch(&refusal);
+}
+
+async fn handle_binary_frame(state: &WsState, ident: SessionIdentity, bytes: &[u8]) -> bool {
     if bytes.len() > MAX_FRAME_LEN {
         return false;
-    }
-    if !rate_limiter.allow(Instant::now()) {
-        let err_delivery = [Delivery::single(
-            ident.session_id,
-            ServerMessage::Error(ProtocolErrorFrame {
-                code: ProtocolErrorCode::RateLimited,
-                detail_code: 3,
-            }),
-        )];
-        state.registry.dispatch(&err_delivery);
-        return true;
     }
     if let Ok(msg) = decode_client_frame(bytes) {
         let deliveries = state.hub.handle_client_message(ident, &msg);
         state.registry.deliver(&state.hub, deliveries).await;
         true
     } else {
-        let err_delivery = [Delivery::single(
-            ident.session_id,
-            ServerMessage::Error(ProtocolErrorFrame {
-                code: ProtocolErrorCode::MalformedFrame,
-                detail_code: 0,
-            }),
-        )];
-        state.registry.dispatch(&err_delivery);
+        refuse(state, ident, ProtocolErrorCode::MalformedFrame, 0);
         false
     }
 }

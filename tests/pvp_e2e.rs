@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use common::{
-    TestWs, connect_and_auth, metric, monster, recv_server, send_client, single_order, test_config,
+    TestWs, close_frame, connect_and_auth, metric, monster, recv_server, send_client, single_order,
+    test_config,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::SinkExt;
@@ -402,6 +403,10 @@ async fn enforces_auth_quotas_rate_limits_and_slow_consumer_eviction()
     assert_eq!(key_err.code, ProtocolErrorCode::RateLimited);
     drop(ws_dup);
 
+    let (ws_b, _, _) = connect_and_auth(addr, [62u8; 32], "LimitB").await?;
+    let (ws_c, _, _) = connect_and_auth(addr, [63u8; 32], "LimitC").await?;
+    assert!(connect_async(&url).await.is_err());
+
     send_client(&mut ws_a, &ClientMessage::Ping { seq: 1 }).await?;
     send_client(&mut ws_a, &ClientMessage::Ping { seq: 2 }).await?;
     send_client(&mut ws_a, &ClientMessage::Ping { seq: 3 }).await?;
@@ -414,10 +419,8 @@ async fn enforces_auth_quotas_rate_limits_and_slow_consumer_eviction()
         }
     }
     assert!(saw_rate_limit);
+    assert!(close_frame(&mut ws_a).await.is_ok());
 
-    let (ws_b, _, _) = connect_and_auth(addr, [62u8; 32], "LimitB").await?;
-    let (ws_c, _, _) = connect_and_auth(addr, [63u8; 32], "LimitC").await?;
-    assert!(connect_async(&url).await.is_err());
     drop(ws_a);
     drop(ws_b);
     drop(ws_c);

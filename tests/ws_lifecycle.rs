@@ -2,8 +2,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{TestWs, connect_and_auth, test_config};
-use futures_util::StreamExt;
+use common::{
+    TestWs, close_frame, connect_and_auth, metric, recv_server, send_client, test_config,
+};
+use futures_util::{SinkExt, StreamExt};
+use playdqmj1_core::proto::{ClientMessage, ProtocolErrorCode, ServerMessage};
 use playdqmj1_server::{LoadedRules, ServerInstance};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
@@ -54,5 +57,39 @@ async fn shutdown_ends_sessions_that_never_authenticate() -> Result<(), Box<dyn 
     };
     timeout(PATIENCE, server.shutdown()).await??;
     assert!(is_closed_by_a_frame(&mut anonymous).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_frames_spend_the_frame_budget() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = test_config();
+    config.max_frames_per_sec = 1;
+    config.frame_burst = 60;
+    let server = ServerInstance::start(config, LoadedRules::synthetic()?).await?;
+    let evictions = "playdqmj1_websocket_evictions_total";
+    for control in [
+        Message::Ping(vec![0; 125].into()),
+        Message::Pong(vec![0; 125].into()),
+    ] {
+        let (mut player, _, _) = connect_and_auth(server.local_addr(), [72; 32], "Pinger").await?;
+        for _ in 0..30 {
+            player.feed(control.clone()).await?;
+        }
+        send_client(&mut player, &ClientMessage::Ping { seq: 9 }).await?;
+        let ServerMessage::Pong { seq: 9 } = recv_server(&mut player).await? else {
+            return Err("expected the pong".into());
+        };
+        for _ in 0..60 {
+            player.feed(control.clone()).await?;
+        }
+        player.flush().await?;
+        let ServerMessage::Error(error) = recv_server(&mut player).await? else {
+            return Err("expected an error".into());
+        };
+        assert_eq!(error.code, ProtocolErrorCode::RateLimited);
+        close_frame(&mut player).await?;
+    }
+    assert_eq!(metric(server.admin_addr(), evictions).await?, 0);
+    server.shutdown().await?;
     Ok(())
 }
