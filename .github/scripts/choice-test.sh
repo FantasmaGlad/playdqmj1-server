@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=interruption-bench.sh
+source "$(dirname "$(realpath "$0")")/interruption-bench.sh"
+
+check_choice() {
+  local marker
+  wait_for_a_choice
+  marker=$(cat "$work/root/pending/server")
+  refuses "a rollback of the site decides nothing for the server" "waits for a choice" --rollback web
+  echo /current/server > "$work/state/no-remove"
+  run --rollback server
+  holds "a rollback that cannot begin leaves the activation as it was" test "$status $(cat "$work/root/pending/server")" = "1 $marker"
+  holds "the refused version runs again after it" test "$(cat "$work/state/running")" = 2.0.0
+  rm "$work/state/no-remove"
+  power_on
+  holds "the next start still waits for the choice" test "$(active server) $(rows log | grep -c player)" = "server 2.0.0 1.0.0 1"
+  mkdir "$work/.playdqmj1-restore.left" "$work/root/releases/server/0.9.0"
+  accepts "the version is kept after a rollback that failed" "server 2.0.0 1.0.0" --accept server
+  holds "a version that is kept leaves no prepared copy" test ! -e "$work/.playdqmj1-restore.left"
+  holds "a version that is kept removes the older releases" releases_are server "1.0.0 2.0.0"
+  restore_world
+  cut_during_health_check server 2.0.0
+  age_marker 700
+  play
+  run --rollback web
+  holds "a rollback of the site takes no late write of the server away" test "$status $(active server) $(rows log)" = "1 server 2.0.0 1.0.0 1.0.0 2.0.0 player"
+}
+
+lose_every_way_back() {
+  wait_for_a_choice
+  find "$work/backups" -type f -delete
+  touch "$work/behaviour/2.0.0/unhealthy"
+}
+
+check_replacement() {
+  local marker version
+  lose_every_way_back
+  marker=$(cat "$work/root/pending/server")
+  refuses "a version that does not answer, without a copy, is not kept" "is not kept" --accept server
+  run --rollback server
+  holds "it has no way back" test "$status $(active server)" = "1 server 2.0.0 1.0.0"
+  for version in "" 1.5.0 2.0.0; do
+    # shellcheck disable=SC2086
+    refuses "it is not replaced by ${version:-the latest version without its number}" "waits for a choice" server $version
+  done
+  refuses "a newer site does not replace it" "waits for a choice" web 3.0.0
+  refuses "it is not replaced by a version that cannot be verified" "could not be downloaded" server 8.8.8
+  holds "the activation still waits after these refusals" test "$(cat "$work/root/pending/server")" = "$marker"
+  run --status
+  holds "the status names the newer version" test "$(grep -c 'server <version> to replace it by a newer version' <<< "$output")" = 1
+  accepts "it is replaced by a newer version" "server 3.0.0 2.0.0" server 3.0.0
+  holds "the newer version runs on the database as it is" world_is "server 3.0.0 2.0.0, running 3.0.0, schema 2 3, log 1.0.0 2.0.0 player 2.0.0 3.0.0"
+  holds "the replaced activation is forgotten" pending_is ""
+  lose_every_way_back
+  touch "$work/behaviour/3.0.0/broken"
+  run server 3.0.0
+  holds "a newer version that is refused gives the place back" test "$status $(active server) $(rows log | grep -c player)" = "1 server 2.0.0 1.0.0 1"
+  rm "$work/behaviour/3.0.0/broken"
+  accepts "the next newer version is accepted" "server 3.0.0 2.0.0" server 3.0.0
+  rm "$work/behaviour/2.0.0/unhealthy"
+}
+
+check_choice
+check_replacement
+[ "$failures" -eq 0 ]

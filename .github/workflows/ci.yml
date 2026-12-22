@@ -120,6 +120,7 @@ jobs:
           .github/scripts/install-test.sh
           .github/scripts/activation-test.sh
           .github/scripts/resume-test.sh
+          .github/scripts/choice-test.sh
           .github/scripts/durability-test.sh
           .github/scripts/backup-test.sh
           .github/scripts/cloudflare-test.sh
