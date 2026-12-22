@@ -35,7 +35,11 @@ ln -sfn ../sites-available/playdqmj1.conf /etc/nginx/sites-enabled/
 rm -f /etc/nginx/sites-enabled/default
 systemd-sysusers playdqmj1.conf
 systemd-tmpfiles --create playdqmj1.conf
+find /var/log/nginx -regextype posix-extended \
+  -regex '.*\.log\.(1[3-9]|[2-9][0-9])(\.gz)?' -delete
 ```
+
+The last command removes the logs that the rotation of the Debian package keeps longer than this one, which never reaches them again.
 
 `playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run these commands again from the new release, set the values below again, then run `systemctl daemon-reload` and restart the units whose file changed.
 
@@ -143,7 +147,7 @@ If a database is half moved and the move cannot be finished, no version is activ
 
 ## Logs
 
-The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/nginx` replaces the file of the Debian package and removes a log after thirteen days. `/etc/systemd/journald.conf.d/playdqmj1.conf` closes the journal file each day and removes it after twelve days.
+The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/nginx` replaces the file of the Debian package and removes a log after thirteen days. nginx opens the new log on a signal that systemd sends to its main process, only while it runs. `/etc/systemd/journald.conf.d/playdqmj1.conf` closes the journal file each day and removes it after twelve days.
 
 ## Backups
 

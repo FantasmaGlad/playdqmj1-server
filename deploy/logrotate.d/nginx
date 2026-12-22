@@ -8,6 +8,8 @@
 	create 0640 www-data adm
 	sharedscripts
 	postrotate
-		[ ! -s /run/nginx.pid ] || kill -USR1 "$(cat /run/nginx.pid)"
+		if systemctl is-active --quiet nginx.service; then
+			systemctl kill --kill-whom=main --signal=USR1 nginx.service
+		fi
 	endscript
 }

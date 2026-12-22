@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+mkdir -p /var/log/nginx
+for rank in 2 12 13 14 27; do
+  echo "198.51.100.7 GET /first-day" | gzip > "/var/log/nginx/access.log.$rank.gz"
+done
 "$(dirname "$(realpath "$0")")/deploy-models.sh"
 
 certs=/etc/nginx/certs
@@ -225,20 +229,36 @@ report() {
   fi
 }
 
+create_systemctl() {
+  mkdir "$work/bin"
+  cat > "$work/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  "is-active --quiet nginx.service") [ ! -e /run/nginx-is-stopped ] ;;
+  "kill --kill-whom=main --signal=USR1 nginx.service") kill -USR1 "$(cat /run/nginx.pid)" ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x "$work/bin/systemctl"
+}
+
 rotate_after_a_day() {
   local yesterday
   yesterday=$(date --date=yesterday +%Y-%-m-%-d-%-H:%-M:%-S)
   printf 'logrotate state -- version 2\n"/var/log/nginx/access.log" %s\n"/var/log/nginx/error.log" %s\n' \
     "$yesterday" "$yesterday" > "$work/rotations"
-  logrotate --state "$work/rotations" /etc/logrotate.d/nginx
+  PATH="$work/bin:$PATH" logrotate --state "$work/rotations" /etc/logrotate.d/nginx
 }
 
 first_day_is_kept() {
-  find /var/log/nginx -type f -exec zgrep -q "GET /first-day" {} \; -print | grep -q .
+  [ -n "$(find /var/log/nginx -type f -exec zgrep -q "GET /first-day" {} \; -print -quit)" ]
 }
 
 check_logs() {
   local days=0
+  create_systemctl
+  report "the ranks above twelve left by the Debian package are removed, the others wait for their turn" \
+    "$([ "$(find /var/log/nginx -name '*.gz' -printf '%f\n' | sort | paste -sd ' ')" = "access.log.12.gz access.log.2.gz" ] && echo yes)"
   request play.example.org /first-day
   report "a request is written to the log" "$(first_day_is_kept && echo yes)"
   while first_day_is_kept && [ "$days" -lt 20 ]; do
@@ -250,6 +270,9 @@ check_logs() {
   sleep 1
   request play.example.org /after-rotation
   report "nginx writes to the new log after a rotation" "$(grep -q "GET /after-rotation" /var/log/nginx/access.log && echo yes)"
+  touch /run/nginx-is-stopped
+  report "a rotation succeeds while nginx is stopped" "$(rotate_after_a_day && echo yes)"
+  rm /run/nginx-is-stopped
   report "the logs are closed to others" "$([ -z "$(find /var/log/nginx -type f -perm /007)" ] && echo yes)"
   report "an address leaves the journal in less than fourteen days" \
     "$([ "$(($(microseconds MaxFileSec) + $(microseconds MaxRetentionSec)))" -lt "$((14 * 86400 * 1000000))" ] && echo yes)"

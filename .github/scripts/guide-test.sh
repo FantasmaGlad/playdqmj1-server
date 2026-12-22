@@ -199,6 +199,36 @@ check_watchdog() {
   check "the server answers again" server_answers
 }
 
+rotate_logs() {
+  printf 'logrotate state -- version 2\n"/var/log/nginx/access.log" 2020-1-1-0:0:0\n"/var/log/nginx/error.log" 2020-1-1-0:0:0\n' \
+    > /var/lib/logrotate/status
+  systemctl start logrotate.service && [ "$(systemctl show --property=ConditionResult --value logrotate.service)" = yes ]
+}
+
+rotate_on_battery() {
+  install -d /etc/systemd/system/logrotate.service.d
+  printf '[Unit]\nConditionACPower=\n' > /etc/systemd/system/logrotate.service.d/battery.conf
+  systemctl daemon-reload
+}
+
+check_rotation() {
+  local stranger
+  rotate_on_battery
+  check "the logs rotate under systemd" rotate_logs
+  check "the former log is kept" test -s /var/log/nginx/access.log.1
+  request 173.245.48.5 /after-rotation > /dev/null
+  check "nginx writes to the new log" grep -q "GET /after-rotation" /var/log/nginx/access.log
+  systemctl stop nginx.service
+  sleep 600 &
+  stranger=$!
+  echo "$stranger" > /run/nginx.pid
+  check "the logs rotate while nginx is stopped" rotate_logs
+  check "the process that a stale file names is left alone" kill -0 "$stranger"
+  kill "$stranger"
+  rm /run/nginx.pid
+  systemctl start nginx.service
+}
+
 check_firewall_step() {
   follow Firewall
   check "the firewall is loaded" firewall_is_loaded
@@ -276,6 +306,7 @@ check_first_installation
 check_listeners
 check_watchdog
 check_public_access
+check_rotation
 check_refused_versions
 check_restoration
 [ "$failures" -eq 0 ]
