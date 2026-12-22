@@ -81,6 +81,16 @@ check "the copy holds the writes made before it" test "$copied" -ge "$before"
 check "the copy is complete" test "$(restored "$file" "SELECT COUNT(*) FROM filler; PRAGMA user_version; PRAGMA integrity_check")" = $'20000\n7\nok'
 check "the copy is readable by its group only" test "$(stat -c '%a %G' "$file")" = "640 $(id -gn)"
 
+sqlite3 "$database" "PRAGMA locking_mode=EXCLUSIVE; INSERT INTO pairs VALUES('a'), ('b');" ".shell touch '$work/locked'" ".shell sleep 2" > /dev/null &
+writer=$!
+while [ ! -e "$work/locked" ]; do sleep 0.1; done
+check "the database is locked by another program" test "$(sqlite3 -readonly "$database" "SELECT 1 FROM pairs LIMIT 1" 2>&1 | grep -c 'database is locked')" = 1
+check "a copy waits for the end of the lock" test -s "$("$script")"
+wait "$writer"
+writer=
+rm -f "$backups"/*
+"$script" > /dev/null
+
 for days in 0 5 13 15 20 30; do
   touch "$backups/playdqmj1-$(date --utc --date="$days days ago" +%Y%m%dT%H%M%S.000Z).sqlite.zst"
 done

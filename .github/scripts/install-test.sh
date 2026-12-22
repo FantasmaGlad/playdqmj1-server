@@ -91,6 +91,8 @@ check_keys() {
   publish server 2.0.0
   sign server 2.0.0 "$other"
   refuses "a signature by another key" "signed by $other, not by the release key" server 2.0.0
+  sign server 2.0.0 "$release" --local-user "$other!"
+  refuses "a second signature beside that of the release key" "carries no valid signature" server 2.0.0
   gpg --batch --armor --export "$release" > "$work/remote/key.asc"
   refuses "a signature by a key that is not published" "carries no valid signature" server 2.0.0
   echo "no key" > "$work/remote/key.asc"

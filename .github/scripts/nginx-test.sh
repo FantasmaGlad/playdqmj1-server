@@ -202,6 +202,21 @@ check_stopped_server() {
   expect "answer of /ws while the server is stopped, never stored" "cache-control: no-store"
 }
 
+check_quiet_connection() {
+  local server
+  perl "$(dirname "$(realpath "$0")")/traffic.pl" hold 8080 65 &
+  server=$!
+  sleep 1
+  {
+    printf 'GET /ws HTTP/1.1\r\nHost: play.example.org\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'
+    sleep 67
+  } | openssl s_client -quiet -connect 127.0.0.1:443 -servername play.example.org -CAfile "$certs/origin.pem" \
+    -cert "$certs/edge.pem" -key "$certs/edge.key" > "$work/body" 2> "$work/error" || true
+  wait "$server" || true
+  expect_text "a WebSocket opens for a quiet player" "101 Switching Protocols" "$work/body"
+  expect_text "it stays open while no message passes for more than a minute" "still open" "$work/body"
+}
+
 check_addresses() {
   ip address replace 192.0.2.10/32 dev lo
   request play.example.org / --connect-to play.example.org:443:192.0.2.10:443
@@ -291,4 +306,5 @@ check_loopback
 check_addresses
 check_logs
 check_stopped_server
+check_quiet_connection
 [ "$failures" -eq 0 ]
