@@ -3,6 +3,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use playdqmj1_server::config::{REVISION, VERSION, information};
+use playdqmj1_server::server::notify::Notifier;
 use playdqmj1_server::{LoadedRules, ServerConfig, ServerError, ServerInstance};
 use tracing_subscriber::EnvFilter;
 
@@ -59,9 +60,12 @@ async fn run(args: Vec<OsString>) -> Result<(), ServerError> {
         trusted_proxy = trusted_proxy.map(tracing::field::display),
         "playdqmj1-server listening"
     );
-    wait_shutdown_signal().await;
+    let manager = Notifier::from_env();
+    manager.ready();
+    manager.supervise(wait_shutdown_signal()).await;
     tracing::info!("shutdown signal received");
-    instance.shutdown().await
+    manager.stopping();
+    manager.supervise(instance.shutdown()).await
 }
 
 #[cfg(unix)]
