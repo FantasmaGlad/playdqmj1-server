@@ -53,7 +53,7 @@ Lisez d'abord le [guide de contribution](CONTRIBUTING.md) et le [code de conduit
 
 | Dépôt | Contenu |
 | :--- | :--- |
-| [playdqmj1-client](https://github.com/FantasmaGlad/playdqmj1-client) | Le jeu, pour ordinateur et navigateur |
+| [playdqmj1-client](https://github.com/FantasmaGlad/playdqmj1-client) | Le client, pour ordinateur et navigateur |
 | [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | [play.dqmj1.wiki](https://play.dqmj1.wiki) |
 | [playdqmj1-core](https://github.com/FantasmaGlad/playdqmj1-core) | Formats, combats et protocole |
 | [playdqmj1-reverse](https://github.com/FantasmaGlad/playdqmj1-reverse) | Outils pour la ROM et vérification |
@@ -61,4 +61,4 @@ Lisez d'abord le [guide de contribution](CONTRIBUTING.md) et le [code de conduit
 
 ## Licence
 
-MIT : [LICENSE](../LICENSE). Cette licence ne couvre ni la jaquette ni le jeu Dragon Quest Monsters: Joker, dont tous les droits sont réservés à SQUARE ENIX. PlayDQMJ1 est un projet de fans non officiel, sans lien avec SQUARE ENIX.
+MIT : [LICENSE](../LICENSE). Cette licence ne couvre ni la jaquette ni le jeu Dragon Quest Monsters: Joker : tous les droits sur les deux appartiennent à SQUARE ENIX. PlayDQMJ1 est un projet de fans non officiel, sans lien avec SQUARE ENIX.
