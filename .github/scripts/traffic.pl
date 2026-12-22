@@ -35,6 +35,7 @@ sub probe {
     my $type = $protocol eq 'udp' ? SOCK_DGRAM : SOCK_STREAM;
     my ($from, $to) = (address($source, 0, $type), address($target, $port, $type));
     socket(my $client, $to->{family}, $type, 0) or die $!;
+    setsockopt($client, SOL_SOCKET, SO_BROADCAST, 1) or die $!;
     bind($client, $from->{addr}) or die "$source: $!";
     local $SIG{ALRM} = sub { exit 1 };
     alarm 1;

@@ -72,7 +72,7 @@ systemctl stop playdqmj1-cloudflare.timer
 systemctl stop playdqmj1-cloudflare.service
 ```
 
-Then run the commands under "Files" from the new release and set the values of the host again. Do not restart the host or `nftables.service` in between. Load the firewall as "Firewall" gives it for a later change, then start the refresh again:
+Then run the commands under "Files" from the new release and set the values of the host again. Do not restart the host or `nftables.service` in between. Load the firewall with the commands under "Firewall", then start the refresh again:
 
 ```bash
 systemctl daemon-reload
@@ -86,10 +86,11 @@ Restart the other units whose file changed.
 A wrong `LAN4` closes SSH. The second command removes the firewall after five minutes unless it is cancelled:
 
 ```bash
-nft --check --file /etc/nftables.conf
-systemd-run --on-active=5min --unit=playdqmj1-firewall-undo \
-  systemctl disable --now nftables.service
-systemctl enable --now nftables.service
+nft --check --file /etc/nftables.conf &&
+  systemd-run --on-active=5min --unit=playdqmj1-firewall-undo \
+    systemctl disable --now nftables.service &&
+  systemctl enable nftables.service &&
+  systemctl reload-or-restart nftables.service
 ```
 
 Open a second SSH session. If it opens, keep the firewall:
@@ -98,7 +99,7 @@ Open a second SSH session. If it opens, keep the firewall:
 systemctl stop playdqmj1-firewall-undo.timer
 ```
 
-After a later change of `/etc/nftables.conf`, run the first two commands again, then `systemctl reload nftables.service`.
+After a later change of `/etc/nftables.conf`, run both blocks again, the second one included: without it, the firewall is removed five minutes later.
 
 ## First installation
 

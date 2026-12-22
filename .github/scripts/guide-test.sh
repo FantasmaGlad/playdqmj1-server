@@ -257,7 +257,7 @@ range_is_loaded() {
 }
 
 check_update() {
-  local server update firewall
+  local server update
   perl "$scripts/traffic.pl" serve tcp 192.0.2.10 22 &
   server=$!
   set_local_network
@@ -273,10 +273,10 @@ check_update() {
   sleep 5
   check "SSH opens while the files hold the documentation values" ssh_opens
   set_local_network
-  firewall=$("$scripts/guide-commands.sh" Firewall)
-  bash -euxo pipefail -c "$(head -n 3 <<< "$firewall")"
-  systemctl reload nftables.service
-  bash -euxo pipefail -c "$(tail -n 1 <<< "$firewall")"
+  sed -i 's|^define LAN6 = .*|define LAN6 = 2001:db8:1::/48|' /etc/nftables.conf
+  follow Firewall
+  check "the values that were set are loaded" grep -qF "ip6 daddr 2001:db8:1::/48" <(nft list chain inet playdqmj1 output)
+  check "the removal of the firewall is cancelled again" test -z "$(systemctl list-timers --no-legend playdqmj1-firewall-undo.timer)"
   check "SSH opens once the values are set" ssh_opens
   (cd "$WORK/release" && bash -euxo pipefail -c "$(tail -n +3 <<< "$update")")
   check "the refresh runs again after the update" range_is_loaded 198.41.16.0/20
