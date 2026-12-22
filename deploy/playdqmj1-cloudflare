@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly SOURCE=https://www.cloudflare.com
+readonly NFT_CONFIG=/etc/nftables.conf
+readonly NFT_V4=/etc/nftables.d/cloudflare-ipv4.nft
+readonly NFT_V6=/etc/nftables.d/cloudflare-ipv6.nft
+readonly REAL_IP=/etc/nginx/snippets/playdqmj1-cloudflare.conf
+readonly FILES=("$NFT_V4" "$NFT_V6" "$REAL_IP")
+readonly MAX_BYTES=65536
+
+fail() {
+  echo "ERROR: $1" >&2
+  exit 1
+}
+
+download() {
+  curl --fail --silent --show-error --proto '=https' --max-time 30 --retry 3 --max-filesize "$MAX_BYTES" \
+    "$SOURCE/$1" -o "$work/$1" || fail "$SOURCE/$1 could not be downloaded, the ranges stay as they are"
+}
+
+public_ipv4() {
+  local octet a b c d length
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] || return 1
+  a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]} length=${BASH_REMATCH[5]}
+  for octet in "$a" "$b" "$c" "$d" "$length"; do
+    [[ "$octet" = 0 || "$octet" != 0* ]] || return 1
+  done
+  ((a <= 255 && b <= 255 && c <= 255 && d <= 255 && length >= 8 && length <= 32)) || return 1
+  ((a != 0 && a != 10 && a != 127 && a < 224)) || return 1
+  ((!(a == 100 && b >= 64 && b <= 127) && !(a == 169 && b == 254))) || return 1
+  ((!(a == 172 && b >= 16 && b <= 31) && !(a == 192 && b == 168))) || return 1
+  ((((a << 24 | b << 16 | c << 8 | d) & ((1 << (32 - length)) - 1)) == 0))
+}
+
+public_ipv6() {
+  [[ "$1" =~ ^[23][0-9a-f]{3}(:[0-9a-f]{1,4}){0,6}::/([0-9]{2,3})$ ]] || return 1
+  ((10#${BASH_REMATCH[2]} >= 12 && 10#${BASH_REMATCH[2]} <= 128))
+}
+
+read_ranges() {
+  local file=$1 check=$2 minimum=$3 line
+  ranges=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    "$check" "$line" || fail "$SOURCE/$file holds \"${line:0:64}\", which is not a public range"
+    ranges+=("$line")
+  done < "$work/$file"
+  [ "${#ranges[@]}" -ge "$minimum" ] || fail "$SOURCE/$file holds ${#ranges[@]} ranges, at least $minimum are expected"
+}
+
+render() {
+  local all=()
+  mkdir "$work/new" "$work/old"
+  read_ranges ips-v4 public_ipv4 5
+  all+=("${ranges[@]}")
+  (IFS=, && echo "elements = { ${ranges[*]} }") > "$work/new/$(basename "$NFT_V4")"
+  read_ranges ips-v6 public_ipv6 3
+  all+=("${ranges[@]}")
+  (IFS=, && echo "elements = { ${ranges[*]} }") > "$work/new/$(basename "$NFT_V6")"
+  printf 'set_real_ip_from %s;\n' "${all[@]}" > "$work/new/$(basename "$REAL_IP")"
+}
+
+unchanged() {
+  local file
+  for file in "${FILES[@]}"; do
+    cmp --silent "$work/new/$(basename "$file")" "$file" || return 1
+  done
+}
+
+replace() {
+  local origin=$1 file name
+  for file in "${FILES[@]}"; do
+    name=$(basename "$file")
+    if [ -e "$origin/$name" ]; then
+      install -m 0644 "$origin/$name" "$file.new"
+      mv --no-target-directory "$file.new" "$file"
+    else
+      rm -f "$file"
+    fi
+  done
+}
+
+reload() {
+  nft --check --file "$NFT_CONFIG" || return 1
+  nginx -t -q || return 1
+  if systemctl is-active --quiet nftables.service; then
+    nft --file "$NFT_CONFIG" || return 1
+  fi
+  if systemctl is-active --quiet nginx.service; then
+    systemctl reload nginx.service || return 1
+  fi
+}
+
+finish() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [ "$replacing" = yes ]; then
+    status=1
+    replace "$work/old"
+    if reload; then
+      echo "ERROR: the new ranges were refused, the former ones are back in place" >&2
+    else
+      echo "ERROR: the former ranges are back in place but could not be reloaded: check nft and nginx by hand" >&2
+    fi
+  fi
+  rm -rf "$work"
+  exit "$status"
+}
+
+keep_former() {
+  local file
+  for file in "${FILES[@]}"; do
+    if [ -e "$file" ]; then
+      cp --preserve=mode "$file" "$work/old/"
+    fi
+  done
+}
+
+replacing=no
+work=$(mktemp -d)
+trap finish EXIT
+trap 'exit 1' INT TERM HUP
+download ips-v4
+download ips-v6
+render
+if unchanged; then
+  echo "the ranges have not changed"
+  exit 0
+fi
+keep_former
+replacing=yes
+replace "$work/new"
+reload
+replacing=no
+echo "the ranges are updated"

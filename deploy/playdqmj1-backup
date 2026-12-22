@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly DATABASE=/var/lib/playdqmj1/playdqmj1.sqlite
+readonly DIRECTORY=/var/backups/playdqmj1
+readonly READERS=playdqmj1-backup
+readonly KEEP_DAYS=14
+readonly KEEP_COPIES=3
+
+umask 0077
+
+fail() {
+  echo "ERROR: $1" >&2
+  exit 1
+}
+
+copy_database() {
+  local copy=$1 result
+  sqlite3 -readonly -cmd '.timeout 10000' "$DATABASE" "VACUUM INTO '$copy'" || fail "$DATABASE could not be copied"
+  result=$(sqlite3 -readonly "$copy" 'PRAGMA integrity_check')
+  [ "$result" = ok ] || fail "the copy of $DATABASE fails its integrity check, no backup is kept: $result"
+}
+
+remove_old_copies() {
+  local oldest name
+  oldest="playdqmj1-$(date --utc --date="$KEEP_DAYS days ago" +%Y%m%dT%H%M%S)"
+  while IFS= read -r name; do
+    if [[ "$name" < "$oldest" ]]; then
+      rm -f "${DIRECTORY:?}/$name"
+    fi
+  done < <(find "$DIRECTORY" -maxdepth 1 -type f -name 'playdqmj1-*.sqlite.zst' -printf '%f\n' \
+    | LC_ALL=C sort --reverse | tail -n +"$((KEEP_COPIES + 1))")
+  find "$DIRECTORY" -maxdepth 1 -type d -name '.partial.*' -mmin +1440 -exec rm -rf {} +
+}
+
+[ -f "$DATABASE" ] || fail "$DATABASE does not exist"
+[ -d "$DIRECTORY" ] || fail "$DIRECTORY does not exist: run systemd-tmpfiles --create playdqmj1.conf"
+getent group "$READERS" > /dev/null || fail "the group $READERS does not exist: run systemd-sysusers playdqmj1.conf"
+
+partial=$(mktemp -d "$DIRECTORY/.partial.XXXXXX")
+trap 'rm -rf "$partial"' EXIT
+name="playdqmj1-$(date --utc +%Y%m%dT%H%M%S.%3NZ).sqlite.zst"
+
+copy_database "$partial/copy.sqlite"
+zstd --quiet -9 "$partial/copy.sqlite" -o "$partial/$name"
+chgrp "$READERS" "$partial/$name"
+chmod 0640 "$partial/$name"
+sync "$partial/$name"
+mv --no-clobber --no-target-directory "$partial/$name" "$DIRECTORY/$name"
+[ ! -e "$partial/$name" ] || fail "$DIRECTORY/$name already exists"
+remove_old_copies
+echo "$DIRECTORY/$name"

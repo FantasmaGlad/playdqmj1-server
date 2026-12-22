@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+"$(dirname "$(realpath "$0")")/deploy-models.sh"
+
+certs=/etc/nginx/certs
+current=/srv/playdqmj1/current/web
+previous=/srv/playdqmj1/releases/web/0.9.0
+work=$(mktemp -d)
+failures=0
+trap 'nginx -s quit; rm -rf "$work"' EXIT
+
+compressed() {
+  printf '%s\n' "$2" > "$1"
+  gzip --keep --force "$1"
+  brotli --keep --force "$1"
+}
+
+create_site() {
+  local site="$current/site" apex="$current/apex" key=apex/.well-known/openpgpkey/hu
+  mkdir -p "$site/assets" "$site/status" "$previous/site/assets" "$current/$key" "$current/apex/.well-known"
+  compressed "$site/index.html" "<p>current site</p>"
+  compressed "$site/status/index.html" "<p>status page</p>"
+  compressed "$site/assets/engine-AAAA.wasm" "current engine"
+  compressed "$site/manifest.webmanifest" "{}"
+  compressed "$previous/site/assets/shell-BBBB.js" "previous shell"
+  compressed "$previous/site/old.html" "previous page"
+  echo "User-agent: *" > "$site/robots.txt"
+  compressed "$apex/index.html" "<p>domain page</p>"
+  compressed "$apex/security.asc" "key"
+  echo key > "$current/$key/abc"
+  chmod -R a+rX /srv/playdqmj1
+  ln -sfn "$previous" /srv/playdqmj1/previous/web
+}
+
+create_upstream() {
+  cat > /etc/nginx/conf.d/upstream.conf <<'NGINX'
+server {
+    listen 127.0.0.1:8080;
+    location / {
+        default_type application/json;
+        add_header Cache-Control "public, max-age=2";
+        add_header Seen "client=$http_x_real_ip upgrade=$http_upgrade connection=$http_connection host=$http_host";
+        return 200 "{}";
+    }
+}
+NGINX
+}
+
+request() {
+  local host=$1 path=$2
+  shift 2
+  curl --silent --show-error --max-time 5 --cacert "$certs/origin.pem" --cert "$certs/edge.pem" --key "$certs/edge.key" \
+    --resolve "$host:443:127.0.0.1" --dump-header "$work/headers" --output "$work/body" "$@" "https://$host$path" 2> "$work/error" || true
+  tr -d '\r' < "$work/headers" > "$work/seen"
+}
+
+expect() {
+  local name=$1 line
+  shift
+  for line in "$@"; do
+    if [[ "$line" = !* ]]; then
+      ! grep -qiE -- "^${line#!}" "$work/seen" || break
+    else
+      grep -qiE -- "^$line\$" "$work/seen" || break
+    fi
+    line=
+  done
+  if [ -z "$line" ]; then
+    echo "OK $name"
+  else
+    echo "ERROR $name: \"$line\" is not met by:"
+    cat "$work/seen" "$work/error"
+    failures=$((failures + 1))
+  fi
+}
+
+expect_text() {
+  if grep -qF -- "$2" "$3"; then
+    echo "OK $1"
+  else
+    echo "ERROR $1: \"$2\" is absent from: $(head -c 300 "$3")"
+    failures=$((failures + 1))
+  fi
+}
+
+check_encodings() {
+  local policy="content-security-policy: default-src 'self'"
+  local edge="cloudflare-cdn-cache-control: public, max-age=60, stale-while-revalidate=3600"
+  local immutable="cache-control: public, max-age=31536000, immutable"
+  request play.example.org / -H "Accept-Encoding: br, gzip"
+  expect "page in Brotli" "http/2 200 " "content-encoding: br" "vary: accept-encoding" "content-type: text/html" \
+    "cache-control: public, max-age=0, must-revalidate" "$edge" "$policy"
+  request play.example.org / -H "Accept-Encoding: gzip"
+  expect "page in gzip" "http/2 200 " "content-encoding: gzip" "vary: accept-encoding"
+  request play.example.org /
+  expect "page without compression" "http/2 200 " "!content-encoding" "vary: accept-encoding" "$policy"
+  expect_text "page of the current version" "current site" "$work/body"
+  request play.example.org /status -H "Accept-Encoding: br"
+  expect "directory page" "http/2 200 " "content-encoding: br" "cache-control: public, max-age=0, must-revalidate" "$edge"
+  request play.example.org /
+  request play.example.org / -H "If-None-Match: $(sed -n 's/^etag: //p' "$work/seen")"
+  expect "unchanged page" "http/2 304 " "cache-control: public, max-age=0, must-revalidate" "$edge"
+  request play.example.org /assets/engine-AAAA.wasm -H "Accept-Encoding: br"
+  expect "module" "http/2 200 " "content-type: application/wasm" "content-encoding: br" "$immutable" "!cloudflare-cdn-cache-control" "$policy"
+  request play.example.org /manifest.webmanifest -H "Accept-Encoding: br"
+  expect "manifest" "http/2 200 " "content-type: application/manifest\+json" "$policy"
+  request play.example.org /robots.txt
+  expect "discovery file" "http/2 200 " "content-type: text/plain" "cache-control: public, max-age=3600"
+}
+
+check_missing_files() {
+  request play.example.org /assets/shell-BBBB.js -H "Accept-Encoding: br"
+  expect "asset of the previous version" "http/2 200 " "content-encoding: br" "content-type: (application|text)/javascript" \
+    "cache-control: public, max-age=31536000, immutable" "content-security-policy: default-src 'self'"
+  request play.example.org /assets/absent-CCCC.js
+  expect "absent asset" "http/2 404 " "cache-control: no-store"
+  request play.example.org /old.html
+  expect "page of the previous version" "http/2 404 " "cache-control: no-store"
+  request play.example.org /absent
+  expect "absent page" "http/2 404 " "cache-control: no-store" "!cloudflare-cdn-cache-control"
+  for path in /healthz /readyz /metrics; do
+    request play.example.org "$path"
+    expect "administration probe $path" "http/2 404 " "cache-control: no-store"
+  done
+}
+
+check_proxy() {
+  request play.example.org /api/v1/status -H "X-Real-IP: 203.0.113.9" -H "CF-Connecting-IP: 203.0.113.7"
+  expect "interface, address header of an unknown proxy ignored" "http/2 200 " "seen: client=127.0.0.1 upgrade= connection= host=play.example.org" \
+    "cache-control: public, max-age=2" "cross-origin-resource-policy: cross-origin" "content-security-policy: default-src 'none'; frame-ancestors 'none'"
+  request play.example.org /ws --http1.1 -H "Upgrade: websocket" -H "Connection: Upgrade"
+  expect "WebSocket upgrade" "seen: client=127.0.0.1 upgrade=websocket connection=upgrade host=play.example.org" "cache-control: no-store"
+  echo "set_real_ip_from 127.0.0.1;" >> /etc/nginx/snippets/playdqmj1-cloudflare.conf
+  nginx -s reload
+  sleep 1
+  request play.example.org /api/v1/status -H "CF-Connecting-IP: 203.0.113.7"
+  expect "interface, address header of a known proxy" "seen: client=203.0.113.7 upgrade= connection= host=play.example.org"
+}
+
+check_apex() {
+  request example.org / -H "Accept-Encoding: br"
+  expect "domain page" "http/2 200 " "content-encoding: br" "!access-control-allow-origin"
+  request www.example.org /security.asc
+  expect "public key" "http/2 200 " "content-type: application/pgp-keys" "cache-control: public, max-age=3600"
+  request example.org /.well-known/openpgpkey/hu/abc
+  expect "key directory" "http/2 200 " "access-control-allow-origin: \*" "cache-control: public, max-age=3600"
+}
+
+check_refusals() {
+  curl --silent --show-error --max-time 5 --cacert "$certs/origin.pem" --resolve play.example.org:443:127.0.0.1 \
+    --dump-header "$work/headers" --output "$work/body" https://play.example.org/ || true
+  tr -d '\r' < "$work/headers" > "$work/seen"
+  expect "client certificate required" "http/2 400 "
+  expect_text "client certificate required, reason" "No required SSL certificate was sent" "$work/body"
+  openssl req -x509 -newkey ed25519 -nodes -days 2 -subj "/CN=Stranger" -keyout "$work/key" -out "$work/cert" 2> /dev/null
+  request play.example.org / --cert "$work/cert" --key "$work/key"
+  expect "client certificate of another authority refused" "http/2 400 "
+  request other.example.org /
+  expect_text "unknown name refused during the handshake" "unrecognized name" "$work/error"
+  request play.example.org / -H "Host: other.example.org"
+  expect "unknown name refused after the handshake" "http/2 421 "
+  curl --silent --cacert "$certs/origin.pem" --max-time 5 https://127.0.0.1/ 2> "$work/error" --show-error > /dev/null || true
+  expect_text "connection without a name refused" "unrecognized name" "$work/error"
+  request play.example.org / --tls-max 1.2
+  expect_text "TLS 1.2 refused" "protocol version" "$work/error"
+}
+
+check_loopback() {
+  curl --silent --max-time 5 --dump-header "$work/headers" --output "$work/body" http://127.0.0.1:8088/
+  tr -d '\r' < "$work/headers" > "$work/seen"
+  expect "loopback server" "http/1.1 200 ok" "content-security-policy: default-src 'self'"
+  expect_text "loopback server, same root" "current site" "$work/body"
+}
+
+create_site
+create_upstream
+nginx -t -q
+nginx
+check_encodings
+check_missing_files
+check_proxy
+check_apex
+check_refusals
+check_loopback
+[ "$failures" -eq 0 ]
