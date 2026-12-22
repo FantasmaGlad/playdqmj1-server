@@ -23,11 +23,13 @@ readonly MAX_TREE_BYTES=268435456
 readonly BLOCK_BYTES=4096
 readonly HEALTH_ATTEMPTS=20
 readonly LONGEST_ACTIVATION=600
+readonly PATH_FORM='/[A-Za-z0-9._/-]+'
 
 action=
 component=
 requested=
 requested_version=
+requested_copy=
 replaces=
 recovering=no
 staging=
@@ -50,12 +52,16 @@ usage() {
 Usage: playdqmj1-install server|web [version]
        playdqmj1-install --rollback server|web
        playdqmj1-install --accept server|web
+       playdqmj1-install --restore <copy>
        playdqmj1-install --resume
        playdqmj1-install --status
 
 Installs the latest published release, or the given version, of a component.
 --rollback returns to the version that was active before.
 --accept keeps the version of an interrupted activation if it answers.
+--restore replaces the database by a copy, given by its absolute path. The
+server is stopped only once the copy is checked, and the replaced database is
+kept.
 --resume undoes interrupted activations before the services start.
 --status prints the active and the previous version of each component.
 Any other command undoes an interrupted activation first. When the return
@@ -266,16 +272,20 @@ point() {
 }
 
 query() {
-  sqlite3 -readonly -cmd '.timeout 10000' "$DATABASE" "$1"
+  sqlite3 -readonly -cmd '.timeout 10000' "$1" "$2"
 }
 
 schema_version() {
+  schema_of "$DATABASE"
+}
+
+schema_of() {
   local tables
-  tables=$(query "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'") || return 1
+  tables=$(query "$1" "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'") || return 1
   if [ "$tables" = 0 ]; then
     echo 0
   else
-    query 'SELECT COALESCE(MAX(version), 0) FROM schema_meta'
+    query "$1" 'SELECT COALESCE(MAX(version), 0) FROM schema_meta'
   fi
 }
 
@@ -283,12 +293,16 @@ state_directory() {
   realpath "$(dirname "$DATABASE")"
 }
 
-save_database() {
+require_movable_database() {
   local directory
+  directory=$(state_directory) || fail "the directory of $DATABASE is unreadable, $component is left as it is"
+  [ "$(stat --format=%d "$directory")" = "$(stat --format=%d "$directory/..")" ] \
+    || fail "$directory is a file system of its own: a copy of the database could not be put in place, $component is left as it is"
+}
+
+save_database() {
   if [ -e "$DATABASE" ] || [ -L "$DATABASE" ]; then
-    directory=$(state_directory) || fail "the directory of $DATABASE is unreadable, $component is left as it is"
-    [ "$(stat --format=%d "$directory")" = "$(stat --format=%d "$directory/..")" ] \
-      || fail "$directory is a file system of its own: the database could not be put back after a refused migration, $component is left as it is"
+    require_movable_database
     copy=$("$BACKUP") || fail "the database could not be saved, $component is left as it is"
     schema=$(schema_version) || fail "the schema of $DATABASE is unreadable, $component is left as it is"
     say "database saved in $copy, schema $schema"
@@ -310,7 +324,7 @@ clear_marker() {
 }
 
 read_marker() {
-  local name value path='^(/[A-Za-z0-9._/-]+)?$' number='((0|[1-9][0-9]{0,5})\.){2}(0|[1-9][0-9]{0,5})'
+  local name value path="^($PATH_FORM)?\$" number='((0|[1-9][0-9]{0,5})\.){2}(0|[1-9][0-9]{0,5})'
   refused='' former='' former_previous='' schema='' copy='' moving='' blocked='' began='' replaced=''
   while IFS='=' read -r name value; do
     case "$name" in
@@ -321,13 +335,25 @@ read_marker() {
   is_version "$refused" || return 1
   [ -z "$former" ] || is_version "$former" || return 1
   [ -z "$former_previous" ] || is_version "$former_previous" || return 1
-  [[ "$replaced" =~ ^(($number)?,($number)?,[0-9]+,/[A-Za-z0-9._/-]+,[1-9][0-9]{0,11})?$ ]] || return 1
+  [[ "$replaced" =~ ^(($number)?,($number)?,[0-9]+,$PATH_FORM,[1-9][0-9]{0,11})?$ ]] || return 1
   if [ -n "$copy" ]; then
     [ -n "$schema" ] || return 1
   else
     [ -z "$schema$moving$blocked" ] || return 1
   fi
   [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]]
+}
+
+is_restoration() {
+  [ "$refused" = "$former" ]
+}
+
+operation() {
+  if is_restoration; then
+    echo "the restoration from $copy"
+  else
+    echo "the activation of ${1:-$component $refused}"
+  fi
 }
 
 return_database() {
@@ -341,10 +367,22 @@ return_database() {
     file+="/$(basename "$DATABASE")"
     if half_moved "$file"; then
       stop_server && swap_database "$file" "$moving"
+    elif is_restoration; then
+      finish_restoration "$file"
     else
       moving=
       return_whole_database "$file"
     fi
+  fi
+}
+
+finish_restoration() {
+  if [ -L "$ROOT/current/$component" ]; then
+    say "$(operation) did not begin, the database is kept"
+  elif [ -n "$moving" ] && [ -f "$moving/restored" ]; then
+    stop_server && put_back_copy "$1"
+  else
+    say "the database is restored from $copy"
   fi
 }
 
@@ -362,7 +400,10 @@ return_whole_database() {
   if schema_is_former; then
     forget_prepared "$file"
     say "schema $schema unchanged, the database is kept"
-  elif ! put_back_copy "$file"; then
+    return 0
+  fi
+  say "schema went from $schema to $(schema_version || echo unreadable)"
+  if ! put_back_copy "$file"; then
     [ -n "$moving" ] || keep_refused
     return 1
   fi
@@ -484,28 +525,33 @@ check_copy() {
 }
 
 put_back_copy() {
-  local file=$1 parent kept
+  local file=$1 parent kept name=refused
   parent=$(dirname "$(dirname "$file")") || return 1
   [ -n "$prepared" ] || prepare_copy "$file" || return 1
-  kept="$parent/playdqmj1-refused-$(date --utc +%Y%m%dT%H%M%S.%3NZ)"
+  if is_restoration; then
+    name=replaced
+  fi
+  kept="$parent/playdqmj1-$name-$(date --utc +%Y%m%dT%H%M%S.%3NZ)"
   if ! mv --no-target-directory "$prepared" "$kept" \
     || ! sync "$parent"; then
     complain "$kept could not be created, the database is left as it is"
     return 1
   fi
-  say "schema went from $schema to $(schema_version || echo unreadable)"
   swap_database "$file" "$kept"
 }
 
 swap_database() {
-  local file=$1 kept=$2
-  say "the refused database and its later writes are moved to $kept"
+  local file=$1 kept=$2 name=refused
+  if is_restoration; then
+    name=replaced
+  fi
+  say "the $name database and its later writes are moved to $kept"
   if ! begin_move "$kept"; then
     complain "the move could not be prepared, the database is left as it is"
     return 1
   fi
   if ! move_database "$file" "$kept"; then
-    complain "$copy could not be put in place of $file, the refused database is there or in $kept"
+    complain "$copy could not be put in place of $file, the $name database is there or in $kept"
     return 1
   fi
   say "the database is restored from $copy"
@@ -593,12 +639,16 @@ revert() {
     if [ "$blocked" = yes ]; then
       complain "$component $refused was refused and its return waits for a choice: $(choices)"
     else
-      complain "$component $refused was refused and the return to ${former:-no version} is not finished: correct the cause above, the next installation, rollback or start tries this return again first"
+      complain "the return from $(operation) to ${former:-no version} is not finished: correct the cause above, the next installation, rollback or start tries this return again first"
     fi
     return 1
   fi
+  put_back_version
+}
+
+put_back_version() {
   if ! point "$ROOT/current/$component" "$former" || ! point "$ROOT/previous/$component" "$former_previous"; then
-    complain "$component $refused was refused and the links of $ROOT could not be changed: correct the cause, then run playdqmj1-install again"
+    complain "$(operation) is not finished and the links of $ROOT could not be changed: correct the cause, then run playdqmj1-install again"
     return 1
   fi
   answer_again
@@ -632,13 +682,15 @@ answer_again() {
     complain "$component $undone was refused, the activation of $refused waits for the same choice as before: $(choices)"
   elif [ -z "$former" ]; then
     complain "$component $refused was refused, no version is active"
+  elif [ "$answers" = no ]; then
+    complain "$(operation) ends on $former, which does not answer: act by hand, see journalctl --unit $SERVICE"
+    return 1
+  elif is_restoration; then
+    say "$component $former is the active version"
   elif [ "$answers" = yes ]; then
     complain "$component $refused was refused, $former is active again"
-  elif [ "$answers" = unknown ]; then
-    say "$component $refused is undone, $former is the version to start"
   else
-    complain "$component $refused was refused and $former does not answer: act by hand, see journalctl --unit $SERVICE"
-    return 1
+    say "$component $refused is undone, $former is the version to start"
   fi
 }
 
@@ -653,6 +705,9 @@ finish() {
   if [ -n "$staging" ]; then
     rm -rf "${staging:?}"
   fi
+  if [ -n "$prepared" ]; then
+    rm -rf "${prepared:?}"
+  fi
   exit "$status"
 }
 
@@ -660,7 +715,7 @@ choices() {
   local found=${1:-$(copy_state)} keep="run playdqmj1-install --accept $component to keep $refused if it answers"
   case "$found" in
     sound) echo "$keep, or --rollback $component to return to ${former:-no version}" ;;
-    unusable) echo "$keep, or $component <version> to replace it by a newer version; --rollback $component fails, because $copy is missing or damaged" ;;
+    unusable) echo "$keep, or $component <version> to replace it by a newer version; --rollback $component fails, because $copy is missing or damaged, and --restore <copy> returns to ${former:-no version} with another copy" ;;
     *) echo "$keep, or --rollback $component to return to ${former:-no version}; $copy could not be checked, which needs room for the whole database in $(realpath "$(dirname "$DATABASE")/..")" ;;
   esac
 }
@@ -696,10 +751,13 @@ recover_component() {
       replaces="$former,$former_previous,$schema,$copy,$began"
       return
     fi
+    if [ "$blocked" = yes ] && [ "$action" = restore ]; then
+      return
+    fi
     if [ "$blocked" = yes ] && ! chosen; then
       fail "the activation of $component $refused waits for a choice: $(choices)"
     fi
-    say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
+    say "$(operation) was interrupted, returning to ${former:-no version}"
     revert || exit 1
     recovered+=" $component"
     if [ -n "$waited" ] && chosen; then
@@ -724,7 +782,7 @@ resume() {
       if [ "$blocked" = yes ]; then
         complain "the activation of $component $refused still waits for a choice, $refused starts on its own database"
       else
-        say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
+        say "$(operation) was interrupted, returning to ${former:-no version}"
         revert || [ "$blocked" = yes ] || status=1
       fi
     fi
@@ -741,6 +799,62 @@ accept_interrupted() {
   clear_marker || fail "$PENDING/$component could not be removed"
   remove_old_releases
   say "$component $refused is kept, previous version: ${former:-none}"
+}
+
+require_copy() {
+  [[ "$1" =~ ^$PATH_FORM$ && -f "$1" ]] || fail "\"$1\" is not the absolute path of a copy, the database is left as it is"
+}
+
+describe_restoration() {
+  refused=$(version_at "$ROOT/current/$component")
+  [ -n "$refused" ] || fail "no version of $component is active: install one first"
+  former=$refused
+  former_previous=$(version_at "$ROOT/previous/$component")
+  schema=$(schema_version 2> /dev/null) || schema=
+  moving=
+  blocked=
+  began=$(date +%s)
+  replaced=
+}
+
+prepare_restoration() {
+  local file=$1 found
+  prepare_copy "$file" || exit 1
+  found=$(schema_of "file:$prepared/restored?immutable=1") || fail "the schema of $copy is unreadable, the database is left as it is"
+  [ "$found" != 0 ] || fail "$copy is not a copy of the database of the server, the database is left as it is"
+  if [ "${schema:-0}" != 0 ] && [ "$found" -gt "$schema" ]; then
+    fail "$copy has schema $found, newer than the schema $schema that $component ${former:-$refused} reads, the database is left as it is"
+  fi
+  if is_restoration; then
+    schema=$found
+  fi
+}
+
+restore_database() {
+  local file
+  require_movable_database
+  file="$(state_directory)/$(basename "$DATABASE")"
+  if [ -e "$PENDING/$component" ]; then
+    read_interrupted
+  else
+    describe_restoration
+  fi
+  copy=$requested_copy
+  prepare_restoration "$file"
+  trap '' INT TERM HUP PIPE
+  stop_server || exit 1
+  if put_back_copy "$file"; then
+    put_back_version
+    return
+  fi
+  if [ -n "$moving" ]; then
+    fail "$(operation) is not finished: correct the cause above, the next installation, rollback or start finishes it first"
+  fi
+  keep_refused
+  if is_restoration; then
+    clear_marker || complain "$PENDING/$component could not be removed"
+  fi
+  exit 1
 }
 
 remove_old_releases() {
@@ -830,7 +944,7 @@ print_status() {
     if [ -e "$PENDING/$component" ]; then
       read_marker || fail "$PENDING/$component does not describe an activation"
       if [ "$blocked" != yes ]; then
-        echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first; what stopped a return is in journalctl --identifier playdqmj1-install"
+        echo "$component: $(operation "$refused") is not finished: unless a run is in progress, the next one returns to ${former:-no version} first; what stopped a return is in journalctl --identifier playdqmj1-install"
       elif [ "$(id -u)" -eq 0 ]; then
         echo "$component: the activation of $refused is not finished and waits for a choice: $(choices)"
       else
@@ -862,7 +976,7 @@ prepare_component() {
 parse() {
   action=install
   case "${1:-}" in
-    --status | --resume | --rollback | --accept)
+    --status | --resume | --rollback | --accept | --restore)
       action=${1#--}
       shift
       ;;
@@ -871,6 +985,11 @@ parse() {
   case "$action" in
     status | resume) [ "$#" -eq 0 ] ;;
     rollback | accept) [[ "$#" -eq 1 && "$component" =~ ^(server|web)$ ]] ;;
+    restore)
+      requested_copy=$component
+      component=server
+      [ "$#" -eq 1 ]
+      ;;
     install) [[ "$#" -le 2 && "$component" =~ ^(server|web)$ ]] ;;
   esac
 }
@@ -890,6 +1009,12 @@ main() {
     accept)
       prepare_component
       accept_interrupted
+      ;;
+    restore)
+      prepare_component
+      require_copy "$requested_copy"
+      recover
+      restore_database
       ;;
     rollback)
       prepare_component

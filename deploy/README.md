@@ -128,6 +128,7 @@ systemctl enable --now playdqmj1-backup.timer playdqmj1-cloudflare.timer
 | `playdqmj1-install server\|web 1.2.3` | Install this version; a version older than the active one is refused |
 | `playdqmj1-install --rollback server\|web` | Return to the version active before |
 | `playdqmj1-install --accept server\|web` | Keep the version of an interrupted activation, if it answers |
+| `playdqmj1-install --restore <copy>` | Replace the database by a copy, as given under "Backups" |
 | `playdqmj1-install --resume` | Undo interrupted activations before the services start. Run by `playdqmj1-resume.service` |
 | `playdqmj1-install --status` | Print the active and previous versions, and an activation that is not finished |
 
@@ -170,6 +171,8 @@ sqlite3 -readonly "$kept/playdqmj1.sqlite" .tables
 
 When the copy is missing or damaged, `--rollback` fails. A newer version, given by its number, can then replace the refused one, for example `playdqmj1-install server 1.2.4`. It starts on the database as it is, saved first, and the refused version becomes the previous one. This is refused while the copy is usable, and for a version that is not newer than the refused one. When the newer version does not answer, or when the power is cut before it does, the refused version is active again and waits for the same choice.
 
+When the refused version does not answer either and no newer version exists, return to the former version with another copy, such as an older one: `playdqmj1-install --restore <copy>`. The refused database is moved as above.
+
 A copy that an interrupted activation needs is not removed by the backup.
 
 If a database is half moved and the move cannot be finished, no version is active and the server does not start. Correct the cause named in `journalctl --identifier playdqmj1-install`, then run `systemctl start playdqmj1-resume.service playdqmj1-server.service`.
@@ -190,23 +193,14 @@ The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/ngin
 
 `playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest and the copy that an interrupted activation needs.
 
-The directory of the database belongs to the account of the service, so a copy is prepared outside it and only renamed into it. To restore the newest copy, or the one named in `copy`:
+To restore the newest copy, or the one named in `copy`:
 
 ```bash
 copy=$(find /var/backups/playdqmj1 -name '*.sqlite.zst' |
   sort | tail -n 1)
-state=$(realpath /var/lib/playdqmj1)
-work=$(mktemp -d /var/lib/private/playdqmj1-replaced.XXXXXX)
-zstd --decompress "$copy" -o "$work/restored"
-sqlite3 -readonly "file:$work/restored?immutable=1" \
-  'PRAGMA integrity_check'
-chown --reference="$state" "$work/restored"
-chmod 0600 "$work/restored"
-systemctl stop playdqmj1-server.service
-find "$state" -maxdepth 1 -name 'playdqmj1.sqlite*' \
-  -exec mv --target-directory="$work" {} +
-mv --no-target-directory "$work/restored" "$state/playdqmj1.sqlite"
-systemctl start playdqmj1-server.service
+playdqmj1-install --restore "$copy"
 ```
 
-The replaced database stays in the directory that `work` names.
+The copy is decompressed beside the database, then its integrity and its schema are checked, while the server runs. The server is stopped only after that. When the copy is missing, damaged, not a database of the server, or of a schema newer than the current one, and when the disk has no room for it, the command fails, the server keeps running, and its database is unchanged.
+
+The replaced database is moved, with every write that is not in the copy, to `/var/lib/private/playdqmj1-replaced-<date>/`, which the journal names and which is never removed automatically. After a power cut or a killed command, the next start, installation or rollback finishes the replacement if it had begun; the server does not start on an empty database in between. An interrupted activation is undone first; when it waits for a choice, the copy given here is the one the return uses, and the former version is active again.

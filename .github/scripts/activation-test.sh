@@ -8,7 +8,7 @@ if [ "$#" -eq 0 ]; then
   trap 'rm -rf "$logs"' EXIT
   failed=0
   pids=()
-  breakages=(kill power boot resume replace terminate interrupt hang-up terminal pipe logger)
+  breakages=(kill power boot resume replace restore terminate interrupt hang-up terminal pipe logger)
   for breakage in "${breakages[@]}"; do
     "$0" "$breakage" > "$logs/$breakage" 2>&1 &
     pids+=("$!")
@@ -51,7 +51,7 @@ create_breakage() {
   local action
   # shellcheck disable=SC2016
   case "$breakage" in
-    kill | power | boot | resume | replace) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
+    kill | power | boot | resume | replace | restore) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
     terminate) action='kill -TERM "$(cat "$WORK/state/pid")"' ;;
     interrupt) action='kill -INT -- "-$(cat "$WORK/state/pid")"' ;;
     hang-up) action='kill -HUP -- "-$(cat "$WORK/state/pid")"' ;;
@@ -99,7 +99,7 @@ save_world() {
 }
 
 restore_world() {
-  find "$work" -mindepth 1 -maxdepth 1 \( -name root -o -name var -o -name backups -o -name state -o -name 'playdqmj1-refused-*' \) \
+  find "$work" -mindepth 1 -maxdepth 1 \( -name root -o -name var -o -name backups -o -name state -o -name 'playdqmj1-refused-*' -o -name 'playdqmj1-replaced-*' \) \
     -exec rm -r {} +
   cp -a "$work"/saved/* "$work/"
   echo 0 > "$work/state/count"
@@ -118,7 +118,7 @@ lost_writes() {
       if grep -qsF "$(dirname "$database")" "$work/state/journal" "$work/output"; then
         identifiers "$database"
       fi
-    done < <(kept_databases)
+    done < <(kept_databases && kept_databases replaced)
   } | sort -u > "$work/found"
   sort -u "$work/state/writes" | comm -23 - "$work/found"
 }
@@ -169,11 +169,11 @@ outcome_is_right() {
     fi
     run web 1.0.0
     [ "$status" -eq 0 ] || return 1
-  elif [[ "$breakage" = boot || "$breakage" = resume ]]; then
+  elif [[ "$breakage" = boot || "$breakage" = resume || "$breakage" = restore ]]; then
     start_host || return 1
   fi
   version=$(basename "$(readlink "$work/root/current/server")")
-  if [[ "$1" = refused || "$1" = resumed ]] || [[ "$breakage" = interrupt || "$breakage" = terminate || "$breakage" = hang-up ]]; then
+  if [[ "$1" = refused || "$1" = resumed || "$1" = restored ]] || [[ "$breakage" = interrupt || "$breakage" = terminate || "$breakage" = hang-up ]]; then
     consistent "$version" && [[ "$1" = accepted || "$version" = 1.0.0 ]]
   elif [[ "$breakage" = kill || "$breakage" = power || "$breakage" = boot ]]; then
     consistent "$version"
@@ -246,6 +246,9 @@ if [ "$breakage" = replace ]; then
 elif [ "$breakage" = resume ]; then
   cut_during_health_check
   check_every_command resumed --resume
+elif [ "$breakage" = restore ]; then
+  copy=$(find "$work/backups" -type f | sort | head -n 1)
+  check_every_command restored "--restore $copy"
 else
   check_every_command refused
   rm "$work/behaviour/2.0.0/unhealthy"

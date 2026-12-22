@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=interruption-bench.sh
+source "$(dirname "$(realpath "$0")")/interruption-bench.sh"
+
+paste_guide() {
+  status=0
+  output=$("$scripts/guide-commands.sh" Backups | sed "s|/var/backups/playdqmj1|$work/backups|" \
+    | PATH="$work/bin:$work:$PATH" bash --norc 2>&1) || status=$?
+}
+
+newest_copy() {
+  find "$work/backups" -type f | sort | tail -n 1
+}
+
+begin() {
+  restore_world
+  "$work/playdqmj1-backup" > /dev/null
+  play
+  : > "$work/state/systemctl"
+}
+
+compress_as_copy() {
+  zstd --quiet --force "$1" -o "$(newest_copy)"
+  rm "$1"
+}
+
+truncate_copy() {
+  sqlite3 "$work/large" "CREATE TABLE players(name); INSERT INTO players SELECT randomblob(2000) FROM generate_series(1, 2000)"
+  compress_as_copy "$work/large"
+  truncate -s 1000000 "$(newest_copy)"
+}
+
+remove_copies() {
+  find "$work/backups" -type f -delete
+}
+
+compress_nothing() {
+  : > "$work/nothing"
+  compress_as_copy "$work/nothing"
+}
+
+compress_another_database() {
+  sqlite3 "$work/another" "CREATE TABLE players(name)"
+  compress_as_copy "$work/another"
+}
+
+compress_newer_schema() {
+  zstd --quiet --decompress "$(newest_copy)" -o "$work/newer"
+  sqlite3 "$work/newer" "INSERT INTO schema_meta VALUES(3)"
+  compress_as_copy "$work/newer"
+}
+
+fill_disk() {
+  touch "$work/state/no-room"
+}
+
+refuse_directory() {
+  touch "$work/state/no-directory"
+}
+
+check_unusable_copies() {
+  local name prepare expected
+  while IFS='|' read -r name prepare expected; do
+    begin
+    "$prepare"
+    paste_guide
+    holds "a restoration is refused with $name" test "$status $(grep -cF -- "$expected" <<< "$output")" = "1 1"
+    holds "the server keeps its database" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 player"
+    holds "the server is neither stopped nor started" test -z "$(grep -E '^(stop|restart)' "$work/state/systemctl")"
+    holds "nothing is prepared or moved aside" test -z "$(find "$work" -maxdepth 1 \( -name '.playdqmj1-restore.*' -o -name 'playdqmj1-replaced-*' \))"
+    holds "no activation is left" pending_is ""
+  done <<'COPIES'
+a truncated copy|truncate_copy|could not be prepared, the database is left as it is
+no copy|remove_copies|"" is not the absolute path of a copy
+a copy that fails its integrity check|damage_copy|could not be prepared, the database is left as it is
+an empty copy|compress_nothing|is not a copy of the database of the server
+a copy of another database|compress_another_database|is not a copy of the database of the server
+a copy of a newer schema|compress_newer_schema|has schema 3, newer than the schema 2 that server 1.0.0 reads
+a full disk|fill_disk|has no room for the whole database
+a disk that takes no directory|refuse_directory|has no room for the whole database
+COPIES
+}
+
+check_restoration() {
+  begin
+  chown -R 65534:65534 "$work/var"
+  paste_guide
+  holds "the newest copy is restored" test "$status" = 0
+  holds "the server runs on it" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  holds "the server is stopped once, then started" \
+    test "$(grep -E '^(stop|restart)' "$work/state/systemctl" | cut -d ' ' -f 1 | paste -sd ' ')" = "stop restart"
+  holds "the replaced database and its later writes are kept" \
+    test "$(sqlite3 "$(kept_databases replaced)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
+  holds "their place is written to the journal" says "the replaced database and its later writes are moved to $work/playdqmj1-replaced-"
+  holds "the database belongs to the service" test "$(stat -c '%u %g %a' "$work/var/playdqmj1.sqlite")" = "65534 65534 600"
+  holds "no activation is left" pending_is ""
+  begin
+  touch "$work/behaviour/1.0.0/unhealthy"
+  run --restore "$(newest_copy)"
+  holds "a server that does not answer afterwards is a failure" test "$status $(grep -c 'does not answer: act by hand' <<< "$output")" = "1 1"
+  rm "$work/behaviour/1.0.0/unhealthy"
+}
+
+check_lost_databases() {
+  local name
+  for name in damaged empty absent; do
+    begin
+    power_off
+    rm "$work"/var/playdqmj1.sqlite*
+    case "$name" in
+      damaged) head -c 8192 /dev/urandom > "$work/var/playdqmj1.sqlite" ;;
+      empty) : > "$work/var/playdqmj1.sqlite" ;;
+    esac
+    accepts "a database that is $name is replaced" "server 1.0.0 none" --restore "$(newest_copy)"
+    holds "the server runs on the copy ($name)" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  done
+}
+
+check_arguments() {
+  begin
+  refuses "a restoration without copy" "Usage:" --restore
+  refuses "a restoration of two copies" "Usage:" --restore "$(newest_copy)" "$(newest_copy)"
+  refuses "a copy given by a relative path" "is not the absolute path of a copy" --restore backups/copy.zst
+  refuses "a copy whose name cannot be recorded" "is not the absolute path of a copy" --restore "$(newest_copy)"$'\nblocked=yes'
+  rm "$work/root/current/server"
+  refuses "a restoration before any installation" "no version of server is active" --restore "$(newest_copy)"
+}
+
+check_unfinished_restoration() {
+  begin
+  touch "$work/state/no-stop"
+  run --restore "$(newest_copy)"
+  holds "a server that does not stop keeps its database" \
+    test "$status $(rows log) $(find "$work/root/pending" -type f)" = "1 1.0.0 player "
+  holds "nothing is left of the copy" nothing_is_prepared
+  begin
+  echo /current/server > "$work/state/no-remove"
+  run --restore "$(newest_copy)"
+  holds "a restoration that cannot begin starts the server again on its database" \
+    test "$status $(active server) $(cat "$work/state/running") $(rows log)" = "1 server 1.0.0 none 1.0.0 1.0.0 player 1.0.0"
+  holds "it leaves no activation" pending_is ""
+  begin
+  echo /current/server > "$work/state/kill-before-removal"
+  run --restore "$(newest_copy)"
+  rm "$work/state/kill-before-removal"
+  power_on
+  holds "a restoration that is cut before its first change keeps the database" \
+    world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 player 1.0.0"
+  holds "the journal says that it did not begin" says "did not begin, the database is kept"
+  holds "the next start leaves no activation" pending_is ""
+  begin
+  echo /restored > "$work/state/no-move"
+  run --restore "$(newest_copy)"
+  holds "a restoration that stops halfway is a failure" test "$status $(grep -c 'rollback or start finishes it first' <<< "$output")" = "1 1"
+  run --status
+  holds "the status names it" test "$(grep -c "the restoration from $(newest_copy) is not finished" <<< "$output")" = 1
+  power_on
+  holds "the server never starts without its database" \
+    test "$status $(active server) $(cat "$work/state/running" 2> /dev/null || echo nothing) $(find "$work/var" -type f)" = "1 server none none nothing "
+  rm "$work/state/no-move"
+  power_on
+  holds "the next start finishes it" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  holds "no activation is left after it" pending_is ""
+  begin
+  sqlite3 -cmd '.dbconfig no_ckpt_on_close on' "$work/var/playdqmj1.sqlite" "INSERT INTO log VALUES('player')" > /dev/null
+  echo /restored > "$work/state/no-move"
+  run --restore "$(newest_copy)"
+  rm "$work/state/no-move"
+  touch "$work/var/playdqmj1.sqlite-wal"
+  holds "a program that reads the database halfway leaves a file of the same name" test -s "$(kept_databases replaced)-wal"
+  power_on
+  holds "the restoration is finished with the copy all the same" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  holds "nothing that was moved aside is replaced" \
+    test "$(sqlite3 "$(kept_databases replaced)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 2
+}
+
+check_interrupted_activation() {
+  local older="$work/older.sqlite.zst" marker
+  begin
+  cp "$(newest_copy)" "$older"
+  cut_during_health_check server 2.0.0
+  accepts "an interrupted activation is undone before a restoration" "server 1.0.0 none" --restore "$older"
+  holds "the server then runs on the copy that is given" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  wait_for_a_choice
+  find "$work/backups" -type f -delete
+  touch "$work/behaviour/2.0.0/unhealthy"
+  marker=$(cat "$work/root/pending/server")
+  run --status
+  holds "the status offers another copy when that of the return is lost" test "$(grep -c -- '--restore <copy> returns to 1.0.0 with another copy' <<< "$output")" = 1
+  head -c 100 "$older" > "$work/short.sqlite.zst"
+  refuses "a damaged copy does not end the activation" "could not be prepared" --restore "$work/short.sqlite.zst"
+  holds "the choice still waits, as it was" test "$(cat "$work/root/pending/server")" = "$marker"
+  accepts "a version without answer nor copy is left with an older copy" "server 1.0.0 none" --restore "$older"
+  holds "the former version runs on the older copy" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  holds "the refused database is kept" test "$(sqlite3 "$(kept_databases)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
+  holds "the activation is over" pending_is ""
+  rm "$work/behaviour/2.0.0/unhealthy"
+}
+
+check_unusable_copies
+check_restoration
+check_lost_databases
+check_arguments
+check_unfinished_restoration
+check_interrupted_activation
+[ "$failures" -eq 0 ]

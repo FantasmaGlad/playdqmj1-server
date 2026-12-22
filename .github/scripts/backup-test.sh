@@ -138,4 +138,6 @@ set_constant READERS absent-group
 check "an absent group of readers" refused "the group absent-group does not exist"
 set_constant DIRECTORY "$work/absent"
 check "an absent directory" refused "run systemd-tmpfiles"
+echo "Restoration:"
+"$(dirname "$(realpath "$0")")/restore-test.sh" || failures=$((failures + 1))
 [ "$failures" -eq 0 ]

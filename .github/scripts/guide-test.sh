@@ -342,11 +342,20 @@ check_refused_versions() {
 }
 
 check_restoration() {
+  local truncated=/var/backups/playdqmj1/playdqmj1-99991231T235959.000Z.sqlite.zst process
   sqlite3 "$database" "CREATE TABLE written_after_the_copy(x)"
-  follow Backups
+  head -c 100 "$(find /var/backups/playdqmj1 -name '*.zst' | sort | tail -n 1)" > "$truncated"
+  process=$(main_process)
+  check "a restoration from a truncated copy fails" test "$(paste_commands Backups > "$WORK/pasted" 2>&1 || echo refused)" = refused
+  check "the truncated copy is named" grep -qF "$truncated could not be prepared" "$WORK/pasted"
+  check "the server is not stopped" test "$(main_process)" = "$process"
+  check "the database is left as it is" test "$(sqlite3 -readonly "$database" "SELECT COUNT(*) FROM sqlite_master WHERE name = 'written_after_the_copy'")" = 1
+  check "nothing is left of the refused copy" test -z "$(find /var/lib/private -maxdepth 1 \( -name '.playdqmj1-restore.*' -o -name 'playdqmj1-replaced-*' \))"
+  rm "$truncated"
+  check "the commands of the guide restore the newest copy" paste_commands Backups
   check "the server runs on the restored copy" server_answers
   check "the restored copy replaces the database" test "$(sqlite3 -readonly "$database" "SELECT COUNT(*) FROM sqlite_master WHERE name = 'written_after_the_copy'")" = 0
-  check "the replaced database is kept" test "$(find /var/lib/private -path '*playdqmj1-replaced.*/playdqmj1.sqlite' | wc -l)" = 1
+  check "the replaced database is kept" test "$(find /var/lib/private -path '*playdqmj1-replaced-*/playdqmj1.sqlite' | wc -l)" = 1
 }
 
 mkdir -p "$WORK/remote" "$WORK/behaviour" "$WORK/release"

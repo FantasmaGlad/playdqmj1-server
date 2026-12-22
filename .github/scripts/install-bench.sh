@@ -79,7 +79,7 @@ running_is() {
 }
 
 kept_databases() {
-  find "$work" -maxdepth 2 -path "$work/playdqmj1-refused-*/playdqmj1.sqlite"
+  find "$work" -maxdepth 2 -path "$work/playdqmj1-${1:-refused}-*/playdqmj1.sqlite"
 }
 
 says() {
