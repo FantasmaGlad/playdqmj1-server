@@ -38,31 +38,24 @@ pub fn spawn_writer(
     configure_and_migrate(&conn, max_page_count)?;
     conn.busy_timeout(LOCK_WAIT)?;
     let initial_next_match_id = next_match_id(&conn)?;
-    let totals = LeagueTotals::load(&conn)?;
-    let mut seed = [0u8; 8];
-    crate::auth::fill_random_bytes(&mut seed)?;
-    let initial = load_snapshots(&conn, u64::from_le_bytes(seed), &totals)?;
-    let (generation, generations) = watch::channel(initial.generation);
-    let snapshots = Arc::new(ArcSwap::from_pointee(initial));
     let (tx, rx) = mpsc::channel(queue_capacity);
     let health = Arc::new(Health::default());
     let retention = Arc::new(Retention::default());
+    let (publisher, generations) = open_publisher(&conn, Arc::clone(&health))?;
+    let snapshots = Arc::clone(&publisher.snapshots);
     let writer = Writer {
         database: Database {
             conn,
             max_page_count,
             retention: Arc::clone(&retention),
         },
-        inbox: Inbox::new(rx, timing.recovery)?,
-        publisher: Publisher {
-            snapshots: Arc::clone(&snapshots),
-            health: Arc::clone(&health),
-            totals,
-            generation,
-        },
+        inbox: Inbox::new(rx)?,
+        publisher,
         health: Arc::clone(&health),
-        batch_interval: timing.batch,
+        timing,
         refused_since: None,
+        unpublished: None,
+        publish_due: Instant::now(),
     };
     let handle = thread::Builder::new()
         .name("playdqmj1-db-writer".to_string())
@@ -77,6 +70,24 @@ pub fn spawn_writer(
         initial_next_match_id,
         join_handle: Arc::new(Mutex::new(Some(handle))),
     })
+}
+
+fn open_publisher(
+    conn: &Connection,
+    health: Arc<Health>,
+) -> Result<(Publisher, watch::Receiver<u64>), ServerError> {
+    let totals = LeagueTotals::load(conn)?;
+    let mut seed = [0u8; 8];
+    crate::auth::fill_random_bytes(&mut seed)?;
+    let initial = load_snapshots(conn, u64::from_le_bytes(seed), &totals)?;
+    let (generation, generations) = watch::channel(initial.generation);
+    let publisher = Publisher {
+        snapshots: Arc::new(ArcSwap::from_pointee(initial)),
+        health,
+        totals,
+        generation,
+    };
+    Ok((publisher, generations))
 }
 
 fn open_connection(location: &StorageLocation) -> Result<Connection, ServerError> {
@@ -130,21 +141,40 @@ struct Writer {
     inbox: Inbox,
     publisher: Publisher,
     health: Arc<Health>,
-    batch_interval: Duration,
+    timing: WriterTiming,
     refused_since: Option<Instant>,
+    unpublished: Option<u64>,
+    publish_due: Instant,
 }
 
 impl Writer {
     fn run(mut self) {
         let mut due = Instant::now();
-        while let Some(first) = self.inbox.wait(|| self.database.recover(&self.publisher)) {
+        while let Some(first) = self.next_command() {
             let mut batch = self.inbox.collect(first, due);
-            let closing = batch.closing;
             self.store(std::mem::take(&mut batch.writes));
-            due = Instant::now() + self.batch_interval;
+            due = Instant::now() + self.timing.batch;
+            if batch.is_awaited() || self.publish_due <= Instant::now() {
+                self.publish();
+            }
+            let closing = batch.closing;
             batch.release();
             if closing {
                 break;
+            }
+        }
+    }
+
+    fn next_command(&mut self) -> Option<StorageCommand> {
+        loop {
+            let limit = match self.unpublished {
+                Some(_) => self.publish_due,
+                None => Instant::now() + self.timing.recovery,
+            };
+            match self.inbox.receive_before(limit) {
+                Ok(command) => return command,
+                Err(_) if self.unpublished.is_some() => self.publish(),
+                Err(_) => self.database.recover(&self.publisher),
             }
         }
     }
@@ -161,12 +191,20 @@ impl Writer {
         self.publisher.count(&writes);
         confirm(writes);
         let recovered = self.health.is_stale() && before == self.health.error_count();
-        if (refresh || recovered)
-            && let Err(err) = self.publisher.publish(&self.database.conn, before)
-        {
+        if refresh || recovered {
+            self.unpublished = Some(before);
+        }
+    }
+
+    fn publish(&mut self) {
+        let Some(before) = self.unpublished.take() else {
+            return;
+        };
+        if let Err(err) = self.publisher.publish(&self.database.conn, before) {
             self.health.fail();
             tracing::error!(error = %err, "failed to refresh leaderboard snapshots");
         }
+        self.publish_due = Instant::now() + self.timing.batch;
     }
 
     fn commit(&mut self, writes: &mut [StorageCommand]) -> Option<(bool, u64)> {
