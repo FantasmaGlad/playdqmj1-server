@@ -139,7 +139,7 @@ repack() {
 check_failed_health() {
   local before
   before=$(rows log)
-  publish server 2.0.0 chmod 6755 playdqmj1-server
+  publish server 2.0.0 chmod 7755 playdqmj1-server deploy
   touch "$work/behaviour/2.0.0/unhealthy"
   refuses "a version that is not ready" "2.0.0 was refused, 1.2.0 is active again" server 2.0.0
   holds "no special permission is installed" test -z "$(find "$work/root" -perm /7000)"
@@ -161,7 +161,7 @@ check_failed_health() {
     test "$(stat -c '%u %g %a' "$work/var/playdqmj1.sqlite")" = "65534 65534 600"
   holds "the migrated database and its later writes are kept" kept_database_holds "$before 2.0.0"
   holds "the service is stopped before its database is replaced" \
-    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')" = "cat restart stop restart"
+    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')" = "cat reset-failed restart stop reset-failed restart"
   rm "$work/behaviour/2.0.0/broken" "$work/behaviour/2.0.0/unhealthy"
   accepts "the same version once it is healthy" "server 2.0.0 1.2.0" server 2.0.0
   refuses "a rollback across a migration" "1.2.0 was refused, 2.0.0 is active again" --rollback server

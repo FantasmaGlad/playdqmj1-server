@@ -426,7 +426,10 @@ healthy() {
 
 start() {
   case "$component" in
-    server) systemctl restart "$SERVICE" ;;
+    server)
+      systemctl reset-failed "$SERVICE" 2> /dev/null || :
+      systemctl restart "$SERVICE"
+      ;;
     web) nginx -t -q && systemctl reload-or-restart nginx.service ;;
   esac
 }
