@@ -6,8 +6,6 @@ use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
-use playdqmj1_core::proto::MAX_POW_DIFFICULTY;
-
 use crate::error::ServerError;
 use crate::net::peer::is_unicast;
 
@@ -35,7 +33,6 @@ pub const DEFAULT_DB_QUEUE_CAPACITY: usize = 4_096;
 pub const DEFAULT_OUTBOUND_QUEUE: usize = 64;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REVISION: &str = env!("PLAYDQMJ1_BUILD_REVISION");
-const PROCESS_DESCRIPTORS: u64 = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageLocation {
@@ -110,66 +107,11 @@ impl Default for ServerConfig {
 impl ServerConfig {
     pub fn validate(&self) -> Result<(), ServerError> {
         self.validate_addresses()?;
-        self.validate_bounds()?;
+        settings::check_bounds(self)?;
         if usize::try_from(self.max_tcp_connections).is_ok_and(|tcp| tcp < self.max_connections) {
             return Err(ServerError::Config(
                 "max_tcp_connections must cover max_connections".to_string(),
             ));
-        }
-        if self.max_frames_per_sec == 0 || self.frame_burst == 0 {
-            return Err(ServerError::Config(
-                "frame rate limits must be positive".to_string(),
-            ));
-        }
-        if self.pow_difficulty > MAX_POW_DIFFICULTY {
-            return Err(ServerError::Config(format!(
-                "pow_difficulty {} exceeds maximum {MAX_POW_DIFFICULTY}",
-                self.pow_difficulty
-            )));
-        }
-        if self.db_max_page_count < 64 {
-            return Err(ServerError::Config(
-                "db_max_page_count must be at least 64".to_string(),
-            ));
-        }
-        if self.db_queue_capacity == 0 || self.outbound_queue_capacity == 0 {
-            return Err(ServerError::Config(
-                "queue capacities must be positive".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_bounds(&self) -> Result<(), ServerError> {
-        let tcp = u64::from(self.max_tcp_connections);
-        for (name, value, max) in [
-            (
-                "max_connections",
-                self.max_connections as u64,
-                PROCESS_DESCRIPTORS,
-            ),
-            ("max_tcp_connections", tcp, PROCESS_DESCRIPTORS),
-            ("max_per_ip", self.max_per_ip as u64, PROCESS_DESCRIPTORS),
-            ("max_per_key", self.max_per_key as u64, PROCESS_DESCRIPTORS),
-            ("max_rooms", self.max_rooms as u64, PROCESS_DESCRIPTORS),
-            (
-                "max_queue_size",
-                self.max_queue_size as u64,
-                PROCESS_DESCRIPTORS,
-            ),
-            ("auth_timeout_secs", self.auth_timeout_secs, 300),
-            ("turn_timeout_secs", self.turn_timeout_secs, 3_600),
-            ("send_timeout_secs", self.send_timeout_secs, 300),
-            ("header_timeout_secs", self.header_timeout_secs, 60),
-            ("shutdown_timeout_secs", self.shutdown_timeout_secs, 60),
-            ("db_batch_ms", self.db_batch_ms, 10_000),
-            ("db_recovery_ms", self.db_recovery_ms, 3_600_000),
-        ] {
-            if !(1..=max).contains(&value) {
-                return Err(ServerError::Config(format!(
-                    "{name} must be between 1 and {max}, got {value}"
-                )));
-            }
         }
         Ok(())
     }
