@@ -43,6 +43,7 @@ blocked=
 began=
 replaced=
 prepared=
+trial=
 
 usage() {
   cat <<'USAGE'
@@ -321,6 +322,11 @@ read_marker() {
   [ -z "$former" ] || is_version "$former" || return 1
   [ -z "$former_previous" ] || is_version "$former_previous" || return 1
   [[ "$replaced" =~ ^(($number)?,($number)?,[0-9]+,/[A-Za-z0-9._/-]+,[1-9][0-9]{0,11})?$ ]] || return 1
+  if [ -n "$copy" ]; then
+    [ -n "$schema" ] || return 1
+  else
+    [ -z "$schema$moving$blocked" ] || return 1
+  fi
   [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]]
 }
 
@@ -345,7 +351,7 @@ return_database() {
 return_whole_database() {
   local file=$1
   if ! schema_is_former && ! can_put_back "$file"; then
-    blocked=yes
+    forget_prepared "$file"
     write_marker || complain "$PENDING/$component could not be written"
     return 1
   fi
@@ -375,11 +381,15 @@ schema_is_former() {
 
 can_put_back() {
   local file=$1
-  if [ "$recovering" = yes ] && ! chosen && ! written_during_activation "$file"; then
-    complain "$component $refused may have written to its database after its activation, or the clock has changed: a return would take these writes away"
+  if ! prepare_copy "$file"; then
+    [ "$(copy_state)" != unusable ] || blocked=yes
     return 1
   fi
-  prepare_copy "$file"
+  if [ "$recovering" = yes ] && ! chosen && ! written_during_activation "$file"; then
+    complain "$component $refused may have written to its database after its activation, or the clock has changed: a return would take these writes away"
+    blocked=yes
+    return 1
+  fi
 }
 
 chosen() {
@@ -411,7 +421,7 @@ keep_refused() {
 
 half_moved() {
   local file=$1 suffix
-  [ -n "$moving" ] && [ -f "$moving/restored" ] || return 1
+  [ -n "$moving" ] && [ -f "$moving/restored" ] && [ ! -L "$ROOT/current/$component" ] || return 1
   for suffix in -journal -wal -shm ''; do
     if [ -e "$file$suffix" ] && [ -e "$moving/$(basename "$file")$suffix" ]; then
       return 1
@@ -431,7 +441,7 @@ prepare_copy() {
   if ! prepared=$(mktemp -d "$(dirname "$directory")/.playdqmj1-restore.XXXXXX") \
     || ! check_copy "$directory" "$prepared/restored"; then
     forget_prepared "$file"
-    complain "$copy could not be prepared, the database is left as it is"
+    complain "$copy could not be prepared, the database is left as it is: this copy is missing or damaged, or $(dirname "$directory") has no room for the whole database"
     return 1
   fi
 }
@@ -442,14 +452,14 @@ is_sound() {
 }
 
 copy_state() {
-  local parent trial
+  local parent
+  trap '[ -z "$trial" ] || rm -rf "$trial"' EXIT
   if ! zstd --quiet --test "$copy" 2> /dev/null; then
     echo unusable
   elif ! parent=$(state_directory) || ! trial=$(mktemp -d "$(dirname "$parent")/.playdqmj1-restore.XXXXXX"); then
     echo unchecked
   else
     try_copy "$trial/restored" 2> /dev/null
-    rm -rf "${trial:?}"
   fi
 }
 
@@ -458,6 +468,8 @@ try_copy() {
     echo unchecked
   elif is_sound "$1"; then
     echo sound
+  elif [ ! -e "$1" ]; then
+    echo unchecked
   else
     echo unusable
   fi
@@ -649,7 +661,7 @@ choices() {
   case "$found" in
     sound) echo "$keep, or --rollback $component to return to ${former:-no version}" ;;
     unusable) echo "$keep, or $component <version> to replace it by a newer version; --rollback $component fails, because $copy is missing or damaged" ;;
-    *) echo "$keep, or --rollback $component to return to ${former:-no version}; $copy could not be checked" ;;
+    *) echo "$keep, or --rollback $component to return to ${former:-no version}; $copy could not be checked, which needs room for the whole database in $(realpath "$(dirname "$DATABASE")/..")" ;;
   esac
 }
 
@@ -726,9 +738,6 @@ accept_interrupted() {
   [ "$(version_at "$ROOT/current/$component")" = "$refused" ] \
     || fail "$component $refused is not the active version and cannot be kept: run playdqmj1-install --rollback $component"
   healthy || fail "$component $refused does not answer as expected and is not kept"
-  if [ "$component" = server ] && [ -n "$copy" ]; then
-    forget_prepared "$(state_directory)/$(basename "$DATABASE")"
-  fi
   clear_marker || fail "$PENDING/$component could not be removed"
   remove_old_releases
   say "$component $refused is kept, previous version: ${former:-none}"
@@ -832,10 +841,14 @@ print_status() {
 }
 
 prepare() {
+  local directory
   take_lock
   umask 022
   mkdir -p "$ROOT/current" "$ROOT/previous" "$PENDING"
   rm -rf "${ROOT:?}"/releases/*/.staging.* "${PENDING:?}"/*.new
+  if directory=$(state_directory); then
+    forget_prepared "$directory/$(basename "$DATABASE")"
+  fi
   trap finish EXIT
 }
 

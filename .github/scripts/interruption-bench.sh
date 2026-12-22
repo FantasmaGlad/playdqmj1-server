@@ -14,10 +14,32 @@ PATH=$REAL_PATH exec mv "$@"
 STUB
   cat > "$work/bin/rm" <<'STUB'
 #!/usr/bin/env bash
+if [ -e "$WORK/state/kill-before-removal" ] && [[ "$*" = *$(cat "$WORK/state/kill-before-removal") ]]; then
+  kill -KILL "$PPID"
+  exit 1
+fi
 [ ! -e "$WORK/state/no-remove" ] || [[ "$*" != *$(cat "$WORK/state/no-remove")* ]] || exit 1
 PATH=$REAL_PATH exec rm "$@"
 STUB
-  chmod +x "$work/bin/mv" "$work/bin/rm"
+  cat > "$work/bin/mktemp" <<'STUB'
+#!/usr/bin/env bash
+[ ! -e "$WORK/state/no-directory" ] || [[ "$*" != *.playdqmj1-restore.* ]] || exit 1
+PATH=$REAL_PATH exec mktemp "$@"
+STUB
+  cat > "$work/bin/zstd" <<'STUB'
+#!/usr/bin/env bash
+export PATH=$REAL_PATH
+[[ "$*" == *--decompress* ]] || exec zstd "$@"
+if [ -e "$WORK/state/no-room" ]; then
+  exec zstd "${@:1:$#-2}" --stdout > /dev/full
+fi
+if [ -e "$WORK/state/write-meanwhile" ]; then
+  rm "$WORK/state/write-meanwhile"
+  sqlite3 "$WORK/var/playdqmj1.sqlite" "INSERT INTO log VALUES('player')"
+fi
+exec zstd "$@"
+STUB
+  chmod +x "$work"/bin/{mv,rm,mktemp,zstd}
 }
 
 save_world() {
@@ -26,7 +48,7 @@ save_world() {
 }
 
 restore_world() {
-  find "$work" -mindepth 1 -maxdepth 1 \( -name root -o -name var -o -name backups -o -name state -o -name 'playdqmj1-refused-*' \) \
+  find "$work" -mindepth 1 -maxdepth 1 \( -name root -o -name var -o -name backups -o -name state -o -name 'playdqmj1-refused-*' -o -name 'playdqmj1-replaced-*' \) \
     -exec rm -r {} +
   cp -a "$work"/saved/* "$work/"
 }
@@ -90,6 +112,10 @@ age_marker() {
 date_writes() {
   touch --date="@$(seconds_ago "$1")" "$work/var/playdqmj1.sqlite-wal"
   touch --date="@$(seconds_ago "$2")" "$work/var/playdqmj1.sqlite"
+}
+
+nothing_is_prepared() {
+  [ -z "$(find "$work" -maxdepth 1 -name '.playdqmj1-restore.*')" ]
 }
 
 damage_copy() {

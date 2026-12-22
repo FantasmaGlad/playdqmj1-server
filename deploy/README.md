@@ -146,9 +146,11 @@ A killed command leaves the server running on the version that was being install
 The return waits for a choice, and the version that was being installed keeps running on its own database, in two cases:
 
 1. The refused version changed the schema, and the copy made before it is missing or damaged.
-2. The refused version changed the schema, and its last write is dated before its activation began, more than ten minutes after, or in the future. An activation ends in less than ten minutes, so later writes are those of players. A clock that went back is noticed only when it leaves such a date.
+2. The refused version changed the schema, the copy is usable, and the last write is dated before its activation began, more than ten minutes after, or in the future. An activation ends in less than ten minutes, so later writes are those of players. A clock that went back is noticed only when it leaves such a date.
 
-`--status`, run by root, checks the copy and names what is possible. To keep the version that runs, if it answers:
+A return also needs room for the whole database in `/var/lib/private`. Without it, the refused version stays active on its own database, `playdqmj1-resume.service` fails when this happens at start, and the next installation, rollback or start tries the return again. Free the space first. `--accept` remains possible.
+
+`--status`, run by root, checks the copy, for which it needs the same room, and names what is possible. To keep the version that runs, if it answers:
 
 ```bash
 playdqmj1-install --status

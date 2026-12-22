@@ -98,7 +98,7 @@ check_usable_copy() {
     test "$(grep -c -- '--accept server to keep 2.0.0 if it answers, or --rollback server to return to 1.0.0$' <<< "$output") $(grep -c 'to replace it' <<< "$output")" = "1 0"
   run --status
   holds "the status offers no replacement either" test "$(grep -c 'waits for a choice' <<< "$output") $(grep -c 'to replace it' <<< "$output")" = "1 0"
-  holds "nothing is left of the check of the copy" test -z "$(find "$work" -maxdepth 1 -name '.playdqmj1-restore.*')"
+  holds "nothing is left of the check of the copy" nothing_is_prepared
   holds "the activation is untouched" test "$(cat "$work/root/pending/server")" = "$marker"
   damage_copy
   run --status
@@ -106,6 +106,67 @@ check_usable_copy() {
   accepts "a version whose copy is damaged is replaced" "server 3.0.0 2.0.0" server 3.0.0
   wait_for_a_choice
   accepts "the rollback that is offered works" "server 1.0.0 none" --rollback server
+}
+
+check_unchecked_copy() {
+  local cause marker
+  for cause in no-room no-directory; do
+    wait_for_a_choice
+    marker=$(cat "$work/root/pending/server")
+    touch "$work/state/$cause"
+    refuses "a version is not replaced while its copy cannot be checked ($cause)" "whose return is not known to be impossible (copy unchecked)" server 3.0.0
+    run --status
+    holds "the status says what the check needs" \
+      test "$(grep -c 'could not be checked, which needs room for the whole database' <<< "$output") $(grep -c 'missing or damaged\|to replace it' <<< "$output")" = "1 0"
+    run --rollback server
+    holds "a rollback without room changes nothing" \
+      test "$status $(cat "$work/state/running") $(cat "$work/root/pending/server")" = "1 2.0.0 $marker"
+    rm "$work/state/$cause"
+    accepts "it succeeds once there is room ($cause)" "server 1.0.0 none" --rollback server
+  done
+}
+
+check_interrupted_status() {
+  local signal pid
+  wait_for_a_choice
+  cat > "$work/bin/sqlite3" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *immutable* ]]; then
+  touch "$WORK/state/checking"
+  if [ -e "$WORK/state/cut-short" ]; then
+    rm -r "$WORK"/.playdqmj1-restore.*
+  else
+    sleep 5
+  fi
+fi
+PATH=$REAL_PATH exec sqlite3 "$@"
+STUB
+  chmod +x "$work/bin/sqlite3"
+  for signal in TERM HUP; do
+    rm -f "$work/state/checking"
+    PATH="$work/bin:$PATH" setsid "$work/playdqmj1-install" --status > "$work/first" 2>&1 &
+    pid=$!
+    wait_for "$work/state/checking"
+    holds "the status checks the copy on the disk" test -n "$(find "$work" -maxdepth 1 -name '.playdqmj1-restore.*')"
+    kill -"$signal" -- "-$pid"
+    wait "$pid" 2> /dev/null || true
+    sleep 0.5
+    holds "a status that is interrupted leaves no copy of the database ($signal)" nothing_is_prepared
+  done
+  touch "$work/state/cut-short"
+  run --status
+  holds "a check that another command cuts short does not call the copy damaged" \
+    test "$(grep -c 'could not be checked' <<< "$output") $(grep -c 'missing or damaged' <<< "$output")" = "1 0"
+  rm "$work/bin/sqlite3" "$work/state/cut-short"
+}
+
+check_ordinary_user() {
+  wait_for_a_choice
+  echo 1000 > "$work/state/user"
+  run --status
+  holds "an account that cannot read the copy is told to ask root" \
+    test "$status $(grep -c 'run playdqmj1-install --status as root' <<< "$output") $(grep -c -- '--accept\|missing or damaged' <<< "$output")" = "0 1 0"
+  rm "$work/state/user"
 }
 
 check_unblocked() {
@@ -151,6 +212,9 @@ check_choice
 check_replacement
 check_cut_replacement
 check_usable_copy
+check_unchecked_copy
+check_interrupted_status
+check_ordinary_user
 check_unblocked
 check_other_active_version
 check_resume_unit
