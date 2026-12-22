@@ -56,5 +56,6 @@ nft --check --file /etc/nftables.conf
 systemd-analyze verify /etc/systemd/system/playdqmj1-*.service /etc/systemd/system/playdqmj1-*.timer
 check_exposure playdqmj1-server.service 9
 check_exposure playdqmj1-backup.service 15
+check_exposure playdqmj1-resume.service 15
 check_exposure playdqmj1-cloudflare.service 27
 echo "nginx, nftables and systemd accept the models"

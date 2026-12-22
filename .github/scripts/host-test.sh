@@ -13,6 +13,7 @@ prepare="apt-get update -qq && apt-get install -y -qq --no-install-recommends db
 container=$(podman run --detach --privileged --systemd=always ${NETWORK:+--network="$NETWORK"} "$image" \
   bash -c "$prepare && exec /lib/systemd/systemd")
 trap 'podman rm --force --time 0 "$container" > /dev/null' EXIT
+tests=/source/.github/scripts
 
 wait_for_host() {
   local attempt state
@@ -28,8 +29,20 @@ wait_for_host() {
   return 1
 }
 
+cut_power_after() {
+  podman exec "$container" "$tests/boot-test.sh" "prepare-$1"
+  podman kill --signal KILL "$container" > /dev/null
+  podman wait "$container" > /dev/null
+  podman start "$container" > /dev/null
+  wait_for_host
+  podman exec "$container" "$tests/boot-test.sh" "after-$1"
+}
+
 wait_for_host
 podman cp "$repository/." "$container:/source"
 podman cp "$archive" "$container:/root/server.tar.gz"
-podman exec "$container" /source/.github/scripts/guide-test.sh /root/server.tar.gz
-podman exec "$container" /source/.github/scripts/firewall-test.sh
+podman exec "$container" "$tests/guide-test.sh" /root/server.tar.gz
+podman exec "$container" "$tests/firewall-test.sh"
+cut_power_after return
+cut_power_after unfinished-move
+cut_power_after missing-copy

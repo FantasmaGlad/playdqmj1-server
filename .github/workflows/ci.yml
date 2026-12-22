@@ -119,6 +119,7 @@ jobs:
           set -eu
           .github/scripts/install-test.sh
           .github/scripts/activation-test.sh
+          .github/scripts/resume-test.sh
           .github/scripts/backup-test.sh
           .github/scripts/cloudflare-test.sh
       - name: Check the models with nginx, nftables and systemd

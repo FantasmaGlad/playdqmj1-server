@@ -5,37 +5,14 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
   echo "usage: guide-test.sh <server archive>" >&2
   exit 2
 fi
-if [ ! -e /run/.containerenv ] && [ ! -e /.dockerenv ] || [ ! -d /run/systemd/system ]; then
-  echo "ERROR: this test installs a whole host, run it in a disposable Debian 13 container started by systemd" >&2
-  exit 1
-fi
 
-scripts=$(dirname "$(realpath "$0")")
+# shellcheck source-path=SCRIPTDIR source=guide-bench.sh
+source "$(dirname "$(realpath "$0")")/guide-bench.sh"
+
 archive=$(realpath "$1")
-export WORK=/opt/guide
 export GNUPGHOME="$WORK/keys"
 work="$WORK"
 certs=/etc/nginx/certs
-database=/var/lib/playdqmj1/playdqmj1.sqlite
-failures=0
-
-check() {
-  local name=$1
-  shift
-  if "$@"; then
-    echo "OK $name"
-  else
-    echo "ERROR $name"
-    failures=$((failures + 1))
-  fi
-}
-
-follow() {
-  local commands
-  commands=$("$scripts/guide-commands.sh" "$1")
-  echo "Commands under \"$1\":"
-  (cd "$WORK/release" && bash -euxo pipefail -c "$commands")
-}
 
 create_remote_commands() {
   cat > /usr/local/bin/curl <<'STUB'
@@ -121,6 +98,32 @@ crashing_server_tree() {
   '"'"
 }
 
+migrating_server_tree() {
+  unhealthy_server_tree "$1" "sqlite3 $database 'INSERT INTO schema_meta VALUES (99, 0)' 2> /dev/null
+exec perl \"\$(dirname \"\$0\")/answer.pl\" $1"
+  cat > answer.pl <<'PERL'
+use strict;
+use IO::Socket::INET;
+use IO::Socket::UNIX;
+my ($version) = @ARGV;
+my ($revision) = do { local (@ARGV, $/) = '/srv/playdqmj1/current/server/version.json'; <> } =~ /"revision": *"(.{7})/;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1:9090', Listen => 16, ReuseAddr => 1, Timeout => 5) or die $!;
+(my $address = $ENV{NOTIFY_SOCKET}) =~ s/^@/\0/;
+my $systemd = IO::Socket::UNIX->new(Type => SOCK_DGRAM, Peer => $address) or die $!;
+$systemd->send('READY=1');
+while (1) {
+  my $client = $server->accept;
+  $systemd->send('WATCHDOG=1');
+  next unless $client;
+  <$client>;
+  my $status = -e '/srv/playdqmj1/data/answers' ? '200 OK' : '503 Service Unavailable';
+  print $client "HTTP/1.0 $status\r\n\r\nplaydqmj1_build_info{version=\"$version\",revision=\"$revision\"} 1\n";
+  shutdown $client, 1;
+  1 while <$client>;
+}
+PERL
+}
+
 site_tree() {
   echo "add_header Content-Security-Policy \"default-src 'self'\" always;" > headers.conf
   echo "<p>page</p>" > site/index.html
@@ -133,6 +136,7 @@ publish_releases() {
   release=$(new_key release sign never)
   gpg --batch --armor --export "$release" > "$WORK/remote/key.asc"
   adapt "$WORK/release/deploy/playdqmj1-install" RELEASE_FINGERPRINT="$release"
+  publish server 103.0.0 migrating_server_tree 103.0.0
   publish server 102.0.0 crashing_server_tree 102.0.0
   publish server 101.0.0 unhealthy_server_tree 101.0.0 "sqlite3 $database 'INSERT INTO schema_meta VALUES (99, 0)'; exit 1"
   publish server 100.0.0 unhealthy_server_tree 100.0.0 'exit 1'
@@ -141,18 +145,6 @@ publish_releases() {
   apt-get purge gpg-agent > /dev/null
   sed 's/^elements = { //; s/ }$//; s/,/\n/g' "$scripts/../../deploy/nftables/cloudflare-ipv4.nft" > "$WORK/remote/ips-v4"
   sed 's/^elements = { //; s/ }$//; s/,/\n/g' "$scripts/../../deploy/nftables/cloudflare-ipv6.nft" > "$WORK/remote/ips-v6"
-}
-
-active() {
-  systemctl is-active --quiet "$@"
-}
-
-server_answers() {
-  curl --fail --silent --max-time 5 --retry 10 --retry-connrefused --output /dev/null http://127.0.0.1:9090/readyz
-}
-
-journal_says() {
-  journalctl --quiet --no-pager --unit "$1" | grep -qF -- "$2"
 }
 
 firewall_is_loaded() {
@@ -170,6 +162,7 @@ check_first_installation() {
   follow "First installation"
   check "the server and the timers run" active playdqmj1-server.service playdqmj1-backup.timer playdqmj1-cloudflare.timer nginx.service
   check "the server starts with the host" systemctl is-enabled --quiet playdqmj1-server.service
+  check "an interrupted activation is undone when the host starts" systemctl is-enabled --quiet playdqmj1-resume.service
   check "both components are active" test "$(playdqmj1-install --status)" = \
     "server: active $version, previous none"$'\n'"web: active 1.0.0, previous none"
   check "the backup unit writes a copy" test "$(find /var/backups/playdqmj1 -name '*.zst' | wc -l)" -ge 1

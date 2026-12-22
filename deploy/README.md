@@ -73,7 +73,7 @@ After a later change of `/etc/nftables.conf`, run the first two commands again, 
 systemctl daemon-reload
 playdqmj1-install server
 playdqmj1-install web
-systemctl enable playdqmj1-server.service
+systemctl enable playdqmj1-resume.service playdqmj1-server.service
 systemctl start playdqmj1-backup.service playdqmj1-cloudflare.service
 systemctl enable --now playdqmj1-backup.timer playdqmj1-cloudflare.timer
 ```
@@ -92,13 +92,35 @@ systemctl enable --now playdqmj1-backup.timer playdqmj1-cloudflare.timer
 | `playdqmj1-install server\|web` | Install the latest published release |
 | `playdqmj1-install server\|web 1.2.3` | Install this version; a version older than the active one is refused |
 | `playdqmj1-install --rollback server\|web` | Return to the version active before |
+| `playdqmj1-install --accept server\|web` | Keep the version of an interrupted activation, if it answers |
+| `playdqmj1-install --resume` | Undo interrupted activations before the services start. Run by `playdqmj1-resume.service` |
 | `playdqmj1-install --status` | Print the active and previous versions, and an activation that is not finished |
 
 A release is installed when `SHA256SUMS` is signed by the release key, the archive matches its checksum, and its attestation names the release workflow at the tag of this version. An archive that takes more than 256 MiB once extracted is refused. No option skips a check. The new version must then answer: the server on `/readyz` with its own build in `/metrics`, the site on `127.0.0.1:8088`. Otherwise the former version is active again and the command exits with a non-zero status. Messages are in `journalctl --identifier playdqmj1-install`.
 
-A closed terminal does not stop an activation, and Ctrl-C returns to the former version. After a power cut or a killed command, the next run of `playdqmj1-install` returns to the former version first, whatever its arguments, and `--rollback` then goes no further.
+A closed terminal does not stop an activation, and Ctrl-C returns to the former version.
 
 An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
+
+## Interrupted activation
+
+After a power cut, `playdqmj1-resume.service` returns to the former version before the server and nginx start. After a killed command, the next installation or rollback does it first, and `--rollback` then goes no further.
+
+The return waits for a choice, and the version that was being installed keeps running on its own database, in two cases:
+
+1. The refused version changed the schema, and the copy made before it is missing or damaged.
+2. The refused version changed the schema, and wrote to its database more than ten minutes after its activation began. An activation ends sooner than that, so these are writes of players.
+
+`--status` names this state. To keep the version that runs:
+
+```bash
+playdqmj1-install --status
+playdqmj1-install --accept server
+```
+
+To return to the former version and to the copy instead, run `playdqmj1-install --rollback server`. The later writes are then moved with the refused database. A copy that an interrupted activation needs is not removed by the backup.
+
+If a database is half moved and the move cannot be finished, no version is active and the server does not start. Correct the cause named in `journalctl --identifier playdqmj1-install`, then run `systemctl start playdqmj1-resume.service playdqmj1-server.service`.
 
 ## Settings
 

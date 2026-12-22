@@ -241,7 +241,7 @@ check_unfinished_return() {
   mv "$work/moved" "$work/backups"
   run --status
   holds "the status names the unfinished return" \
-    test "$(sed -n 2p <<< "$output")" = "server: the activation of 2.1.0 is not finished: unless a run is in progress, the next one returns to 2.0.0 first"
+    test "$(sed -n 2p <<< "$output")" = "server: the activation of 2.1.0 is not finished and waits for a choice: --accept server keeps it, --rollback server returns to 2.0.0"
   after_start 2.1.0 ':'
   accepts "a rollback finishes the return and goes no further" "server 2.0.0 1.2.0" --rollback server
   holds "the copy is back once it is found" test "$(rows log)" = "$before 2.0.0"
