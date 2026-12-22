@@ -11,7 +11,6 @@ use axum::response::Response;
 use playdqmj1_core::proto::League;
 use serde::Serialize;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use super::response::{Document, PRIVATE, Problem, Result, SHARED, hex128, utc};
 use crate::storage::{LeaderboardEntry, LeaderboardSnapshots, LeagueLeaderboard, StorageHandle};
@@ -265,34 +264,27 @@ impl Boards {
         Ok(true)
     }
 
-    pub fn run(
-        &self,
-        storage: StorageHandle,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> JoinHandle<()> {
-        let boards = self.clone();
+    pub async fn run(&self, storage: &StorageHandle, mut shutdown: watch::Receiver<bool>) {
         let mut generations = storage.subscribe();
         generations.mark_changed();
-        tokio::spawn(async move {
-            loop {
-                let retry = boards.failed();
+        loop {
+            let retry = self.failed();
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                changed = generations.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep(RETRY), if retry => {}
+            }
+            if self.update(storage).await {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    changed = generations.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    () = tokio::time::sleep(RETRY), if retry => {}
-                }
-                if boards.update(&storage).await {
-                    tokio::select! {
-                        _ = shutdown.changed() => break,
-                        () = tokio::time::sleep(EDITION_INTERVAL) => {}
-                    }
+                    () = tokio::time::sleep(EDITION_INTERVAL) => {}
                 }
             }
-        })
+        }
     }
 
     async fn update(&self, storage: &StorageHandle) -> bool {

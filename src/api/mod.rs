@@ -1,6 +1,7 @@
 mod admin;
 mod boards;
 mod response;
+mod status;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -9,11 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 
-use crate::auth::unix_timestamp_secs;
 use crate::net::limits::ConnectionLimiter;
 use crate::net::peer::client_ip;
 use crate::net::quota::{self, HttpQuota, QuotaError};
@@ -21,7 +21,8 @@ use crate::net::ws::WsState;
 use crate::pvp::PvpHub;
 use crate::storage::StorageHandle;
 use boards::Boards;
-use response::{Document, PRIVATE, Problem, Result, SHARED, allow_cross_origin, utc};
+use response::{Document, Problem, Result, SHARED, allow_cross_origin};
+use status::{Activity, StatusBoard};
 
 pub use boards::Query;
 pub use response::matches_tag;
@@ -36,6 +37,7 @@ pub(crate) struct Api {
     trusted_proxy: Option<IpAddr>,
     quota: HttpQuota,
     boards: Boards,
+    status: StatusBoard,
     spec: Document,
     requests: AtomicU64,
     limited: AtomicU64,
@@ -57,6 +59,11 @@ impl Api {
             trusted_proxy: ws.trusted_proxy,
             quota: HttpQuota::default(),
             boards: Boards::new(&ws.storage)?,
+            status: StatusBoard::new(Activity {
+                ready: true,
+                players: 0,
+                matches: 0,
+            })?,
             spec: Document::new(Bytes::from_static(SPEC))?,
             requests: AtomicU64::default(),
             limited: AtomicU64::default(),
@@ -73,22 +80,24 @@ impl Api {
     }
 
     pub(crate) fn publish(
-        &self,
+        self: &Arc<Self>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
-        self.boards.run(self.storage.clone(), shutdown)
+        let api = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::join!(
+                api.boards.run(&api.storage, shutdown.clone()),
+                api.status.run(|| api.activity(), shutdown),
+            );
+        })
     }
 
-    fn status(&self, headers: &HeaderMap) -> Result<Response> {
-        let ready = self.ready();
-        let doc = Document::json(&serde_json::json!({
-            "status": if ready { "ok" } else { "degraded" },
-            "playersOnline": self.limiter.active_players(),
-            "activeMatches": self.hub.active_match_count(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "updatedAt": utc(unix_timestamp_secs())?,
-        }))?;
-        Ok(doc.respond(headers, if ready { SHARED } else { PRIVATE }))
+    fn activity(&self) -> Activity {
+        Activity {
+            ready: self.ready(),
+            players: self.limiter.active_players(),
+            matches: self.hub.active_match_count(),
+        }
     }
 
     fn route(&self, req: &Request) -> Result<Response> {
@@ -123,7 +132,7 @@ impl Api {
             "/api/v1/openapi.json" => Ok(self
                 .spec
                 .respond(headers, "public, max-age=300, must-revalidate")),
-            "/api/v1/status" => self.status(headers),
+            "/api/v1/status" => Ok(self.status.respond(headers)),
             "/api/v1/stats" => self.boards.respond(None, headers, &self.storage),
             "/api/v1/replays" => Ok(Document::new(Bytes::from_static(
                 br#"{"available":false,"items":[],"nextCursor":null}"#,

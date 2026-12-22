@@ -1324,7 +1324,8 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time",
-            "pattern": "Z$"
+            "pattern": "Z$",
+            "description": "Time of the last change of another field, observed once per second."
           }
         },
         "additionalProperties": false

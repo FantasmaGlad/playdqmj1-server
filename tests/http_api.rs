@@ -113,6 +113,7 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
     let addr = server.local_addr();
     let admin = server.admin_addr();
     let schema = spec(addr).await?;
+    let mut validators = Vec::new();
     for path in [
         "/api/v1/",
         "/api/v1/openapi.json",
@@ -133,25 +134,22 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
         assert!(res.header("ratelimit-policy").is_some());
         assert_cross_origin(&res);
         let etag = res.header("etag").ok_or("missing ETag")?;
-        if !path.ends_with("/status") {
-            let conditional = request(
-                addr,
-                "GET",
-                path,
-                &format!("If-None-Match: \"old\", W/{etag}\r\n"),
-            )
-            .await?;
-            assert_eq!(conditional.status, 304);
-            assert_eq!(conditional.header("etag"), Some(etag));
-            assert_eq!(conditional.body, "");
-            assert_cross_origin(&conditional);
-        }
+        validators.push((path, etag.to_owned()));
         let head = request(addr, "HEAD", path, "").await?;
         assert_eq!(head.status, 200);
         assert_eq!(head.body, "");
         let internal = get(admin, path).await?;
         assert_eq!(internal.status, 404);
         assert!(internal.header("access-control-allow-origin").is_none());
+    }
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    for (path, etag) in validators {
+        let known = format!("If-None-Match: \"old\", W/{etag}\r\n");
+        let conditional = request(addr, "GET", path, &known).await?;
+        assert_eq!(conditional.status, 304, "{path}");
+        assert_eq!(conditional.header("etag"), Some(etag.as_str()));
+        assert_eq!(conditional.body, "");
+        assert_cross_origin(&conditional);
     }
     for path in ["/healthz", "/readyz", "/metrics"] {
         assert_eq!(get(addr, path).await?.status, 404);
@@ -167,6 +165,23 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
             .is_some_and(|v| v.starts_with("application/openmetrics-text"))
     );
     assert!(metrics.body.contains("playdqmj1_api_requests_total "));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_follows_online_players_and_validates_only_real_changes() -> TestResult {
+    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let quiet = get(addr, "/api/v1/status").await?;
+    assert_eq!(quiet.json()?["playersOnline"], 0);
+    let player = KeyId::derive(SignatureAlgorithm::Ed25519, &[1; 32]);
+    let lease = server.limiter().try_acquire_key(player);
+    assert!(lease.is_some());
+    let busy = wait_for_status(addr, "playersOnline", 1.into()).await?;
+    assert_ne!(busy.header("etag"), quiet.header("etag"));
+    drop(lease);
+    wait_for_status(addr, "playersOnline", 0.into()).await?;
     server.shutdown().await?;
     Ok(())
 }
@@ -295,6 +310,19 @@ async fn seed(server: &ServerInstance) -> TestResult<MatchRecord> {
     last.ok_or_else(|| "no match".into())
 }
 
+async fn wait_for_status(addr: SocketAddr, field: &str, expected: Value) -> TestResult<Reply> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = get(addr, "/api/v1/status").await?;
+            if reply.json()?[field] == expected {
+                return Ok(reply);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
+}
+
 async fn wait_for_matches(addr: SocketAddr, expected: u64) -> TestResult<Reply> {
     timeout(Duration::from_secs(8), async {
         loop {
@@ -354,6 +382,8 @@ async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
     assert_eq!(stale.validate(&schema, path)?["stale"], true);
     assert_eq!(stale.header("cache-control"), Some("private, no-store"));
     assert_eq!(get(server.admin_addr(), "/readyz").await?.status, 503);
+    let degraded = wait_for_status(addr, "status", "degraded".into()).await?;
+    assert_eq!(degraded.header("cache-control"), Some("private, no-store"));
     assert_eq!(get(server.admin_addr(), "/healthz").await?.status, 200);
     server.shutdown().await?;
     Ok(())
