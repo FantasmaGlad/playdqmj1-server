@@ -10,7 +10,7 @@ use crate::config::StorageLocation;
 use crate::error::ServerError;
 use crate::storage::batch::apply_batch;
 use crate::storage::inbox::Inbox;
-use crate::storage::prune::prune_if_near_cap;
+use crate::storage::prune::{ScanPosition, prune_if_near_cap};
 use crate::storage::publisher::Publisher;
 use crate::storage::results::next_match_id;
 use crate::storage::retention::Retention;
@@ -48,6 +48,7 @@ pub fn spawn_writer(
             conn,
             max_page_count,
             retention: Arc::clone(&retention),
+            pruned_up_to: ScanPosition::default(),
         },
         inbox: Inbox::new(rx)?,
         publisher,
@@ -101,11 +102,17 @@ struct Database {
     conn: Connection,
     max_page_count: u32,
     retention: Arc<Retention>,
+    pruned_up_to: ScanPosition,
 }
 
 impl Database {
     fn prune(&mut self) -> Result<(), ServerError> {
-        prune_if_near_cap(&mut self.conn, self.max_page_count, &self.retention)
+        prune_if_near_cap(
+            &mut self.conn,
+            self.max_page_count,
+            &self.retention,
+            &mut self.pruned_up_to,
+        )
     }
 
     fn apply(

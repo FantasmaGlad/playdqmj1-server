@@ -39,10 +39,6 @@ impl Retention {
         })
     }
 
-    pub(super) fn knows_connected_players(&self) -> bool {
-        self.online.get().is_some()
-    }
-
     pub(super) fn keeps(&self, player: KeyId) -> bool {
         let connected = self
             .online
