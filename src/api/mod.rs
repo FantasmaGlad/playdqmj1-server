@@ -1,6 +1,5 @@
 mod admin;
 mod boards;
-pub(crate) mod metrics;
 mod response;
 mod status;
 
@@ -14,6 +13,7 @@ use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 
+use crate::metrics::Counter;
 use crate::net::limits::ConnectionLimiter;
 use crate::net::peer::client_ip;
 use crate::net::quota::{self, HttpQuota, QuotaError};
@@ -22,7 +22,6 @@ use crate::pvp::PvpHub;
 use crate::server::TcpSlots;
 use crate::storage::StorageHandle;
 use boards::Boards;
-use metrics::Counter;
 use response::{Document, Problem, Result, SHARED, allow_cross_origin};
 use status::{Activity, StatusBoard};
 

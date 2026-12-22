@@ -12,8 +12,8 @@ use playdqmj1_core::proto::League;
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::metrics::Histogram;
 use super::response::{Document, PRIVATE, Problem, Result, SHARED, hex128, utc};
+use crate::metrics::Histogram;
 use crate::storage::{LeaderboardEntry, LeaderboardSnapshots, LeagueLeaderboard, StorageHandle};
 
 const PAGE_SIZE: usize = 50;

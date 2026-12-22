@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use playdqmj1_core::proto::KeyId;
 
-use crate::api::metrics::Counter;
+use crate::metrics::Counter;
 use crate::net::peer::quota_key;
 
 #[derive(Debug)]

@@ -1,6 +1,6 @@
 use super::Api;
-use super::metrics::Exposition;
 use crate::config::{REVISION, VERSION};
+use crate::metrics::Exposition;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, header};

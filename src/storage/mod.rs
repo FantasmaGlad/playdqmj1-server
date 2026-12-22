@@ -16,9 +16,9 @@ use arc_swap::ArcSwap;
 use playdqmj1_core::proto::{KeyId, League, MatchEndReason, PUBLIC_KEY_LEN, SignatureAlgorithm};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::api::metrics::{Counter, Histogram};
 use crate::config::StorageLocation;
 use crate::error::ServerError;
+use crate::metrics::{Counter, Histogram};
 use crate::net::limits::ConnectionLimiter;
 use crate::pvp::rating::RatingOutcome;
 use results::RecordedMatch;

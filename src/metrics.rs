@@ -53,32 +53,32 @@ impl Histogram {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Exposition(String);
+pub(crate) struct Exposition(String);
 
 impl Exposition {
-    pub(super) fn build(&mut self, version: &str, revision: &str) -> Result {
+    pub(crate) fn build(&mut self, version: &str, revision: &str) -> Result {
         writeln!(
             self.0,
             "# TYPE playdqmj1_build info\nplaydqmj1_build_info{{version=\"{version}\",revision=\"{revision}\"}} 1"
         )
     }
 
-    pub(super) fn gauge(&mut self, name: &str, value: impl Display) -> Result {
+    pub(crate) fn gauge(&mut self, name: &str, value: impl Display) -> Result {
         writeln!(self.0, "# TYPE {name} gauge\n{name} {value}")
     }
 
-    pub(super) fn counter(&mut self, name: &str, value: u64) -> Result {
+    pub(crate) fn counter(&mut self, name: &str, value: u64) -> Result {
         writeln!(self.0, "# TYPE {name} counter\n{name}_total {value}")
     }
 
-    pub(super) fn causes(&mut self, name: &str, causes: &[(&str, u64)]) -> Result {
+    pub(crate) fn causes(&mut self, name: &str, causes: &[(&str, u64)]) -> Result {
         writeln!(self.0, "# TYPE {name} counter")?;
         causes.iter().try_for_each(|(cause, value)| {
             writeln!(self.0, "{name}_total{{cause=\"{cause}\"}} {value}")
         })
     }
 
-    pub(super) fn histogram(&mut self, name: &str, histogram: &Histogram) -> Result {
+    pub(crate) fn histogram(&mut self, name: &str, histogram: &Histogram) -> Result {
         writeln!(self.0, "# TYPE {name} histogram")?;
         let mut count = 0;
         for (index, bucket) in histogram.buckets.iter().enumerate() {
@@ -92,7 +92,7 @@ impl Exposition {
         writeln!(self.0, "{name}_sum {seconds:?}\n{name}_count {count}")
     }
 
-    pub(super) fn finish(mut self) -> String {
+    pub(crate) fn finish(mut self) -> String {
         self.0.push_str("# EOF\n");
         self.0
     }

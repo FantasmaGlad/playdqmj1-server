@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tower_service::Service;
 
-use crate::api::metrics::Counter;
+use crate::metrics::Counter;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_DRAIN: Duration = Duration::from_secs(1);
