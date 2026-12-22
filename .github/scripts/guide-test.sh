@@ -229,6 +229,64 @@ check_rotation() {
   systemctl start nginx.service
 }
 
+ssh_opens() {
+  nsenter --net=/run/netns/cloudflare perl "$scripts/traffic.pl" probe tcp 198.51.100.7 192.0.2.10 22
+}
+
+set_local_network() {
+  sed -i 's|^define LAN4 = .*|define LAN4 = 198.51.100.0/24|' /etc/nftables.conf
+}
+
+refresh_every_second() {
+  local directory=/etc/systemd/system/playdqmj1-cloudflare.timer.d
+  install -d "$directory"
+  printf '[Timer]\nOnCalendar=\nOnCalendar=*:*:*\nRandomizedDelaySec=0\nAccuracySec=1ms\n' > "$directory/often.conf"
+  mkdir -p /etc/systemd/system/playdqmj1-cloudflare.service.d
+  printf '[Unit]\nStartLimitIntervalSec=0\n' > /etc/systemd/system/playdqmj1-cloudflare.service.d/often.conf
+  systemctl daemon-reload
+  systemctl restart playdqmj1-cloudflare.timer
+}
+
+range_is_loaded() {
+  local attempt
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    ! nft list set inet playdqmj1 cloudflare_ipv4 | grep -qF "$1" || return 0
+    sleep 1
+  done
+  return 1
+}
+
+check_update() {
+  local server update firewall
+  perl "$scripts/traffic.pl" serve tcp 192.0.2.10 22 &
+  server=$!
+  set_local_network
+  systemctl reload nftables.service
+  refresh_every_second
+  echo 198.41.0.0/20 >> "$WORK/remote/ips-v4"
+  check "the ranges are refreshed before the update" range_is_loaded 198.41.0.0/20
+  check "SSH opens from the local network" ssh_opens
+  update=$("$scripts/guide-commands.sh" "Update of the files")
+  (cd "$WORK/release" && bash -euxo pipefail -c "$(head -n 2 <<< "$update")")
+  follow Files
+  echo 198.41.16.0/20 >> "$WORK/remote/ips-v4"
+  sleep 5
+  check "SSH opens while the files hold the documentation values" ssh_opens
+  set_local_network
+  firewall=$("$scripts/guide-commands.sh" Firewall)
+  bash -euxo pipefail -c "$(head -n 3 <<< "$firewall")"
+  systemctl reload nftables.service
+  bash -euxo pipefail -c "$(tail -n 1 <<< "$firewall")"
+  check "SSH opens once the values are set" ssh_opens
+  (cd "$WORK/release" && bash -euxo pipefail -c "$(tail -n +3 <<< "$update")")
+  check "the refresh runs again after the update" range_is_loaded 198.41.16.0/20
+  check "SSH opens after the update" ssh_opens
+  rm -r /etc/systemd/system/playdqmj1-cloudflare.timer.d /etc/systemd/system/playdqmj1-cloudflare.service.d
+  systemctl daemon-reload
+  systemctl restart playdqmj1-cloudflare.timer
+  kill "$server"
+}
+
 check_order() {
   local unit
   for unit in playdqmj1-server playdqmj1-backup nginx; do
@@ -315,6 +373,7 @@ check_listeners
 check_watchdog
 check_public_access
 check_rotation
+check_update
 check_order
 check_refused_versions
 check_restoration

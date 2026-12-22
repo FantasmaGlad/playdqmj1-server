@@ -42,7 +42,7 @@ find /var/log/nginx -regextype posix-extended \
 
 The last command removes the logs that the rotation of the Debian package keeps longer than this one, which never reaches them again.
 
-`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run all these commands again from the new release, set the values below again, then run `systemctl daemon-reload` and restart the units whose file changed. An installation is refused while `playdqmj1-resume.service` is not enabled.
+`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run them again as given under "Update of the files". An installation is refused while `playdqmj1-resume.service` is not enabled.
 
 ## Values of the host
 
@@ -62,6 +62,24 @@ Then add three kinds of files that no release holds:
 | `/etc/nginx/certs/origin.pem`, `origin.key` | Certificate of the server and its key |
 | `/etc/nginx/certs/cloudflare-origin-pull-ca.pem` | Cloudflare origin pull authority. A client without a certificate of this authority is refused |
 | `/srv/playdqmj1/data/*.bin` | Extracted battle tables |
+
+## Update of the files
+
+On a host that already runs, the commands under "Files" put the documentation values back in `/etc/nftables.conf`. With these values the firewall refuses SSH from the real local network, and the daily refresh of the Cloudflare ranges loads this file. Stop the refresh first:
+
+```bash
+systemctl stop playdqmj1-cloudflare.timer
+systemctl stop playdqmj1-cloudflare.service
+```
+
+Then run the commands under "Files" from the new release and set the values of the host again. Do not restart the host or `nftables.service` in between. Load the firewall as "Firewall" gives it for a later change, then start the refresh again:
+
+```bash
+systemctl daemon-reload
+systemctl start playdqmj1-cloudflare.timer
+```
+
+Restart the other units whose file changed.
 
 ## Firewall
 
