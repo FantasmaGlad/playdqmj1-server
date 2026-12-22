@@ -37,9 +37,10 @@ signed_tag() {
 }
 
 check() {
-  local name=$1 expected=$2 outcome
-  shift 2
-  if outcome=$(cd "$repo" && "$scripts/release-tag.sh" "$@" 2>&1 > /dev/null); then
+  local name=$1 expected=$2 tag=$3 outcome commit
+  shift 3
+  commit=${run_commit:-$(git -C "$repo" rev-parse --quiet --verify "refs/tags/$tag^{commit}" 2> /dev/null || echo none)}
+  if outcome=$(cd "$repo" && "$scripts/release-tag.sh" "$tag" "$commit" "$@" 2>&1 > /dev/null); then
     outcome=accepted
   fi
   if [[ "$outcome" == *"$expected"* ]]; then
@@ -115,6 +116,7 @@ check "a key revoked on main after the tagged commit" "signed by a revoked key" 
 check "a tag signed by an expired key" "signed by an expired key" v3.0.5 keys/expired.asc "$expired"
 check "a signed tag object under another name" "carries another name" v3.0.6 keys/release.asc "$release"
 check "a tag on a tree" "points to a tree, not to a commit" v3.0.0 keys/release.asc "$release"
+run_commit=$next check "a tag moved to another commit" "points to commit $tip, not to $next" v1.0.0 keys/release.asc "$release"
 check "a commit off main" "is not on origin/main" v1.0.5 keys/release.asc "$release"
 check "a version that differs from the manifest" "declares version 1.1.0" v1.2.0 keys/release.asc "$release"
 check "a version read from package.json" accepted v2.0.0 keys/release.asc "$release"
@@ -125,7 +127,7 @@ check "a key file that holds no key" "holds no usable public key" v1.0.0 keys/br
 check "a key file absent from main" "holds no usable public key" v1.0.0 keys/absent.asc "$release"
 check "the published key by default" "no valid signature by a key of .github/release/playdqmj1-release-key.asc" v1.0.0
 
-pinned=$(sed -n 's/^fingerprint=${3:-\([0-9A-F]*\)}$/\1/p' "$scripts/release-tag.sh")
+pinned=$(sed -n 's/^fingerprint=${4:-\([0-9A-F]*\)}$/\1/p' "$scripts/release-tag.sh")
 installed=$pinned
 if [ -e "$scripts/../../deploy/playdqmj1-install" ]; then
   installed=$(sed -n 's/^readonly RELEASE_FINGERPRINT=//p' "$scripts/../../deploy/playdqmj1-install")

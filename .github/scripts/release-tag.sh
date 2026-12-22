@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -ne 1 ] && [ "$#" -ne 3 ]; then
-  echo "usage: release-tag.sh <tag> [<key file on main> <primary fingerprint>]" >&2
+if [ "$#" -ne 2 ] && [ "$#" -ne 4 ]; then
+  echo "usage: release-tag.sh <tag> <commit> [<key file on main> <primary fingerprint>]" >&2
   exit 2
 fi
 
 tag=$1
-key_file=${2:-.github/release/playdqmj1-release-key.asc}
-fingerprint=${3:-7AF3AFFCF7102D5D244F1D6F73F4573A6E278260}
+expected=$2
+key_file=${3:-.github/release/playdqmj1-release-key.asc}
+fingerprint=${4:-7AF3AFFCF7102D5D244F1D6F73F4573A6E278260}
 main=refs/remotes/origin/main
 
 fail() {
@@ -65,6 +66,7 @@ declared_version() {
 check_commit() {
   local commit version
   commit=$(git rev-parse "refs/tags/$tag^{commit}")
+  [ "$commit" = "$expected" ] || fail "points to commit $commit, not to $expected"
   git merge-base --is-ancestor "$commit" "$main" || fail "commit $commit is not on origin/main"
   version=$(declared_version "$commit")
   [ "$tag" = "v$version" ] || fail "this commit declares version ${version:-nothing}"
