@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use playdqmj1_core::proto::{
     AuthAccepted, ClientMessage, MAX_FRAME_LEN, ProtocolErrorCode, ProtocolErrorFrame,
     ServerMessage, decode_client_frame,
@@ -73,7 +73,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
         opened = open_session(&mut socket, &state) => opened,
     };
     let Some((ident, _key_lease)) = opened else {
-        let _ = timeout(CLOSE_FLUSH_TIMEOUT, socket.close()).await;
+        let _ = timeout(CLOSE_FLUSH_TIMEOUT, close(&mut socket, &stopped)).await;
         return;
     };
     let evict = Arc::new(Notify::new());
@@ -84,7 +84,13 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
 
     let (ws_tx, mut ws_rx) = socket.split();
     let registry = state.registry.clone();
-    let mut writer_task = tokio::spawn(write_frames(ws_tx, out_rx, registry, ident.session_id));
+    let mut writer_task = tokio::spawn(write_frames(
+        ws_tx,
+        out_rx,
+        registry,
+        ident.session_id,
+        stopped,
+    ));
 
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
@@ -98,6 +104,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
         {
             writer_task.abort();
         }
+        let _ = timeout(CLOSE_FLUSH_TIMEOUT, read_to_the_end(&mut ws_rx)).await;
     } else {
         writer_task.abort();
     }
@@ -119,6 +126,7 @@ async fn write_frames(
     mut out_rx: mpsc::Receiver<Bytes>,
     registry: SessionRegistry,
     session_id: SessionId,
+    stopped: watch::Receiver<bool>,
 ) {
     while let Some(payload) = out_rx.recv().await {
         if let Err(err) = ws_tx.send(Message::Binary(payload)).await {
@@ -130,7 +138,25 @@ async fn write_frames(
             return;
         }
     }
-    let _ = ws_tx.close().await;
+    let _ = close(&mut ws_tx, &stopped).await;
+}
+
+async fn close(
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
+    stopped: &watch::Receiver<bool>,
+) -> Result<(), axum::Error> {
+    if *stopped.borrow() {
+        let going_away = CloseFrame {
+            code: close_code::AWAY,
+            reason: Utf8Bytes::from_static("server stopping"),
+        };
+        socket.send(Message::Close(Some(going_away))).await?;
+    }
+    socket.close().await
+}
+
+async fn read_to_the_end(ws_rx: &mut futures_util::stream::SplitStream<WebSocket>) {
+    while let Some(Ok(_)) = ws_rx.next().await {}
 }
 
 fn is_stalled(err: &(dyn Error + 'static)) -> bool {

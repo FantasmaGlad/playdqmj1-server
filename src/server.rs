@@ -12,6 +12,7 @@ use futures_util::FutureExt;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::time::timeout;
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -33,9 +34,8 @@ pub struct ServerInstance {
     admin_addr: SocketAddr,
     publish_task: JoinHandle<()>,
     admin_task: JoinHandle<()>,
-    storage: StorageHandle,
-    hub: PvpHub,
-    limiter: ConnectionLimiter,
+    state: WsState,
+    shutdown_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
     sweep_task: JoinHandle<()>,
     task: JoinHandle<()>,
@@ -62,14 +62,15 @@ impl ServerInstance {
     ) -> Result<Self, ServerError> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ws_state = build_state(config, rules, shutdown_rx.clone())?;
-        let storage = ws_state.storage.clone();
-        let hub = ws_state.hub.clone();
-        let limiter = ws_state.limiter.clone();
+        let state = ws_state.clone();
         let stall_limit = Duration::from_secs(config.send_timeout_secs);
         let sockets = Arc::new(TcpSlots::new(config.max_tcp_connections, stall_limit));
         let api = crate::api::Api::new(&ws_state, Arc::clone(&sockets))?;
-        let sweep_task =
-            spawn_turn_deadlines(hub.clone(), ws_state.registry.clone(), shutdown_rx.clone());
+        let sweep_task = spawn_turn_deadlines(
+            state.hub.clone(),
+            state.registry.clone(),
+            shutdown_rx.clone(),
+        );
         let publish_task = api.publish(shutdown_rx.clone());
         let app = Router::new()
             .route("/ws", get(ws_upgrade))
@@ -93,9 +94,8 @@ impl ServerInstance {
             admin_addr,
             publish_task,
             admin_task,
-            storage,
-            hub,
-            limiter,
+            state,
+            shutdown_timeout: timing.shutdown,
             shutdown_tx,
             sweep_task,
             task,
@@ -112,22 +112,31 @@ impl ServerInstance {
     }
 
     pub const fn storage(&self) -> &StorageHandle {
-        &self.storage
+        &self.state.storage
     }
 
     pub const fn hub(&self) -> &PvpHub {
-        &self.hub
+        &self.state.hub
     }
 
     pub const fn limiter(&self) -> &ConnectionLimiter {
-        &self.limiter
+        &self.state.limiter
     }
 
     pub fn open_sockets(&self) -> usize {
         self.sockets.open()
     }
 
+    async fn close_matches(&self) {
+        let WsState { hub, registry, .. } = &self.state;
+        let closed = registry.deliver(hub, hub.stop());
+        if timeout(self.shutdown_timeout, closed).await.is_err() {
+            tracing::error!("ranked results still unwritten when stopping");
+        }
+    }
+
     pub async fn shutdown(self) -> Result<(), ServerError> {
+        self.close_matches().await;
         let _ = self.shutdown_tx.send(true);
         let (sweep, publish, public, admin) = tokio::join!(
             self.sweep_task,
@@ -135,7 +144,7 @@ impl ServerInstance {
             self.task,
             self.admin_task
         );
-        let result = self.storage.shutdown().await;
+        let result = self.state.storage.shutdown().await;
         sweep.map_err(std::io::Error::other)?;
         publish.map_err(std::io::Error::other)?;
         public.map_err(std::io::Error::other)?;
@@ -236,7 +245,7 @@ mod tests {
         SignatureAlgorithm, TeamMonster, decode_server_frame,
     };
     use tokio::sync::{Notify, mpsc};
-    use tokio::time::{sleep, timeout};
+    use tokio::time::sleep;
 
     use super::*;
     use crate::auth::Player;

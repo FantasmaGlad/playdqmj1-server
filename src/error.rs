@@ -27,6 +27,7 @@ pub enum ServerError {
     StorageQueueFull,
     StorageClosed,
     LockPoisoned,
+    Stopping,
 }
 
 impl ServerError {
@@ -44,6 +45,7 @@ impl ServerError {
             Self::InvalidAction(detail) => (ProtocolErrorCode::InvalidAction, *detail),
             Self::Sim(_) => (ProtocolErrorCode::InvalidAction, 0xFFFF),
             Self::StorageQueueFull => (ProtocolErrorCode::RateLimited, 2),
+            Self::Stopping => (ProtocolErrorCode::InternalError, 4),
             _ => (ProtocolErrorCode::InternalError, 0),
         }
     }
@@ -75,6 +77,7 @@ impl fmt::Display for ServerError {
             Self::StorageQueueFull => write!(f, "storage writer queue full"),
             Self::StorageClosed => write!(f, "storage writer closed"),
             Self::LockPoisoned => write!(f, "internal synchronization lock poisoned"),
+            Self::Stopping => write!(f, "server stopping"),
         }
     }
 }

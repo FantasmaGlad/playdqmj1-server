@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, ClientMessage, KeyId, League, MatchEndReason, Nickname, RoomCreate,
-    RoomJoin, RoomRole, ServerMessage, SignatureAlgorithm, TeamMonster,
+    BattleTeamSnapshot, ClientMessage, KeyId, League, MatchEndReason, Nickname, ProtocolErrorCode,
+    QueueJoin, RoomCreate, RoomJoin, RoomRole, ServerMessage, SignatureAlgorithm, TeamMonster,
 };
 
 use super::deadlines::{Deadlines, TurnDeadline};
@@ -163,5 +163,44 @@ async fn deadlines_are_taken_in_order_and_wake_the_waiter() -> TestResult {
     assert_eq!(deadlines.take_due(now)?, vec![sooner]);
     assert_eq!(deadlines.take_due(now)?, Vec::new());
     assert_eq!(deadlines.take_due(later.at)?, vec![later]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_keeps_an_acquired_result_and_starts_no_other_match() -> TestResult {
+    let hub = hub(Duration::from_secs(45))?;
+    let (host, guest, match_id) = private_match(&hub)?;
+    let shared = lock(&hub.lobby)?
+        .matches
+        .get(&match_id)
+        .cloned()
+        .ok_or("match")?;
+    {
+        let mut active = lock(&shared)?;
+        active.ending = Some((1, MatchEndReason::Knockout));
+        active.ranked = true;
+    }
+    let [acquired] = hub.stop().try_into().map_err(|_| "one delivery")?;
+    assert!(acquired.awaits_rating());
+    let [confirmed] = hub
+        .confirm(acquired)
+        .await
+        .try_into()
+        .map_err(|_| "one delivery")?;
+    let ServerMessage::MatchEnded(end) = confirmed.message else {
+        return Err("expected MatchEnded".into());
+    };
+    assert_eq!((end.winner_side, end.rating_delta_p1), (1, 16));
+    let (league, team) = (League::Vanilla, team()?);
+    for player in [host, guest] {
+        let join = ClientMessage::QueueJoin(QueueJoin { league, team });
+        let refused = hub.handle_client_message(player, &join);
+        let Some(ServerMessage::Error(error)) = refused.first().map(|d| &d.message) else {
+            return Err("expected a refusal".into());
+        };
+        assert_eq!(error.code, ProtocolErrorCode::InternalError);
+        assert_eq!(error.detail_code, 4);
+    }
+    assert!(hub.stop().is_empty());
     Ok(())
 }

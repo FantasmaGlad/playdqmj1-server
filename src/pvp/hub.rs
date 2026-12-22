@@ -25,6 +25,7 @@ mod deadlines;
 mod lobby;
 mod matchmaking;
 mod settlement;
+mod stop;
 #[cfg(test)]
 mod tests;
 

@@ -136,6 +136,8 @@ A release is installed when `SHA256SUMS` is signed by the release key, the archi
 
 A closed terminal does not stop an activation, and Ctrl-C returns to the former version.
 
+A new version, a return or a restoration of the server stops it. Each match in progress then ends without a winner and changes no rating, and every player receives the close code 1001.
+
 An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
 
 ## Interrupted activation
