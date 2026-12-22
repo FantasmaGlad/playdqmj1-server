@@ -7,11 +7,21 @@ readonly NFT_V4=/etc/nftables.d/cloudflare-ipv4.nft
 readonly NFT_V6=/etc/nftables.d/cloudflare-ipv6.nft
 readonly REAL_IP=/etc/nginx/snippets/playdqmj1-cloudflare.conf
 readonly FILES=("$NFT_V4" "$NFT_V6" "$REAL_IP")
+readonly APPLIED=/run/playdqmj1-cloudflare.applied
 readonly MAX_BYTES=65536
 
+complain() {
+  echo "ERROR: $1" >&2 || :
+}
+
 fail() {
-  echo "ERROR: $1" >&2
+  complain "$1"
   exit 1
+}
+
+require_firewall() {
+  systemctl is-active --quiet nftables.service \
+    || fail "nftables.service is not active, the firewall is not loaded and the ranges stay as they are: run systemctl enable --now nftables.service"
 }
 
 download() {
@@ -49,13 +59,31 @@ read_ranges() {
   [ "${#ranges[@]}" -ge "$minimum" ] || fail "$SOURCE/$file holds ${#ranges[@]} ranges, at least $minimum are expected"
 }
 
+ranges_in_use() {
+  if [ -e "$1" ]; then
+    sed -n 's/^elements = { \(.*\) }$/\1/p' "$1" | tr ',' '\n' | LC_ALL=C sort -u
+  fi
+}
+
+require_continuity() {
+  local file=$1 former=$2 all lost
+  all=$(ranges_in_use "$former")
+  [ -n "$all" ] || return 0
+  lost=$(LC_ALL=C comm -23 - <(printf '%s\n' "${ranges[@]}" | LC_ALL=C sort -u) <<< "$all")
+  if [ -n "$lost" ] && (($(wc -l <<< "$lost") * 2 > $(wc -l <<< "$all"))); then
+    fail "$SOURCE/$file no longer holds $(wc -l <<< "$lost") of the $(wc -l <<< "$all") ranges in use, the ranges stay as they are: check the list, then write it to $former by hand"
+  fi
+}
+
 render() {
   local all=()
   mkdir "$work/new" "$work/old"
   read_ranges ips-v4 public_ipv4 5
+  require_continuity ips-v4 "$NFT_V4"
   all+=("${ranges[@]}")
   (IFS=, && echo "elements = { ${ranges[*]} }") > "$work/new/$(basename "$NFT_V4")"
   read_ranges ips-v6 public_ipv6 3
+  require_continuity ips-v6 "$NFT_V6"
   all+=("${ranges[@]}")
   (IFS=, && echo "elements = { ${ranges[*]} }") > "$work/new/$(basename "$NFT_V6")"
   printf 'set_real_ip_from %s;\n' "${all[@]}" > "$work/new/$(basename "$REAL_IP")"
@@ -73,36 +101,46 @@ replace() {
   for file in "${FILES[@]}"; do
     name=$(basename "$file")
     if [ -e "$origin/$name" ]; then
-      install -m 0644 "$origin/$name" "$file.new"
-      mv --no-target-directory "$file.new" "$file"
+      install -m 0644 "$origin/$name" "$file.new" || return 1
+      mv --no-target-directory "$file.new" "$file" || return 1
     else
-      rm -f "$file"
+      rm -f "$file" || return 1
     fi
   done
 }
 
+digest() {
+  cat -- "$@" | sha256sum | cut -d ' ' -f 1
+}
+
+applied() {
+  [ -e "$APPLIED" ] && [ "$(cat "$APPLIED")" = "$(digest "${FILES[@]}")" ]
+}
+
 reload() {
+  rm -f "$APPLIED"
   nft --check --file "$NFT_CONFIG" || return 1
   nginx -t -q || return 1
-  if systemctl is-active --quiet nftables.service; then
-    nft --file "$NFT_CONFIG" || return 1
-  fi
+  nft --file "$NFT_CONFIG" || return 1
   if systemctl is-active --quiet nginx.service; then
     systemctl reload nginx.service || return 1
   fi
+  digest "${FILES[@]}" > "$APPLIED.new" || return 1
+  mv --no-target-directory "$APPLIED.new" "$APPLIED"
 }
 
 finish() {
   local status=$?
+  trap '' INT TERM HUP PIPE
   trap - EXIT
-  trap '' INT TERM HUP
   if [ "$replacing" = yes ]; then
     status=1
-    replace "$work/old"
-    if reload; then
-      echo "ERROR: the new ranges were refused, the former ones are back in place" >&2
+    if ! replace "$work/old"; then
+      complain "the former ranges could not be written back: check ${FILES[*]} by hand"
+    elif reload; then
+      complain "the new ranges were refused, the former ones are back in place"
     else
-      echo "ERROR: the former ranges are back in place but could not be reloaded: check nft and nginx by hand" >&2
+      complain "the former ranges are back in place but could not be reloaded: check nft and nginx by hand"
     fi
   fi
   rm -rf "$work"
@@ -121,17 +159,23 @@ keep_former() {
 replacing=no
 work=$(mktemp -d)
 trap finish EXIT
-trap 'exit 1' INT TERM HUP
+trap 'exit 1' INT TERM HUP PIPE
+require_firewall
 download ips-v4
 download ips-v6
 render
-if unchanged; then
+if unchanged && applied; then
   echo "the ranges have not changed"
   exit 0
 fi
+outcome="the ranges are updated"
+if unchanged; then
+  outcome="the ranges have not changed, they are loaded again"
+fi
 keep_former
+trap '' HUP PIPE
 replacing=yes
 replace "$work/new"
 reload
 replacing=no
-echo "the ranges are updated"
+echo "$outcome" || :

@@ -19,6 +19,7 @@ create_commands() {
   mkdir "$work/bin"
   cat > "$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+[[ " $* " == *" --proto =https "*" --max-filesize 65536 "* ]] || exit 2
 url=${*: -3:1}
 [ -e "$WORK/remote/${url##*/}" ] || exit 22
 cp "$WORK/remote/${url##*/}" "${*: -1}"
@@ -30,7 +31,7 @@ if [ -e "$WORK/slow" ]; then
   touch "$WORK/reached"
   sleep 1
 fi
-[ "$1" != --check ] || ! grep -qF "$(cat "$WORK/refused-by-nft" 2> /dev/null || echo none)" "$WORK/etc/v4.nft"
+! grep -qF "$(cat "$WORK/refused-by-nft$1" 2> /dev/null || echo none)" "$WORK/etc/v4.nft"
 STUB
   cat > "$work/bin/nginx" <<'STUB'
 #!/usr/bin/env bash
@@ -39,7 +40,10 @@ STUB
   cat > "$work/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$WORK/calls"
-[ "$1" != is-active ] || [ ! -e "$WORK/stopped" ]
+case "$1" in
+  is-active) [ ! -e "$WORK/stopped-$3" ] ;;
+  reload) ! grep -qF "$(cat "$WORK/refused-by-reload" 2> /dev/null || echo none)" "$WORK/etc/real-ip.conf" ;;
+esac
 STUB
   chmod +x "$work"/bin/*
 }
@@ -97,18 +101,52 @@ check_updates() {
   accepts "first download" "the ranges are updated"
   before=$(snapshot)
   accepts "identical ranges" "the ranges have not changed"
-  report "nothing is written nor reloaded without a change" "$([ "$before $(cat "$work/calls")" = "$(snapshot) " ] && echo yes)"
+  report "nothing is written nor reloaded without a change" \
+    "$([ "$before $(cat "$work/calls")" = "$(snapshot) systemctl is-active --quiet nftables.service" ] && echo yes)"
   publish 198.41.128.0/17
   accepts "a new range" "the ranges are updated"
   report "the new range is written for nftables and nginx" \
     "$(grep -qF 198.41.128.0/17 "$work/etc/v4.nft" && grep -qxF 'set_real_ip_from 198.41.128.0/17;' "$work/etc/real-ip.conf" && echo yes)"
   report "both services are reloaded" \
     "$(grep -qx 'nft --file' "$work/calls" && grep -qx 'systemctl reload nginx.service' "$work/calls" && echo yes)"
-  touch "$work/stopped"
+  touch "$work/stopped-nginx.service"
   publish
-  accepts "a change while the services are stopped" "the ranges are updated"
-  report "stopped services are not started" "$(grep -qE 'nft --file|reload' "$work/calls" || echo yes)"
-  rm "$work/stopped"
+  accepts "a change while nginx is stopped" "the ranges are updated"
+  report "nginx is not started, the firewall is reloaded" \
+    "$(grep -qx 'nft --file' "$work/calls" && ! grep -q reload "$work/calls" && echo yes)"
+  rm "$work/stopped-nginx.service"
+  touch "$work/stopped-nftables.service"
+  publish 198.41.128.0/17
+  refuses "a firewall that is not loaded" "nftables.service is not active, the firewall is not loaded"
+  rm "$work/stopped-nftables.service"
+  accepts "the same change once the firewall is loaded" "the ranges are updated"
+  rm "$work/applied"
+  accepts "ranges that no run has applied" "the ranges have not changed, they are loaded again"
+  report "both services are reloaded without a new file" "$(both_reloaded 1 && echo yes)"
+  accepts "ranges that are applied" "the ranges have not changed"
+}
+
+both_reloaded() {
+  [ "$(grep -cx 'nft --file' "$work/calls")" -eq "$1" ] && [ "$(grep -cx 'systemctl reload nginx.service' "$work/calls")" -eq "$1" ]
+}
+
+use_ranges() {
+  (IFS=, && echo "elements = { $* }") > "$work/etc/v4.nft"
+}
+
+check_shrunk_lists() {
+  local all
+  publish
+  accepts "a list before its reduction" "the ranges"
+  mapfile -t all < <(seq -f '198.%g.0.0/16' 21 30)
+  use_ranges "${all[@]}" 173.245.48.0/20
+  refuses "a list without most ranges in use" "ips-v4 no longer holds 10 of the 11 ranges in use"
+  use_ranges "${all[@]:0:5}" 173.245.48.0/20 103.21.244.0/22 141.101.64.0/18 104.16.0.0/13
+  refuses "a list without one range more than half of those in use" "ips-v4 no longer holds 5 of the 9 ranges in use"
+  use_ranges "${all[@]:0:5}" 173.245.48.0/20 103.21.244.0/22 141.101.64.0/18 104.16.0.0/13 131.0.72.0/22
+  accepts "a list without half of the ranges in use" "the ranges are updated"
+  printf '2606:4700::/32\n2400:cb01::/32\n2400:cb02::/32\n' > "$work/remote/ips-v6"
+  refuses "an IPv6 list without most ranges in use" "ips-v6 no longer holds 2 of the 3 ranges in use"
 }
 
 check_refused_lists() {
@@ -132,39 +170,83 @@ check_refused_lists() {
   refuses "an unreachable list" "ips-v6 could not be downloaded"
 }
 
+wait_for_reload() {
+  local attempt
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    [ ! -e "$work/reached" ] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 check_refused_reloads() {
-  local pid attempt before
+  publish
+  accepts "ranges before a refusal" "the ranges"
   publish 198.41.128.0/17
-  echo 198.41.128.0/17 > "$work/refused-by-nft"
+  echo 198.41.128.0/17 > "$work/refused-by-nft--check"
   refuses "ranges refused by nftables" "the former ones are back in place"
-  rm "$work/refused-by-nft"
+  mv "$work/refused-by-nft--check" "$work/refused-by-nft--file"
+  refuses "ranges that nftables does not load" "the former ones are back in place"
+  report "the former ranges are loaded again in nftables" "$([ "$(grep -cx 'nft --file' "$work/calls")" -eq 2 ] && echo yes)"
+  mv "$work/refused-by-nft--file" "$work/refused-by-reload"
+  refuses "ranges that nginx does not reload" "the former ones are back in place"
+  report "the former ranges are loaded again in both services" "$(both_reloaded 2 && echo yes)"
+  rm "$work/refused-by-reload"
   echo 198.41.128.0/17 > "$work/refused-by-nginx"
   refuses "ranges refused by nginx" "the former ones are back in place"
   rm "$work/refused-by-nginx"
+}
+
+check_interruptions() {
+  local pid before
+  echo 198.41.128.0/17 > "$work/refused-by-nginx"
+  mkfifo "$work/tube"
+  cat "$work/tube" > /dev/null &
+  pid=$!
+  exec 8> "$work/tube"
+  kill -KILL "$pid"
+  wait "$pid" 2> /dev/null || true
   before=$(contents)
+  : > "$work/calls"
+  status=0
+  PATH="$work/bin:$PATH" TMPDIR="$work/temporary" "$script" >&8 2>&8 || status=$?
+  exec 8>&-
+  report "ranges refused while nobody reads the messages" \
+    "$([ "$status $before $(ls "$work/temporary")" = "1 $(contents) " ] && grep -qx 'nft --file' "$work/calls" && echo yes)"
+  rm "$work/refused-by-nginx"
   touch "$work/slow"
   PATH="$work/bin:$PATH" "$script" > "$work/first" 2>&1 &
   pid=$!
-  for ((attempt = 0; attempt < 100; attempt++)); do
-    [ ! -e "$work/reached" ] || break
-    sleep 0.1
-  done
+  wait_for_reload
   kill -TERM "$pid"
   rm "$work/slow"
   status=0
   wait "$pid" || status=$?
   output=$(cat "$work/first")
   report "an interruption during the reload" "$([ "$status $before" = "1 $(contents)" ] && echo yes)"
+  touch "$work/slow"
+  rm "$work/reached"
+  PATH="$work/bin:$PATH" setsid "$script" > "$work/first" 2>&1 &
+  pid=$!
+  wait_for_reload
+  kill -KILL -- "-$pid"
+  wait "$pid" 2> /dev/null || true
+  rm "$work/slow"
+  accepts "the run after one killed before the reload" "the ranges have not changed, they are loaded again"
+  report "both services hold the ranges written by the killed run" "$(both_reloaded 1 && echo yes)"
 }
 
-mkdir "$work/etc" "$work/remote"
+mkdir "$work/etc" "$work/remote" "$work/temporary"
 create_commands
 cp "$deploy/playdqmj1-cloudflare" "$script"
 set_constant NFT_CONFIG "$work/etc/nftables.conf"
 set_constant NFT_V4 "$work/etc/v4.nft"
 set_constant NFT_V6 "$work/etc/v6.nft"
 set_constant REAL_IP "$work/etc/real-ip.conf"
+set_constant APPLIED "$work/applied"
 check_updates
 check_refused_lists
+check_shrunk_lists
 check_refused_reloads
+check_interruptions
 [ "$failures" -eq 0 ]
