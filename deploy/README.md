@@ -51,7 +51,7 @@ An older server refuses a newer database schema. The installer saves the databas
 
 ## Settings
 
-`/etc/playdqmj1/server.env` is optional and holds the environment variables listed in the README of the repository. The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
+`/etc/playdqmj1/server.env` is optional and holds the environment variables that `playdqmj1-server --help` lists. The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
 
 ## Backups
 

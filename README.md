@@ -23,12 +23,15 @@
 
 ## Install
 
+Each [release](https://github.com/FantasmaGlad/playdqmj1-server/releases) holds one Linux archive for `x86_64` and one for `aarch64`, for glibc 2.36 or later. Its notes give the commands that check the signature, the checksum and the provenance. On Debian 13, follow `deploy/README.md` in the archive, then run `playdqmj1-install server`.
+
+From source, `playdqmj1-server --help` lists the settings:
+
 ```sh
 cargo install --locked --git https://github.com/FantasmaGlad/playdqmj1-server playdqmj1-server
-playdqmj1-server --help
 ```
 
-The server reads battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM: `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, and for items `DamageItemTbl.bin` and `ItemTbl.bin`. No game data is included.
+The server reads battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM: `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, and for items `DamageItemTbl.bin` and `ItemTbl.bin`. No game data is part of a release.
 
 By default it listens on the loopback interface only. Put a reverse proxy with TLS in front of `/ws` and `/api/v1/`, and name it with `--trusted-proxy`.
 
