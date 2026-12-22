@@ -40,5 +40,5 @@ trap 'rm -f "$rendered"' EXIT
 render_notes > "$rendered"
 remove_draft
 gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-  --title "playdqmj1-server ${tag#v}" --notes-file "$rendered" "$directory"/*
+  --title "${GITHUB_REPOSITORY#*/} ${tag#v}" --notes-file "$rendered" "$directory"/*
 echo "$tag: draft created, SHA256SUMS awaits its signature"

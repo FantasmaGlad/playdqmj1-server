@@ -54,16 +54,24 @@ check_signature() {
   [ "$primary" = "$fingerprint" ] || fail "signed by $primary, not by the release key $fingerprint"
 }
 
+declared_version() {
+  if git cat-file -e "$1:package.json" 2> /dev/null; then
+    git show "$1:package.json" | jq -r .version
+  else
+    git show "$1:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1
+  fi
+}
+
 check_commit() {
   local commit version
   commit=$(git rev-parse "refs/tags/$tag^{commit}")
   git merge-base --is-ancestor "$commit" "$main" || fail "commit $commit is not on origin/main"
-  version=$(git show "$commit:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
-  [ "$tag" = "v$version" ] || fail "Cargo.toml declares version ${version:-nothing} at this commit"
+  version=$(declared_version "$commit")
+  [ "$tag" = "v$version" ] || fail "this commit declares version ${version:-nothing}"
 }
 
 check_annotation
 import_key
 check_signature
 check_commit
-echo "$tag: annotated, signed by $fingerprint, on origin/main, version of Cargo.toml"
+echo "$tag: annotated, signed by $fingerprint, on origin/main, version of this commit"
