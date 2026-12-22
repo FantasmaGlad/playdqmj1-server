@@ -213,6 +213,8 @@ jobs:
           shellcheck --version
           "$tmp/actionlint"
           "$tmp/zizmor" --persona auditor --offline .github
+      - name: Test the copy to Codeberg
+        run: .github/scripts/mirror-test.sh
 
   codeql:
     name: CodeQL (${{ matrix.language }})
