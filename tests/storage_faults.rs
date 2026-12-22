@@ -35,8 +35,16 @@ impl Database {
     }
 
     fn open(&self, max_page_count: u32) -> TestResult<StorageHandle> {
+        self.open_with_batches_of(max_page_count, Duration::from_millis(5))
+    }
+
+    fn open_with_batches_of(
+        &self,
+        max_page_count: u32,
+        batch: Duration,
+    ) -> TestResult<StorageHandle> {
         let timing = WriterTiming {
-            batch: Duration::from_millis(5),
+            batch,
             recovery: Duration::from_millis(100),
         };
         let location = StorageLocation::File(self.path());
@@ -201,6 +209,43 @@ async fn each_outage_gets_the_whole_retry_budget() -> TestResult {
     play_through_one_refusal(&store, &external, 2).await?;
     store.flush().await?;
     assert_eq!(store.snapshots().vanilla.ranked_matches, 2);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_write_refused_for_lack_of_space_is_retried() -> TestResult {
+    let database = Database::new("full")?;
+    let store = database.open(256)?;
+    let external = rusqlite::Connection::open(database.path())?;
+    external.execute_batch(
+        "CREATE TABLE padding (bytes BLOB);
+         CREATE TRIGGER fill AFTER INSERT ON matches
+         BEGIN INSERT INTO padding VALUES (zeroblob(4 * 1024 * 1024)); END;",
+    )?;
+    let receipt = play(&store, 1)?;
+    wait_until(|| store.error_count() > 0).await?;
+    external.execute_batch("DROP TRIGGER fill")?;
+    assert_eq!(receipt.await?.p0_delta, 16);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn results_commit_at_once_and_reloads_follow_the_interval() -> TestResult {
+    let database = Database::new("interval")?;
+    let store = database.open_with_batches_of(65_536, Duration::from_secs(3_600))?;
+    timeout(PATIENCE, play(&store, 1)?).await??;
+    store.flush().await?;
+    let published = store.snapshots().generation;
+    for match_id in 2..=3 {
+        timeout(PATIENCE, play(&store, match_id)?).await??;
+    }
+    assert_eq!(store.snapshots().generation, published);
+    store.flush().await?;
+    let reloaded = store.snapshots();
+    assert_eq!(reloaded.generation, published.wrapping_add(1));
+    assert_eq!(reloaded.vanilla.ranked_matches, 3);
     store.shutdown().await?;
     Ok(())
 }

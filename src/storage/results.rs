@@ -164,10 +164,7 @@ fn upsert_rating(sp: &Savepoint<'_>, u: &RatingUpdate) -> Result<(), ServerError
 
 #[cfg(test)]
 mod tests {
-    use playdqmj1_core::proto::{League, MatchEndReason, SignatureAlgorithm};
-
     use super::*;
-    use crate::storage::PlayerUpsert;
     use crate::storage::schema::configure_and_migrate;
 
     fn database() -> Result<Connection, ServerError> {
@@ -176,35 +173,20 @@ mod tests {
         Ok(conn)
     }
 
-    fn record(match_id: u64, finished_at_s: u64) -> MatchRecord {
-        MatchRecord {
-            match_id,
-            league: League::Vanilla,
-            players: [1, 2].map(|seed| PlayerUpsert {
-                key_id: KeyId([seed; 16]),
-                public_key: [seed; 32],
-                alg: SignatureAlgorithm::Ed25519,
-                nickname: format!("P{seed}"),
-                seen_at_s: finished_at_s.min(10),
-            }),
-            winner_side: 0,
-            end_reason: MatchEndReason::Knockout,
-            turns: 3,
-            winning_species: [Some(1), None, None],
-            finished_at_s,
-        }
-    }
-
     #[test]
     fn out_of_range_identifiers_are_rejected_instead_of_clamped() -> Result<(), ServerError> {
         let mut conn = database()?;
         let mut tx = conn.transaction()?;
-        for bad in [record(u64::MAX, 10), record(7, u64::MAX)] {
+        let overflowing = [
+            MatchRecord::sample(u64::MAX, 10),
+            MatchRecord::sample(7, u64::MAX),
+        ];
+        for bad in overflowing {
             let sp = tx.savepoint()?;
             assert!(record_match(&sp, &bad).is_err());
         }
         let sp = tx.savepoint()?;
-        record_match(&sp, &record(7, 10))?;
+        record_match(&sp, &MatchRecord::sample(7, 10))?;
         sp.commit()?;
         tx.commit()?;
         assert_eq!(next_match_id(&conn)?, 8);

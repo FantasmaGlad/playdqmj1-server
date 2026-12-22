@@ -262,6 +262,28 @@ impl Health {
 }
 
 #[cfg(test)]
+impl MatchRecord {
+    fn sample(match_id: u64, finished_at_s: u64) -> Self {
+        Self {
+            match_id,
+            league: League::Vanilla,
+            players: [1, 2].map(|seed| PlayerUpsert {
+                key_id: KeyId([seed; 16]),
+                public_key: [seed; PUBLIC_KEY_LEN],
+                alg: SignatureAlgorithm::Ed25519,
+                nickname: format!("P{seed}"),
+                seen_at_s: 10,
+            }),
+            winner_side: 0,
+            end_reason: MatchEndReason::Knockout,
+            turns: 3,
+            winning_species: [Some(1), None, None],
+            finished_at_s,
+        }
+    }
+}
+
+#[cfg(test)]
 impl StorageHandle {
     pub(crate) fn unserved(capacity: usize) -> (Self, mpsc::Receiver<StorageCommand>) {
         let (tx, commands) = mpsc::channel(capacity);
