@@ -180,7 +180,13 @@ mod tests {
         let slots = TcpSlots::new(1, LIMIT);
         let (mut client, server) = connect(1).await?.pop().ok_or("pair")?;
         let mut socket = slots.admit(server).ok_or("free slot")?;
-        let transfer = tokio::spawn(async move { socket.write_all(&vec![0; 64 << 20]).await });
+        let transfer = tokio::spawn(async move {
+            let chunk = vec![0; 64 << 10];
+            for _ in 0..1_024 {
+                socket.write_all(&chunk).await?;
+            }
+            Ok::<_, io::Error>(())
+        });
         let mut buffer = vec![0u8; 1 << 20];
         for _ in 0..5 {
             sleep(LIMIT / 4).await;
