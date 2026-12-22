@@ -66,7 +66,7 @@ sqlite3 "$database" "PRAGMA journal_mode=WAL; PRAGMA user_version=7; CREATE TABL
 keep_writing &
 writer=$!
 sleep 1
-before=$(sqlite3 "$database" "SELECT COUNT(*) FROM pairs")
+before=$(sqlite3 -cmd '.timeout 5000' "$database" "SELECT COUNT(*) FROM pairs")
 file=$("$script")
 after=$(sqlite3 -cmd '.timeout 5000' "$database" "SELECT COUNT(*) FROM pairs")
 kill "$writer"
