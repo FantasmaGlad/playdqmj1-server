@@ -110,7 +110,7 @@ An older server refuses a newer database schema. The installer saves the databas
 
 ## Backups
 
-`playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest.
+`playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest and the copy that an interrupted activation needs.
 
 The directory of the database belongs to the account of the service, so a copy is prepared outside it and only renamed into it. To restore the newest copy, or the one named in `copy`:
 

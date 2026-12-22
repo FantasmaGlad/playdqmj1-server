@@ -104,4 +104,5 @@ create_commands
 cp "$deploy/playdqmj1-install" "$deploy/playdqmj1-backup" "$work/"
 adapt "$work/playdqmj1-install" RELEASE_FINGERPRINT="$release" ROOT="$work/root" DATABASE="$work/var/playdqmj1.sqlite" \
   PENDING="$work/root/pending" BACKUP="$work/playdqmj1-backup" LOCK="$work/lock" HEALTH_ATTEMPTS=2
-adapt "$work/playdqmj1-backup" DATABASE="$work/var/playdqmj1.sqlite" DIRECTORY="$work/backups" READERS="$(id -gn)"
+adapt "$work/playdqmj1-backup" DATABASE="$work/var/playdqmj1.sqlite" DIRECTORY="$work/backups" READERS="$(id -gn)" \
+  PENDING="$work/root/pending"
