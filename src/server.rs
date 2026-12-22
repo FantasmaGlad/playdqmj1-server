@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::routing::get;
+use futures_util::FutureExt;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -146,19 +147,35 @@ fn spawn_turn_deadlines(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut settling = JoinSet::new();
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
                 () = hub.wait_for_turn_deadline() => {
-                    let deliveries = hub.expire_timed_out_turns(Instant::now()).await;
-                    if !deliveries.is_empty() {
-                        registry.dispatch(&deliveries);
+                    let mut expiry = Box::pin(expire_turns(hub.clone(), registry.clone()));
+                    if expiry.as_mut().now_or_never().is_none() {
+                        settling.spawn(expiry);
                     }
                 }
+                Some(settled) = settling.join_next() => report_settlement(settled),
             }
         }
+        while let Some(settled) = settling.join_next().await {
+            report_settlement(settled);
+        }
     })
+}
+
+async fn expire_turns(hub: PvpHub, registry: SessionRegistry) {
+    let deliveries = hub.expire_timed_out_turns(Instant::now()).await;
+    registry.dispatch(&deliveries);
+}
+
+fn report_settlement(settled: Result<(), JoinError>) {
+    if let Err(err) = settled {
+        tracing::error!(error = %err, "expired turn settlement failed");
+    }
 }
 
 fn build_state(
