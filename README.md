@@ -30,7 +30,7 @@ playdqmj1-server --help
 
 The server reads battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM: `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, and for items `DamageItemTbl.bin` and `ItemTbl.bin`. No game data is included.
 
-It listens on the loopback interface only. Put a reverse proxy with TLS in front of `/ws` and `/api/v1/`, and name it with `--trusted-proxy`.
+By default it listens on the loopback interface only. Put a reverse proxy with TLS in front of `/ws` and `/api/v1/`, and name it with `--trusted-proxy`.
 
 ## Security
 
