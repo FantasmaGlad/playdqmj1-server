@@ -57,7 +57,7 @@ fn team() -> Result<BattleTeamSnapshot, Box<dyn std::error::Error>> {
     }])?)
 }
 
-async fn private_match(
+fn private_match(
     hub: &PvpHub,
 ) -> Result<(SessionIdentity, SessionIdentity, u64), Box<dyn std::error::Error>> {
     let (host, guest) = (identity(hub, 1)?, identity(hub, 2)?);
@@ -68,7 +68,6 @@ async fn private_match(
     });
     let [created] = hub
         .handle_client_message(host, &create)
-        .await
         .try_into()
         .map_err(|_| "one reply")?;
     let ServerMessage::RoomCreated(room) = created.message else {
@@ -79,7 +78,7 @@ async fn private_match(
         role: RoomRole::Player,
         team: Some(team()?),
     });
-    let started = hub.handle_client_message(guest, &join).await;
+    let started = hub.handle_client_message(guest, &join);
     let Some(ServerMessage::MatchStarted(start)) = started.first().map(|d| &d.message) else {
         return Err("expected MatchStarted".into());
     };
@@ -98,31 +97,31 @@ fn ended(deliveries: &[Delivery]) -> Option<(u8, MatchEndReason)> {
 #[tokio::test]
 async fn a_pending_ending_wins_over_a_later_disconnect() -> TestResult {
     let hub = hub(Duration::from_secs(45))?;
-    let (host, _, match_id) = private_match(&hub).await?;
+    let (host, _, match_id) = private_match(&hub)?;
     let shared = lock(&hub.lobby)?
         .matches
         .get(&match_id)
         .cloned()
         .ok_or("match")?;
     lock(&shared)?.ending = Some((0, MatchEndReason::Knockout));
-    let deliveries = hub.handle_disconnect(host.session_id).await;
+    let deliveries = hub.handle_disconnect(host.session_id);
     assert_eq!(ended(&deliveries), Some((0, MatchEndReason::Knockout)));
     assert_eq!(hub.active_match_count(), 0);
-    assert!(hub.handle_disconnect(host.session_id).await.is_empty());
+    assert!(hub.handle_disconnect(host.session_id).is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn a_stale_turn_deadline_leaves_the_match_running() -> TestResult {
     let hub = hub(Duration::ZERO)?;
-    let (_, _, match_id) = private_match(&hub).await?;
+    let (_, _, match_id) = private_match(&hub)?;
     let shared = lock(&hub.lobby)?
         .matches
         .get(&match_id)
         .cloned()
         .ok_or("match")?;
     lock(&shared)?.state.turn = 1;
-    assert!(hub.expire_timed_out_turns(Instant::now()).await.is_empty());
+    assert!(hub.expire_timed_out_turns(Instant::now()).is_empty());
     assert_eq!(hub.active_match_count(), 1);
     let deadline = lock(&shared)?.turn_deadline(Duration::ZERO);
     hub.deadlines.schedule(TurnDeadline {
@@ -130,7 +129,7 @@ async fn a_stale_turn_deadline_leaves_the_match_running() -> TestResult {
         match_id,
         turn: 1,
     })?;
-    let deliveries = hub.expire_timed_out_turns(Instant::now()).await;
+    let deliveries = hub.expire_timed_out_turns(Instant::now());
     assert_eq!(ended(&deliveries), Some((2, MatchEndReason::Timeout)));
     assert_eq!(hub.active_match_count(), 0);
     Ok(())

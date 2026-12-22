@@ -96,27 +96,15 @@ impl PvpHub {
         lock(&self.lobby).map_or(0, |lobby| lobby.locations.len())
     }
 
-    pub async fn handle_client_message(
-        &self,
-        ident: SessionIdentity,
-        msg: &ClientMessage,
-    ) -> Vec<Delivery> {
-        self.confirm(self.process_message(ident, msg)).await
-    }
-
-    pub async fn handle_disconnect(&self, session_id: SessionId) -> Vec<Delivery> {
-        self.confirm(self.remove_session(session_id)).await
-    }
-
     pub async fn wait_for_turn_deadline(&self) {
         self.deadlines.wait().await;
     }
 
-    pub async fn expire_timed_out_turns(&self, now: Instant) -> Vec<Delivery> {
-        self.confirm(self.expire_matches(now)).await
-    }
-
-    fn process_message(&self, ident: SessionIdentity, msg: &ClientMessage) -> Vec<Delivery> {
+    pub fn handle_client_message(
+        &self,
+        ident: SessionIdentity,
+        msg: &ClientMessage,
+    ) -> Vec<Delivery> {
         let outcome = match *msg {
             ClientMessage::Ping { seq } => {
                 return vec![Delivery::single(
@@ -144,7 +132,7 @@ impl PvpHub {
         })
     }
 
-    fn remove_session(&self, session_id: SessionId) -> Vec<Delivery> {
+    pub fn handle_disconnect(&self, session_id: SessionId) -> Vec<Delivery> {
         let Ok(mut lobby) = lock(&self.lobby) else {
             return Vec::new();
         };
@@ -168,7 +156,7 @@ impl PvpHub {
         }
     }
 
-    fn expire_matches(&self, now: Instant) -> Vec<Delivery> {
+    pub fn expire_timed_out_turns(&self, now: Instant) -> Vec<Delivery> {
         let Ok(due) = self.deadlines.take_due(now) else {
             return Vec::new();
         };

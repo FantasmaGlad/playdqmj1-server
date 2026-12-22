@@ -248,6 +248,23 @@ impl Health {
 }
 
 #[cfg(test)]
+impl StorageHandle {
+    pub(crate) fn unserved(capacity: usize) -> (Self, mpsc::Receiver<StorageCommand>) {
+        let (tx, commands) = mpsc::channel(capacity);
+        let handle = Self {
+            tx,
+            snapshots: Arc::default(),
+            generations: watch::channel(0).1,
+            health: Arc::default(),
+            retention: Arc::default(),
+            initial_next_match_id: 1,
+            join_handle: Arc::default(),
+        };
+        (handle, commands)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

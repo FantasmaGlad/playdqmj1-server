@@ -61,7 +61,16 @@ impl SessionRegistry {
         }
     }
 
-    pub fn dispatch(&self, deliveries: &[Delivery]) {
+    pub async fn deliver(&self, hub: &PvpHub, deliveries: Vec<Delivery>) {
+        let (awaiting, ready): (Vec<_>, Vec<_>) =
+            deliveries.into_iter().partition(Delivery::awaits_rating);
+        self.dispatch(&ready);
+        for delivery in awaiting {
+            self.dispatch(&hub.confirm(delivery).await);
+        }
+    }
+
+    fn dispatch(&self, deliveries: &[Delivery]) {
         for delivery in deliveries {
             if delivery.recipients.is_empty() {
                 continue;
@@ -152,8 +161,8 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
     state.registry.remove(ident.session_id);
-    let cleanup = state.hub.handle_disconnect(ident.session_id).await;
-    state.registry.dispatch(&cleanup);
+    let cleanup = state.hub.handle_disconnect(ident.session_id);
+    state.registry.deliver(&state.hub, cleanup).await;
     if flush_before_close {
         if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
             .await
@@ -245,8 +254,8 @@ async fn handle_binary_frame(
         return true;
     }
     if let Ok(msg) = decode_client_frame(bytes) {
-        let deliveries = state.hub.handle_client_message(ident, &msg).await;
-        state.registry.dispatch(&deliveries);
+        let deliveries = state.hub.handle_client_message(ident, &msg);
+        state.registry.deliver(&state.hub, deliveries).await;
         true
     } else {
         let err_delivery = [Delivery::single(
