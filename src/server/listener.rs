@@ -2,7 +2,6 @@ use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -20,6 +19,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tower_service::Service;
 
+use crate::api::metrics::Counter;
+
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_DRAIN: Duration = Duration::from_secs(1);
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -28,7 +29,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 pub(crate) struct TcpSlots {
     slots: Arc<Semaphore>,
     capacity: u32,
-    refused: AtomicU64,
+    refused: Counter,
 }
 
 impl TcpSlots {
@@ -36,7 +37,7 @@ impl TcpSlots {
         Self {
             slots: Arc::new(Semaphore::new(capacity as usize)),
             capacity,
-            refused: AtomicU64::new(0),
+            refused: Counter::default(),
         }
     }
 
@@ -44,9 +45,13 @@ impl TcpSlots {
         (self.capacity as usize).saturating_sub(self.slots.available_permits())
     }
 
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.value()
+    }
+
     fn admit(&self, stream: TcpStream) -> Option<Socket> {
         let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
-            self.refused.fetch_add(1, Ordering::Relaxed);
+            self.refused.increment();
             tracing::debug!(capacity = self.capacity, "tcp connection limit reached");
             return None;
         };
@@ -219,10 +224,7 @@ mod tests {
         let socket = slots.admit(first.ok_or("first")?).ok_or("free slot")?;
         assert!(socket.stream.nodelay()?);
         assert!(slots.admit(second).is_none());
-        assert_eq!(
-            (slots.open(), slots.refused.load(Ordering::Relaxed)),
-            (1, 1)
-        );
+        assert_eq!((slots.open(), slots.refused()), (1, 1));
         drop(socket);
         assert_eq!(slots.open(), 0);
         Ok(())

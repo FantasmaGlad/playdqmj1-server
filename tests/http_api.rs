@@ -164,7 +164,21 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
             .header("content-type")
             .is_some_and(|v| v.starts_with("application/openmetrics-text"))
     );
-    assert!(metrics.body.contains("playdqmj1_api_requests_total "));
+    for name in [
+        "playdqmj1_api_requests_total ",
+        "playdqmj1_tcp_connections ",
+        "playdqmj1_rejections_total{cause=\"tcp_capacity\"} 0",
+        "playdqmj1_storage_commit_duration_seconds_count ",
+        "playdqmj1_storage_publish_duration_seconds_bucket{le=\"+Inf\"} ",
+    ] {
+        assert!(metrics.body.contains(name), "{name}");
+    }
+    let build = concat!(
+        "playdqmj1_build_info{version=\"",
+        env!("CARGO_PKG_VERSION"),
+        "\",revision=\""
+    );
+    assert!(metrics.body.contains(build));
     server.shutdown().await?;
     Ok(())
 }
@@ -250,6 +264,16 @@ async fn trusted_proxy_separates_http_and_ws_quotas() -> TestResult {
         .json()?;
     limited.validate(&spec, path)?;
     verify_websocket_pairs(addr).await?;
+    let metrics = get(server.admin_addr(), "/metrics").await?;
+    for rejection in [
+        "{cause=\"websocket_client\"} 4",
+        "{cause=\"websocket_capacity\"} 0",
+        "{cause=\"http_client\"} 1",
+        "{cause=\"http_invalid_address\"} 1",
+    ] {
+        let line = format!("playdqmj1_rejections_total{rejection}");
+        assert!(metrics.body.contains(&line), "{line}");
+    }
     server.shutdown().await?;
     Ok(())
 }

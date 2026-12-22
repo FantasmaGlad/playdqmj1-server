@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use playdqmj1_core::proto::KeyId;
 
+use crate::api::metrics::Counter;
 use crate::net::peer::quota_key;
 
 #[derive(Debug)]
@@ -20,6 +21,15 @@ struct LimiterInner {
 #[derive(Debug, Clone)]
 pub struct ConnectionLimiter {
     inner: Arc<Mutex<LimiterInner>>,
+    refusals: Arc<Refusals>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Refusals {
+    pub(crate) capacity: Counter,
+    pub(crate) client: Counter,
+    pub(crate) player: Counter,
+    pub(crate) evictions: Counter,
 }
 
 impl ConnectionLimiter {
@@ -33,6 +43,7 @@ impl ConnectionLimiter {
                 max_per_ip,
                 max_per_key,
             })),
+            refusals: Arc::default(),
         }
     }
 
@@ -40,7 +51,12 @@ impl ConnectionLimiter {
         let ip = quota_key(ip);
         let mut guard = self.inner.lock().ok()?;
         let current_ip = guard.per_ip.get(&ip).copied().unwrap_or(0);
-        if guard.total >= guard.max_total || current_ip >= guard.max_per_ip {
+        if guard.total >= guard.max_total {
+            self.refusals.capacity.increment();
+            return None;
+        }
+        if current_ip >= guard.max_per_ip {
+            self.refusals.client.increment();
             return None;
         }
         guard.total += 1;
@@ -55,6 +71,7 @@ impl ConnectionLimiter {
         let mut guard = self.inner.lock().ok()?;
         let current = guard.per_key.get(&key_id).copied().unwrap_or(0);
         if current >= guard.max_per_key {
+            self.refusals.player.increment();
             return None;
         }
         guard.per_key.insert(key_id, current + 1);
@@ -62,6 +79,14 @@ impl ConnectionLimiter {
             limiter: Arc::clone(&self.inner),
             key_id,
         })
+    }
+
+    pub fn record_eviction(&self) {
+        self.refusals.evictions.increment();
+    }
+
+    pub(crate) fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     pub fn active_players(&self) -> usize {

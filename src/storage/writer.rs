@@ -153,9 +153,11 @@ impl Writer {
         if writes.is_empty() {
             return;
         }
+        let started = Instant::now();
         let Some((refresh, before)) = self.commit(&mut writes) else {
             return;
         };
+        self.health.durations.commit.observe(started.elapsed());
         self.publisher.count(&writes);
         confirm(writes);
         let recovered = self.health.is_stale() && before == self.health.error_count();

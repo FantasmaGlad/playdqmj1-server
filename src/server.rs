@@ -19,7 +19,8 @@ use crate::pvp::PvpHub;
 use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
 use crate::storage::writer::WriterTiming;
-use listener::{HttpTiming, TcpSlots, spawn_http_server};
+pub(crate) use listener::TcpSlots;
+use listener::{HttpTiming, spawn_http_server};
 
 const ADMIN_TCP_CONNECTIONS: u32 = 64;
 
@@ -61,7 +62,8 @@ impl ServerInstance {
         let storage = ws_state.storage.clone();
         let hub = ws_state.hub.clone();
         let limiter = ws_state.limiter.clone();
-        let api = crate::api::Api::new(&ws_state)?;
+        let sockets = Arc::new(TcpSlots::new(config.max_tcp_connections));
+        let api = crate::api::Api::new(&ws_state, Arc::clone(&sockets))?;
         let sweep_task =
             spawn_turn_deadlines(hub.clone(), ws_state.registry.clone(), shutdown_rx.clone());
         let publish_task = api.publish(shutdown_rx.clone());
@@ -74,7 +76,6 @@ impl ServerInstance {
             shutdown: Duration::from_secs(config.shutdown_timeout_secs),
         };
         let admin_sockets = Arc::new(TcpSlots::new(ADMIN_TCP_CONNECTIONS));
-        let sockets = Arc::new(TcpSlots::new(config.max_tcp_connections));
         let admin_task = spawn_http_server(
             internal,
             api.internal(),

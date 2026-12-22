@@ -16,6 +16,7 @@ use arc_swap::ArcSwap;
 use playdqmj1_core::proto::{KeyId, League, MatchEndReason, PUBLIC_KEY_LEN, SignatureAlgorithm};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::api::metrics::{Counter, Histogram};
 use crate::config::StorageLocation;
 use crate::error::ServerError;
 use crate::net::limits::ConnectionLimiter;
@@ -188,6 +189,14 @@ impl StorageHandle {
         self.health.error_count()
     }
 
+    pub(crate) fn refused_count(&self) -> u64 {
+        self.health.refused.value()
+    }
+
+    pub(crate) fn durations(&self) -> &Durations {
+        &self.health.durations
+    }
+
     pub fn snapshots(&self) -> Arc<LeaderboardSnapshots> {
         self.snapshots.load_full()
     }
@@ -201,6 +210,14 @@ impl StorageHandle {
 struct Health {
     errors: AtomicU64,
     recovered: AtomicU64,
+    refused: Counter,
+    durations: Durations,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Durations {
+    pub(crate) commit: Histogram,
+    pub(crate) publish: Histogram,
 }
 
 impl Health {
@@ -222,6 +239,7 @@ impl Health {
 
     fn send_error(&self, err: &mpsc::error::TrySendError<StorageCommand>) -> ServerError {
         self.fail();
+        self.refused.increment();
         match err {
             mpsc::error::TrySendError::Full(_) => ServerError::StorageQueueFull,
             mpsc::error::TrySendError::Closed(_) => ServerError::StorageClosed,

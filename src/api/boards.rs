@@ -12,6 +12,7 @@ use playdqmj1_core::proto::League;
 use serde::Serialize;
 use tokio::sync::watch;
 
+use super::metrics::Histogram;
 use super::response::{Document, PRIVATE, Problem, Result, SHARED, hex128, utc};
 use crate::storage::{LeaderboardEntry, LeaderboardSnapshots, LeagueLeaderboard, StorageHandle};
 
@@ -239,28 +240,35 @@ impl History {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Boards(Arc<ArcSwap<History>>, Arc<AtomicBool>);
+pub(super) struct Boards {
+    history: Arc<ArcSwap<History>>,
+    failed: Arc<AtomicBool>,
+    builds: Arc<Histogram>,
+}
 
 impl Boards {
     pub fn new(storage: &StorageHandle) -> Result<Self> {
         let current = Arc::new(Edition::build(storage.snapshots())?);
-        Ok(Self(
-            Arc::new(ArcSwap::from_pointee(History {
+        Ok(Self {
+            history: Arc::new(ArcSwap::from_pointee(History {
                 current,
                 previous: VecDeque::new(),
             })),
-            Arc::default(),
-        ))
+            failed: Arc::default(),
+            builds: Arc::default(),
+        })
     }
 
     fn refresh(&self, storage: &StorageHandle) -> Result<bool> {
         let source = storage.snapshots();
-        let mut history = self.0.load().as_ref().clone();
+        let mut history = self.history.load().as_ref().clone();
         if history.current.shows(&source) {
             return Ok(false);
         }
+        let started = Instant::now();
         history.replace(Edition::build(source)?, Instant::now());
-        self.0.store(Arc::new(history));
+        self.history.store(Arc::new(history));
+        self.builds.observe(started.elapsed());
         Ok(true)
     }
 
@@ -295,12 +303,16 @@ impl Boards {
         if failed {
             tracing::error!(?result, "failed to refresh public rankings");
         }
-        self.1.store(failed, Ordering::Release);
+        self.failed.store(failed, Ordering::Release);
         matches!(result, Ok(Ok(true)))
     }
 
+    pub fn build_durations(&self) -> &Histogram {
+        &self.builds
+    }
+
     pub fn failed(&self) -> bool {
-        self.1.load(Ordering::Acquire)
+        self.failed.load(Ordering::Acquire)
     }
 
     pub fn respond(
@@ -309,7 +321,7 @@ impl Boards {
         headers: &HeaderMap,
         storage: &StorageHandle,
     ) -> Result<Response> {
-        let history = self.0.load();
+        let history = self.history.load();
 
         let doc = match query {
             Some(q) => history.lookup(q, Instant::now())?,

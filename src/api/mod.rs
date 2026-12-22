@@ -1,11 +1,11 @@
 mod admin;
 mod boards;
+pub(crate) mod metrics;
 mod response;
 mod status;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -19,8 +19,10 @@ use crate::net::peer::client_ip;
 use crate::net::quota::{self, HttpQuota, QuotaError};
 use crate::net::ws::WsState;
 use crate::pvp::PvpHub;
+use crate::server::TcpSlots;
 use crate::storage::StorageHandle;
 use boards::Boards;
+use metrics::Counter;
 use response::{Document, Problem, Result, SHARED, allow_cross_origin};
 use status::{Activity, StatusBoard};
 
@@ -39,19 +41,25 @@ pub(crate) struct Api {
     boards: Boards,
     status: StatusBoard,
     spec: Document,
-    requests: AtomicU64,
-    limited: AtomicU64,
-    failures: AtomicU64,
+    sockets: Arc<TcpSlots>,
+    requests: Counter,
+    limited: Counter,
+    saturated: Counter,
+    unidentified: Counter,
+    failures: Counter,
 }
 
 impl Api {
-    pub(crate) fn new(ws: &WsState) -> std::result::Result<Arc<Self>, crate::ServerError> {
-        Self::build(ws).map(Arc::new).map_err(|_| {
+    pub(crate) fn new(
+        ws: &WsState,
+        sockets: Arc<TcpSlots>,
+    ) -> std::result::Result<Arc<Self>, crate::ServerError> {
+        Self::build(ws, sockets).map(Arc::new).map_err(|_| {
             crate::ServerError::Config("failed to prepare public documents".to_owned())
         })
     }
 
-    fn build(ws: &WsState) -> Result<Self> {
+    fn build(ws: &WsState, sockets: Arc<TcpSlots>) -> Result<Self> {
         Ok(Self {
             storage: ws.storage.clone(),
             hub: ws.hub.clone(),
@@ -65,9 +73,12 @@ impl Api {
                 matches: 0,
             })?,
             spec: Document::new(Bytes::from_static(SPEC))?,
-            requests: AtomicU64::default(),
-            limited: AtomicU64::default(),
-            failures: AtomicU64::default(),
+            sockets,
+            requests: Counter::default(),
+            limited: Counter::default(),
+            saturated: Counter::default(),
+            unidentified: Counter::default(),
+            failures: Counter::default(),
         })
     }
 
@@ -144,6 +155,7 @@ impl Api {
 
     fn serve(&self, ip: IpAddr, req: &Request) -> Result<Response> {
         let Ok(ip) = client_ip(ip, self.trusted_proxy, req.headers()) else {
+            self.unidentified.increment();
             let mut response =
                 Problem(StatusCode::BAD_REQUEST, "invalid-client-address").into_response();
             quota::write_policy(response.headers_mut());
@@ -163,9 +175,10 @@ impl Api {
             }
             Err(err) => {
                 let problem = if matches!(err, QuotaError::Limited { .. }) {
-                    self.limited.fetch_add(1, Ordering::Relaxed);
+                    self.limited.increment();
                     Problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited")
                 } else {
+                    self.saturated.increment();
                     Problem::UNAVAILABLE
                 };
                 let mut res = problem.into_response();
@@ -182,13 +195,13 @@ async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
-    api.requests.fetch_add(1, Ordering::Relaxed);
+    api.requests.increment();
     let mut response = api
         .serve(peer.ip(), &req)
         .unwrap_or_else(IntoResponse::into_response);
     allow_cross_origin(response.headers_mut());
     if response.status().is_server_error() {
-        api.failures.fetch_add(1, Ordering::Relaxed);
+        api.failures.increment();
     }
     response
 }

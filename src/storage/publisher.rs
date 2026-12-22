@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use rusqlite::Connection;
@@ -30,11 +31,13 @@ impl Publisher {
     }
 
     pub(super) fn publish(&self, conn: &Connection, before: u64) -> Result<(), ServerError> {
+        let started = Instant::now();
         let generation = self.snapshots.load().generation.wrapping_add(1);
         let next = load_snapshots(conn, generation, &self.totals)?;
         self.snapshots.store(Arc::new(next));
         self.health.refreshed(before);
         self.generation.send_replace(generation);
+        self.health.durations.publish.observe(started.elapsed());
         Ok(())
     }
 }
