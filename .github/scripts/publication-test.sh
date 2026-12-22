@@ -96,9 +96,11 @@ check_verification() {
 }
 
 check_draft() {
-  local run=("$scripts/draft-release.sh" "$work/dist" v1.0.0 "$scripts/../release/notes.md")
+  local run verified
   create_files
   "$scripts/verify-release.sh" "$work/dist" v1.0.0 "$commit" > /dev/null
+  verified=$(sha256sum < "$work/dist/SHA256SUMS" | cut -d ' ' -f 1)
+  run=("$scripts/draft-release.sh" "$work/dist" v1.0.0 "$scripts/../release/notes.md" "$verified")
   : > "$work/calls"
   : > "$work/releases"
   check "a first draft" "draft created" "${run[@]}"
@@ -110,8 +112,14 @@ check_draft() {
   : > "$work/calls"
   check "a published release" "already published" "${run[@]}"
   check "a published release is left alone" accepted test -z "$(grep -E 'DELETE|release create' "$work/calls" || true)"
+  echo extra > "$work/dist/extra"
+  check "a file added after verification" "the files to publish are not the verified ones" "${run[@]}"
+  rm "$work/dist/extra"
   echo altered >> "$work/dist/playdqmj1-server-linux-x86_64.tar.gz"
   check "a file altered after verification" "the files changed after verification" "${run[@]}"
+  verified=$(cd "$work/dist" && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum --)
+  echo "$verified" > "$work/dist/SHA256SUMS"
+  check "a file altered with its checksum" "is not the one that the verification wrote" "${run[@]}"
 }
 
 runs() {
