@@ -395,6 +395,7 @@ async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
     };
     let full = [Some(2), Some(9), Some(9)];
     record(1, League::Vanilla, 0, full)?.await?;
+    store.flush().await?;
     let initial = store.snapshots();
     let public_id = initial.vanilla.entries[0].public_id;
     assert_eq!(initial.vanilla.entries[0].winning_species, [2, 9, 9]);
@@ -402,6 +403,7 @@ async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
     record(3, League::Vanilla, 1, full)?.await?;
     record(4, League::Vanilla, 2, [None; 3])?.await?;
     record(5, League::Untested, 0, [Some(0), Some(65535), None])?.await?;
+    store.flush().await?;
     let current = store.snapshots();
     let v = &current.vanilla;
     assert_eq!((v.ranked_players, v.ranked_matches), (2, 4));

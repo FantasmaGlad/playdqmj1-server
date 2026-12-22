@@ -4,6 +4,7 @@ use crate::error::ServerError;
 
 pub const SCHEMA_VERSION: i64 = 2;
 const MMAP_BYTES: i64 = 64 * 1024 * 1024;
+const JOURNAL_BYTES: i64 = 16 * 1024 * 1024;
 
 pub fn configure_and_migrate(conn: &Connection, max_page_count: u32) -> Result<(), ServerError> {
     apply_pragmas(conn, max_page_count)?;
@@ -63,6 +64,7 @@ fn add_public_ratings(conn: &Connection) -> Result<(), ServerError> {
 fn apply_pragmas(conn: &Connection, max_page_count: u32) -> Result<(), ServerError> {
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_BYTES)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;

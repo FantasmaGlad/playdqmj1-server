@@ -1,4 +1,6 @@
-mod idle;
+mod batch;
+mod inbox;
+mod publisher;
 mod results;
 pub mod schema;
 mod snapshots;
