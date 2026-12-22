@@ -1,0 +1,62 @@
+<p align="center">
+  <img src="cover.png" width="240" alt="ドラゴンクエストモンスターズ ジョーカーのパッケージ画像">
+</p>
+
+<h1 align="center">playdqmj1-server</h1>
+
+<p align="center">
+  <a href="../README.md">English</a> · <a href="README.fr.md">Français</a> · <b>日本語</b>
+</p>
+
+<p align="center">
+  PlayDQMJ1 の対戦サーバーと公開 API を 1 つの Rust バイナリにまとめたものです。
+</p>
+
+<p align="center">
+  <a href="https://play.dqmj1.wiki"><b>遊ぶ</b></a> ·
+  <a href="https://play.dqmj1.wiki/leaderboards">ランキング</a> ·
+  <a href="https://play.dqmj1.wiki/status">稼働状況</a> ·
+  <a href="https://play.dqmj1.wiki/api/v1/openapi.json">API</a> ·
+  <a href="https://security.dqmj1.wiki/ja/">セキュリティ</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/FantasmaGlad/playdqmj1-server/actions/workflows/ci.yml"><img src="https://github.com/FantasmaGlad/playdqmj1-server/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="ライセンス：MIT"></a>
+</p>
+
+## インストール
+
+各[リリース](https://github.com/FantasmaGlad/playdqmj1-server/releases)には、`x86_64` 用と `aarch64` 用の Linux アーカイブが 1 つずつあります（glibc 2.36 以降）。署名、チェックサム、来歴を確認するコマンドは、リリースノートにあります。Debian 13 では、アーカイブ内の `deploy/README.md` に従ったあと、`playdqmj1-install server` を実行してください。
+
+ソースからビルドする場合は次のとおりです。設定は `playdqmj1-server --help` で確認できます。
+
+```sh
+cargo install --locked --git https://github.com/FantasmaGlad/playdqmj1-server playdqmj1-server
+```
+
+サーバーは、[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) がご自身の ROM から取り出したバトル用のテーブルを読み込みます：`DamageTbl.bin`、`TokugiDataTbl.bin`、`EnmyKindTbl.bin`、道具を使う場合は `DamageItemTbl.bin` と `ItemTbl.bin`。リリースにゲームのデータは含まれていません。
+
+既定では、ループバックインターフェースだけで待ち受けます。`/ws` と `/api/v1/` の前に TLS 対応のリバースプロキシを置き、`--trusted-proxy` で指定してください。
+
+## セキュリティ
+
+脆弱性は非公開で報告してください：[報告ページ](https://security.dqmj1.wiki/ja/)
+
+## 開発に参加する
+
+はじめに[貢献ガイド](CONTRIBUTING.md)と[行動規範](CODE_OF_CONDUCT.md)（英語）をお読みください。
+
+## 関連リポジトリ
+
+| リポジトリ | 内容 |
+| :--- | :--- |
+| [playdqmj1-client](https://github.com/FantasmaGlad/playdqmj1-client) | デスクトップ版とブラウザ版のゲーム本体 |
+| [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | [play.dqmj1.wiki](https://play.dqmj1.wiki) |
+| [playdqmj1-core](https://github.com/FantasmaGlad/playdqmj1-core) | データ形式、バトル、通信プロトコル |
+| [playdqmj1-reverse](https://github.com/FantasmaGlad/playdqmj1-reverse) | ROM 用ツールと検証 |
+| [playdqmj1-security](https://github.com/FantasmaGlad/playdqmj1-security) | 脆弱性の報告とリリース鍵 |
+
+## ライセンス
+
+MIT：[LICENSE](../LICENSE)。パッケージ画像とゲーム『ドラゴンクエストモンスターズ ジョーカー』は、このライセンスの対象外です。その権利はすべて SQUARE ENIX が留保しています。PlayDQMJ1 はファンによる非公式のプロジェクトであり、SQUARE ENIX とは関係ありません。

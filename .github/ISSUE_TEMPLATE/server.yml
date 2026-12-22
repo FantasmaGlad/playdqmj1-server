@@ -1,0 +1,42 @@
+name: Server problem
+description: The server, its API or its installation fails.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: This page is public. Remove addresses, keys and names of players before posting. Write in English.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `playdqmj1-server --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Name, version and architecture, for example Debian 13 x86_64.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: The request, the command or the actions, from the start.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What happens
+      description: The answer, or the lines of the journal.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true

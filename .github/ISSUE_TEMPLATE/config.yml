@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/FantasmaGlad/playdqmj1-client/security/advisories/new
+    about: Privately, never in a public issue.
+  - name: Report a problem in the game
+    url: https://github.com/FantasmaGlad/playdqmj1-client/issues/new/choose
+    about: What a player sees goes to the repository of the game.
+  - name: Ask a question
+    url: https://github.com/FantasmaGlad/playdqmj1-client/discussions/new?category=q-a
+    about: Help and usage, in the discussions of the game.
