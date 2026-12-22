@@ -2,15 +2,25 @@ use playdqmj1_core::proto::{KEY_ID_LEN, KeyId, League};
 use rusqlite::{Connection, params};
 
 use crate::error::ServerError;
+use crate::storage::prune::Standing;
 use crate::storage::{LeaderboardEntry, LeaderboardSnapshots, LeagueLeaderboard};
 
 const MAX_SNAPSHOT_ENTRIES: i64 = 500;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Totals {
     players: u64,
-    matches: u64,
+    wins: u64,
+    draws: u64,
 }
 
+impl Totals {
+    const fn matches(&self) -> u64 {
+        self.wins + self.draws / 2
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct LeagueTotals {
     vanilla: Totals,
     untested: Totals,
@@ -19,7 +29,7 @@ pub(super) struct LeagueTotals {
 impl LeagueTotals {
     pub(super) fn load(conn: &Connection) -> Result<Self, ServerError> {
         let mut stmt = conn.prepare(
-            "SELECT COUNT(*), COALESCE(SUM(wins),0) + COALESCE(SUM(draws),0)/2
+            "SELECT COUNT(*), COALESCE(SUM(wins),0), COALESCE(SUM(draws),0)
              FROM league_ratings WHERE league=?1",
         )?;
         let mut load = |league: League| {
@@ -31,7 +41,8 @@ impl LeagueTotals {
                 };
                 Ok(Totals {
                     players: count(0)?,
-                    matches: count(1)?,
+                    wins: count(1)?,
+                    draws: count(2)?,
                 })
             })
         };
@@ -41,13 +52,31 @@ impl LeagueTotals {
         })
     }
 
-    pub(super) fn record(&mut self, league: League, new_players: u64) {
-        let totals = match league {
+    fn of(&mut self, league: League) -> &mut Totals {
+        match league {
             League::Vanilla => &mut self.vanilla,
             League::Untested => &mut self.untested,
-        };
+        }
+    }
+
+    pub(super) fn record(&mut self, league: League, new_players: u64, drawn: bool) {
+        let totals = self.of(league);
         totals.players += new_players;
-        totals.matches += 1;
+        if drawn {
+            totals.draws += 2;
+        } else {
+            totals.wins += 1;
+        }
+    }
+
+    pub(super) fn forget(&mut self, standing: &Standing) {
+        let Ok(league) = League::from_raw(standing.league) else {
+            return;
+        };
+        let totals = self.of(league);
+        totals.players = totals.players.saturating_sub(1);
+        totals.wins = totals.wins.saturating_sub(standing.wins.into());
+        totals.draws = totals.draws.saturating_sub(standing.draws.into());
     }
 }
 
@@ -96,6 +125,6 @@ fn load_league_board(
     Ok(LeagueLeaderboard {
         entries,
         ranked_players: totals.players,
-        ranked_matches: totals.matches,
+        ranked_matches: totals.matches(),
     })
 }

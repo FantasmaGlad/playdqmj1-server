@@ -25,7 +25,9 @@ impl Publisher {
                 ..
             } = entry
             {
-                self.totals.record(record.league, recorded.new_players);
+                let drawn = record.winner_side > 1;
+                self.totals
+                    .record(record.league, recorded.new_players, drawn);
             }
         }
     }

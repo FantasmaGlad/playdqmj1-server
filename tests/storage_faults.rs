@@ -78,20 +78,24 @@ fn player(seed: u16) -> PlayerUpsert {
     }
 }
 
-fn play(store: &StorageHandle, match_id: u64) -> TestResult<oneshot::Receiver<RatingOutcome>> {
-    Ok(store.try_record_match(MatchRecord {
+fn result(match_id: u64, seeds: [u16; 2], at_s: u64) -> MatchRecord {
+    MatchRecord {
         match_id,
         league: League::Vanilla,
-        players: [1, 2].map(|seed| PlayerUpsert {
-            seen_at_s: 200,
+        players: seeds.map(|seed| PlayerUpsert {
+            seen_at_s: at_s,
             ..player(seed)
         }),
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
         winning_species: [Some(1), None, None],
-        finished_at_s: 200,
-    })?)
+        finished_at_s: at_s,
+    }
+}
+
+fn play(store: &StorageHandle, match_id: u64) -> TestResult<oneshot::Receiver<RatingOutcome>> {
+    Ok(store.try_record_match(result(match_id, [1, 2], 200))?)
 }
 
 async fn with_two_players(database: &Database) -> TestResult<StorageHandle> {
@@ -336,6 +340,36 @@ async fn pruning_spares_players_named_by_a_queued_result() -> TestResult {
         assert_eq!(first_seen(&external, seed)?, Some(100));
     }
     assert_eq!(first_seen(&external, 3)?, None);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn throwaway_players_never_fill_the_database() -> TestResult {
+    const REGULAR_MATCHES: u32 = 10;
+    let just_now = playdqmj1_server::auth::unix_timestamp_secs() - 1;
+    let database = Database::new("throwaway")?;
+    let store = database.open(256)?;
+    store.protect_connected(ConnectionLimiter::new(8, 8, 1));
+    for match_id in 1..=REGULAR_MATCHES.into() {
+        play(&store, match_id)?.await?;
+    }
+    for pair in 1..=8_000 {
+        let throwaways = [2 * pair + 1, 2 * pair + 2];
+        let match_id = u64::from(REGULAR_MATCHES) + u64::from(pair);
+        drop(store.try_record_match(result(match_id, throwaways, just_now))?);
+        if pair % 1_000 == 0 {
+            store.flush().await?;
+        }
+    }
+    assert_eq!(store.error_count(), 0);
+    let external = rusqlite::Connection::open(database.path())?;
+    let wins: u32 = external.query_row(
+        "SELECT wins FROM league_ratings WHERE key_id = ?1",
+        [player(1).key_id.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(wins, REGULAR_MATCHES);
     store.shutdown().await?;
     Ok(())
 }
