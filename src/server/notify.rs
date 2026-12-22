@@ -10,6 +10,7 @@ type Socket = std::os::unix::net::UnixDatagram;
 struct Socket;
 
 const SHORTEST_WATCHDOG: Duration = Duration::from_millis(1);
+const DELIVERY_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct Notifier {
@@ -41,11 +42,11 @@ impl Notifier {
     }
 
     pub fn ready(&self) {
-        self.send("READY=1");
+        self.report("READY=1", deliver);
     }
 
     pub fn stopping(&self) {
-        self.send("STOPPING=1");
+        self.report("STOPPING=1", deliver);
     }
 
     pub async fn supervise<T>(&self, work: impl Future<Output = T>) -> T {
@@ -57,12 +58,12 @@ impl Notifier {
         loop {
             tokio::select! {
                 done = work.as_mut() => return done,
-                _ = ticks.tick() => self.send("WATCHDOG=1"),
+                _ = ticks.tick() => self.report("WATCHDOG=1", send),
             }
         }
     }
 
-    fn send(&self, state: &str) {
+    fn report(&self, state: &str, send: fn(&Socket, &str) -> io::Result<()>) {
         if let Some(socket) = &self.socket
             && let Err(err) = send(socket, state)
         {
@@ -92,6 +93,7 @@ fn connect(address: &OsStr) -> io::Result<Socket> {
     };
     let socket = Socket::unbound()?;
     socket.set_nonblocking(true)?;
+    socket.set_write_timeout(Some(DELIVERY_LIMIT))?;
     socket.connect_addr(&address)?;
     Ok(socket)
 }
@@ -99,6 +101,14 @@ fn connect(address: &OsStr) -> io::Result<Socket> {
 #[cfg(target_os = "linux")]
 fn send(socket: &Socket, state: &str) -> io::Result<()> {
     socket.send(state.as_bytes()).map(drop)
+}
+
+#[cfg(target_os = "linux")]
+fn deliver(socket: &Socket, state: &str) -> io::Result<()> {
+    socket.set_nonblocking(false)?;
+    let sent = send(socket, state);
+    socket.set_nonblocking(true)?;
+    sent
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -109,6 +119,11 @@ fn connect(_address: &OsStr) -> io::Result<Socket> {
 #[cfg(not(target_os = "linux"))]
 fn send(_socket: &Socket, _state: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn deliver(socket: &Socket, state: &str) -> io::Result<()> {
+    send(socket, state)
 }
 
 #[cfg(test)]
@@ -147,6 +162,35 @@ mod tests {
         for address in ["", "relative", "/nonexistent/notify"] {
             assert!(Notifier::new(Some(address.into()), None).socket.is_none());
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_queue_delays_the_stop_state_and_never_loses_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        let name = format!("playdqmj1-notify-full-{}", std::process::id());
+        let manager = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+        manager.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let notifier = Notifier::new(Some(format!("@{name}").into()), None);
+        let socket = notifier.socket.as_ref().ok_or("socket")?;
+        while send(socket, "WATCHDOG=1").is_ok() {}
+        let reader = std::thread::spawn(move || -> io::Result<()> {
+            std::thread::sleep(DELIVERY_LIMIT / 10);
+            let mut state = [0u8; 32];
+            loop {
+                let len = manager.recv(&mut state)?;
+                if &state[..len] == b"STOPPING=1" {
+                    return Ok(());
+                }
+            }
+        });
+        notifier.stopping();
+        reader.join().map_err(|_| "reader")??;
+        assert!(send(socket, "WATCHDOG=1").is_err());
         Ok(())
     }
 }
