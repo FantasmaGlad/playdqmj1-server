@@ -130,19 +130,13 @@ pub async fn ws_upgrade(
 }
 
 async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpLease) {
-    let Ok(challenge) = AuthChallenge::generate(state.auth_timeout.as_secs(), state.pow_difficulty)
-    else {
-        return;
+    let mut stopped = state.shutdown_rx.clone();
+    let opened = tokio::select! {
+        biased;
+        _ = stopped.changed() => None,
+        opened = open_session(&mut socket, &state) => opened,
     };
-    let hello = ServerMessage::Hello(challenge.to_server_hello(state.rules.rules_digest()));
-    if send_direct(&mut socket, &hello, state.auth_timeout)
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let Some((ident, _key_lease)) = authenticate_socket(&mut socket, &state, &challenge).await
-    else {
+    let Some((ident, _key_lease)) = opened else {
         let _ = timeout(CLOSE_FLUSH_TIMEOUT, socket.close()).await;
         return;
     };
@@ -170,6 +164,17 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     } else {
         writer_task.abort();
     }
+}
+
+async fn open_session(
+    socket: &mut WebSocket,
+    state: &WsState,
+) -> Option<(SessionIdentity, KeyLease)> {
+    let challenge =
+        AuthChallenge::generate(state.auth_timeout.as_secs(), state.pow_difficulty).ok()?;
+    let hello = ServerMessage::Hello(challenge.to_server_hello(state.rules.rules_digest()));
+    send_direct(socket, &hello, state.auth_timeout).await.ok()?;
+    authenticate_socket(socket, state, &challenge).await
 }
 
 fn spawn_writer(
