@@ -131,9 +131,27 @@ check_unblocked() {
   done
 }
 
+check_other_active_version() {
+  restore_world
+  cut_during_health_check server 2.0.0
+  find "$work/backups" -type f -delete
+  ln -sfn "$work/root/releases/server/1.0.0" "$work/root/current/server"
+  run web 1.0.0
+  refuses "only the version that is active is replaced" "waits for a choice" server 3.0.0
+}
+
+check_resume_unit() {
+  wait_for_a_choice
+  touch "$work/state/not-enabled"
+  accepts "a version is kept while the return at start is not enabled" "server 2.0.0 1.0.0" --accept server
+  rm "$work/state/not-enabled"
+}
+
 check_choice
 check_replacement
 check_cut_replacement
 check_usable_copy
 check_unblocked
+check_other_active_version
+check_resume_unit
 [ "$failures" -eq 0 ]

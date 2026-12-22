@@ -88,15 +88,29 @@ check_dates() {
 an activation dated in the future|-7200|0|0
 writes dated before the activation|5|100|100
 writes dated in the future|10|-300|-300
+a write just after the ten minutes|900|298|298
 a late write of the journal alone|700|0|690
 a late write of the database alone|700|690|0
 DATES
   restore_world
   cut_during_health_check server 2.0.0
-  age_marker 700
-  date_writes 690 695
+  age_marker 900
+  date_writes 302 895
   power_on
   holds "writes of the activation alone are undone, however old" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+}
+
+check_slow_backup() {
+  restore_world
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n"$WORK/playdqmj1-backup"\nsleep 2\ndate +%%s > "$WORK/state/saved-at"\n' > "$work/slow-backup"
+  chmod +x "$work/slow-backup"
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" BACKUP="$work/slow-backup"
+  cut_during_health_check server 2.0.0
+  holds "an activation is dated once its copy is made" \
+    test "$(sed -n 's/^began=//p' "$work/root/pending/server")" -ge "$(cat "$work/state/saved-at")"
+  mv "$work/complete" "$work/playdqmj1-install"
 }
 
 check_two_databases() {
@@ -162,6 +176,7 @@ check_missing_copy
 check_damaged_copy
 check_later_writes
 check_dates
+check_slow_backup
 check_two_databases
 check_unfinished_move
 check_refused_move
