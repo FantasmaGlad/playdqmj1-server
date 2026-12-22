@@ -55,53 +55,112 @@ fn help_and_version_need_no_configuration() -> TestResult {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn service_manager_follows_start_watchdog_and_stop() -> TestResult {
-    use std::os::unix::net::UnixDatagram;
+mod service_manager {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use std::path::PathBuf;
+    use std::process::{Child, Stdio};
     use std::time::Duration;
 
-    let dir = std::env::temp_dir().join(format!("playdqmj1-notify-{}", std::process::id()));
-    std::fs::create_dir(&dir)?;
-    let mut species = vec![0u8; 8 + 136];
-    species[..4].copy_from_slice(b"EKT\0");
-    species[4] = 1;
-    std::fs::write(dir.join("DamageTbl.bin"), vec![0u8; 256 * 8])?;
-    std::fs::write(dir.join("TokugiDataTbl.bin"), vec![0u8; 256 * 40])?;
-    std::fs::write(dir.join("EnmyKindTbl.bin"), species)?;
-    let manager = UnixDatagram::bind(dir.join("notify"))?;
-    manager.set_read_timeout(Some(Duration::from_secs(20)))?;
-    let state = || -> TestResult<String> {
-        let mut buffer = [0u8; 64];
-        let len = manager.recv(&mut buffer)?;
-        Ok(String::from_utf8(buffer[..len].to_vec())?)
-    };
-    let mut process = server()
-        .args(["--bind", "127.0.0.1:0", "--admin-bind", "127.0.0.1:0"])
-        .args(["--db", ":memory:", "--data-dir"])
-        .arg(&dir)
-        .env("NOTIFY_SOCKET", dir.join("notify"))
-        .env("WATCHDOG_USEC", "100000")
-        .stdout(std::process::Stdio::null())
-        .spawn()?;
-    let observed = (|| {
-        let started = [state()?, state()?, state()?];
-        let stop = Command::new("kill")
-            .arg(process.id().to_string())
-            .status()?;
-        let mut last = state()?;
-        while last == "WATCHDOG=1" {
-            last = state()?;
-        }
-        TestResult::Ok((started, stop.success(), last))
-    })();
-    if observed.is_err() {
-        process.kill()?;
+    use super::*;
+
+    struct Manager {
+        socket: UnixDatagram,
+        name: String,
+        tables: PathBuf,
     }
-    let status = process.wait()?;
-    std::fs::remove_dir_all(&dir)?;
-    let (started, stopped, last) = observed?;
-    assert_eq!(started, ["READY=1", "WATCHDOG=1", "WATCHDOG=1"]);
-    assert!(stopped && status.success());
-    assert_eq!(last, "STOPPING=1");
-    Ok(())
+
+    impl Manager {
+        fn new() -> TestResult<Self> {
+            let mut nonce = [0u8; 8];
+            playdqmj1_server::auth::fill_random_bytes(&mut nonce)?;
+            let name = format!("playdqmj1-manager-{:016x}", u64::from_le_bytes(nonce));
+            let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+            socket.set_read_timeout(Some(Duration::from_secs(20)))?;
+            let tables = std::env::temp_dir().join(&name);
+            std::fs::create_dir(&tables)?;
+            let mut species = vec![0u8; 8 + 136];
+            species[..4].copy_from_slice(b"EKT\0");
+            species[4] = 1;
+            std::fs::write(tables.join("DamageTbl.bin"), vec![0u8; 256 * 8])?;
+            std::fs::write(tables.join("TokugiDataTbl.bin"), vec![0u8; 256 * 40])?;
+            std::fs::write(tables.join("EnmyKindTbl.bin"), species)?;
+            Ok(Self {
+                socket,
+                name,
+                tables,
+            })
+        }
+
+        fn spawn(&self) -> TestResult<Child> {
+            Ok(server()
+                .args(["--bind", "127.0.0.1:0", "--admin-bind", "127.0.0.1:0"])
+                .args(["--db", ":memory:", "--data-dir"])
+                .arg(&self.tables)
+                .env("NOTIFY_SOCKET", format!("@{}", self.name))
+                .env("WATCHDOG_USEC", "100000")
+                .stdout(Stdio::piped())
+                .spawn()?)
+        }
+
+        fn state(&self) -> TestResult<String> {
+            let mut buffer = [0u8; 64];
+            let len = self.socket.recv(&mut buffer)?;
+            Ok(String::from_utf8(buffer[..len].to_vec())?)
+        }
+
+        fn follow(&self, process: &Child, log: &mut impl BufRead) -> TestResult {
+            let address = listening_address(log)?;
+            for expected in ["READY=1", "WATCHDOG=1", "WATCHDOG=1"] {
+                assert_eq!(self.state()?, expected);
+            }
+            let mut reader = TcpStream::connect(address)?;
+            let request = "GET /api/v1/openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            reader.write_all(request.repeat(100).as_bytes())?;
+            reader.read_exact(&mut [0u8; 1])?;
+            let id = process.id().to_string();
+            assert!(Command::new("kill").arg(id).status()?.success());
+            while self.state()? != "STOPPING=1" {}
+            for _ in 0..3 {
+                assert_eq!(self.state()?, "WATCHDOG=1");
+            }
+            drop(reader);
+            Ok(())
+        }
+    }
+
+    fn listening_address(log: &mut impl BufRead) -> TestResult<String> {
+        for line in log.lines() {
+            let entry: serde_json::Value = serde_json::from_str(&line?)?;
+            if let Some(address) = entry["fields"]["addr"].as_str() {
+                return Ok(address.to_owned());
+            }
+        }
+        Err("the server never listened".into())
+    }
+
+    impl Drop for Manager {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.tables) {
+                eprintln!("temporary tables left behind: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn states_follow_the_start_the_watchdog_and_a_slow_stop() -> TestResult {
+        let manager = Manager::new()?;
+        let mut process = manager.spawn()?;
+        let mut log = BufReader::new(process.stdout.take().ok_or("stdout")?);
+        let followed = manager.follow(&process, &mut log);
+        if followed.is_err() {
+            process.kill()?;
+        }
+        let status = process.wait()?;
+        followed?;
+        assert!(status.success());
+        Ok(())
+    }
 }
