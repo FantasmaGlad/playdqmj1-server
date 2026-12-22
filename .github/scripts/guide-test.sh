@@ -49,7 +49,7 @@ create_host_values() {
   openssl req -x509 -newkey ed25519 -nodes -days 2 -subj "/CN=Test origin pull CA" \
     -keyout "$WORK/pull-ca.key" -out "$certs/cloudflare-origin-pull-ca.pem" 2> /dev/null
   openssl req -x509 -newkey ed25519 -nodes -days 2 -subj "/CN=play.example.org" \
-    -addext "subjectAltName=DNS:play.example.org,DNS:example.org" -keyout "$certs/origin.key" -out "$certs/origin.pem" 2> /dev/null
+    -addext "subjectAltName=DNS:play.example.org" -keyout "$certs/origin.key" -out "$certs/origin.pem" 2> /dev/null
   openssl req -newkey ed25519 -nodes -subj "/CN=Test edge" -keyout "$WORK/edge.key" -out "$WORK/edge.csr" 2> /dev/null
   openssl x509 -req -days 2 -in "$WORK/edge.csr" -CA "$certs/cloudflare-origin-pull-ca.pem" \
     -CAkey "$WORK/pull-ca.key" -out "$WORK/edge.pem" 2> /dev/null
@@ -127,7 +127,6 @@ PERL
 site_tree() {
   echo "add_header Content-Security-Policy \"default-src 'self'\" always;" > headers.conf
   echo "<p>page</p>" > site/index.html
-  mkdir apex
 }
 
 publish_releases() {

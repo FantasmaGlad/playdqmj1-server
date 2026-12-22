@@ -9,7 +9,7 @@ previous=/srv/playdqmj1/releases/web/0.9.0
 work=$(mktemp -d)
 failures=0
 api_headers=("cross-origin-resource-policy: cross-origin" "x-content-type-options: nosniff" "referrer-policy: no-referrer"
-  "content-security-policy: default-src 'none'; frame-ancestors 'none'")
+  "content-security-policy: default-src 'none'; frame-ancestors 'none'" "x-robots-tag: noindex")
 trap 'nginx -s quit; rm -rf "$work"' EXIT
 
 compressed() {
@@ -19,18 +19,18 @@ compressed() {
 }
 
 create_site() {
-  local site="$current/site" apex="$current/apex" key=apex/.well-known/openpgpkey/hu
-  mkdir -p "$site/assets" "$site/status" "$previous/site/assets" "$current/$key" "$current/apex/.well-known"
+  local site="$current/site"
+  mkdir -p "$site/assets" "$site/status" "$site/fr/status" "$previous/site/assets"
   compressed "$site/index.html" "<p>current site</p>"
   compressed "$site/status/index.html" "<p>status page</p>"
+  compressed "$site/fr/index.html" "<p>page en français</p>"
+  compressed "$site/fr/status/index.html" "<p>état du serveur</p>"
+  compressed "$site/404.html" "<p>no such page</p>"
   compressed "$site/assets/engine-AAAA.wasm" "current engine"
   compressed "$site/manifest.webmanifest" "{}"
   compressed "$previous/site/assets/shell-BBBB.js" "previous shell"
   compressed "$previous/site/old.html" "previous page"
   echo "User-agent: *" > "$site/robots.txt"
-  compressed "$apex/index.html" "<p>domain page</p>"
-  compressed "$apex/security.asc" "key"
-  echo key > "$current/$key/abc"
   chmod -R a+rX /srv/playdqmj1
   ln -sfn "$previous" /srv/playdqmj1/previous/web
 }
@@ -120,7 +120,12 @@ check_missing_files() {
   request play.example.org /old.html
   expect "page of the previous version" "http/2 404 " "cache-control: no-store"
   request play.example.org /absent
-  expect "absent page" "http/2 404 " "cache-control: no-store" "!cloudflare-cdn-cache-control"
+  expect "absent page" "http/2 404 " "cache-control: no-store" "!cloudflare-cdn-cache-control" "content-security-policy: default-src 'self'"
+  expect_text "absent page, in the site" "no such page" "$work/body"
+  request play.example.org /absent -H "Accept-Encoding: br"
+  expect "absent page in Brotli" "http/2 404 " "content-encoding: br" "cache-control: no-store"
+  request play.example.org /404.html
+  expect "the page of an absent address has no address" "http/2 404 "
   for path in /healthz /readyz /metrics; do
     request play.example.org "$path"
     expect "administration probe $path" "http/2 404 " "cache-control: no-store"
@@ -144,13 +149,14 @@ check_proxy() {
   expect "interface, address header of a known proxy" "seen: client=203.0.113.7 upgrade= connection= host=play.example.org"
 }
 
-check_apex() {
-  request example.org / -H "Accept-Encoding: br"
-  expect "domain page" "http/2 200 " "content-encoding: br" "!access-control-allow-origin"
-  request www.example.org /security.asc
-  expect "public key" "http/2 200 " "content-type: application/pgp-keys" "cache-control: public, max-age=3600"
-  request example.org /.well-known/openpgpkey/hu/abc
-  expect "key directory" "http/2 200 " "access-control-allow-origin: \*" "cache-control: public, max-age=3600"
+check_languages() {
+  local path
+  for path in /fr/ /fr/status; do
+    request play.example.org "$path" -H "Accept-Encoding: br"
+    expect "page $path" "http/2 200 " "content-encoding: br" "content-type: text/html" "cache-control: public, max-age=0, must-revalidate"
+  done
+  request play.example.org /fr/status
+  expect_text "page of the language asked for" "état du serveur" "$work/body"
 }
 
 check_refusals() {
@@ -256,7 +262,7 @@ nginx
 check_encodings
 check_missing_files
 check_proxy
-check_apex
+check_languages
 check_refusals
 check_loopback
 check_addresses

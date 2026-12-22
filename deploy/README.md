@@ -42,7 +42,7 @@ The installed copies hold documentation values. Replace them:
 
 | File | Value | Meaning |
 | :--- | :--- | :--- |
-| `/etc/nginx/sites-available/playdqmj1.conf` | `play.example.org`, `example.org` | Names of the game and of the domain page |
+| `/etc/nginx/sites-available/playdqmj1.conf` | `play.example.org` | Name of the site |
 | `/etc/nftables.conf` | `LAN4`, `LAN6` | Local networks. SSH is accepted from `LAN4` only, and the host opens no connection to either |
 | `/etc/nftables.conf` | `DHCP4` | DHCP server, and the broadcast address |
 | `/etc/nftables.conf` | `RESOLVER4`, `RESOLVER6` | Name servers that `/etc/resolv.conf` lists, in each family. A name server of the local network that is absent from this list is unreachable, and with it every download |
