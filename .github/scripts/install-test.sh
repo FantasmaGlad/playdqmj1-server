@@ -2,85 +2,9 @@
 set -euo pipefail
 
 scripts=$(dirname "$(realpath "$0")")
-deploy=$(realpath "$scripts/../../deploy")
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-export WORK="$work" GNUPGHOME="$work/keys"
-export REAL_PATH="$PATH"
-failures=0
-output=
-status=0
 
-# shellcheck source-path=SCRIPTDIR source=fake-release.sh
-source "$scripts/fake-release.sh"
-
-run() {
-  status=0
-  output=$(PATH="$work/bin:$PATH" "$work/playdqmj1-install" "$@" 2>&1) || status=$?
-}
-
-report() {
-  if [ "$2" = yes ]; then
-    echo "OK $1"
-  else
-    echo "ERROR $1: status $status, $(active server), $(active web), output:"
-    echo "$output"
-    failures=$((failures + 1))
-  fi
-}
-
-active() {
-  local link result=$1
-  for link in current previous; do
-    result+=" $(basename "$(readlink "$work/root/$link/$1" || echo none)")"
-  done
-  echo "$result"
-}
-
-accepts() {
-  local name=$1 expected=$2 met=no
-  shift 2
-  run "$@"
-  [[ "$status" -ne 0 || "$(active server) $(active web)" != *"$expected"* ]] || met=yes
-  report "$name" "$met"
-}
-
-refuses() {
-  local name=$1 expected=$2 before met=no
-  shift 2
-  before="$(active server) $(active web)"
-  run "$@"
-  if [[ "$status" -ne 0 && "$output" == *"$expected"* && "$before" = "$(active server) $(active web)" ]] \
-    && [ -z "$(find "$work/root" -name '.staging.*')" ]; then
-    met=yes
-  fi
-  report "$name" "$met"
-}
-
-holds() {
-  local name=$1 met=no
-  shift
-  if "$@"; then
-    met=yes
-  fi
-  report "$name" "$met"
-}
-
-rows() {
-  sqlite3 "$work/var/playdqmj1.sqlite" "SELECT group_concat(version, ' ') FROM (SELECT version FROM $1 ORDER BY rowid)"
-}
-
-releases_are() {
-  [ "$(find "$work/root/releases/$1" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | paste -sd ' ')" = "$2" ]
-}
-
-running_is() {
-  [ "$(cat "$work/state/running")" = "$1" ]
-}
-
-says() {
-  [[ "$output" == *"$1"* ]] && grep -qF -- "$1" "$work/state/journal"
-}
+# shellcheck source-path=SCRIPTDIR source=install-bench.sh
+source "$scripts/install-bench.sh"
 
 check_first_installs() {
   refuses "a component without release" "playdqmj1-server has no published release" server
@@ -91,8 +15,7 @@ check_first_installs() {
   publish web 1.0.0
   accepts "first installation of the server" "server 1.0.0 none" server
   accepts "first installation of the site" "web 1.0.0 none" web
-  holds "installed files belong to nobody else and are not writable by others" \
-    test -z "$(find "$work/root/releases" -type f -perm /022)"
+  holds "nothing installed is writable by others" test -z "$(find "$work/root" ! -type l -perm /022)"
   accepts "the active version again" "server 1.0.0 none" server
   refuses "a rollback without previous version" "has no previous version" --rollback server
   publish server 1.1.0
@@ -130,7 +53,7 @@ check_proofs() {
   echo altered >> "$file"
   refuses "an altered archive" "does not match its checksum" server 2.0.0
   publish server 2.0.0
-  sed -i 's/^./0/; s/^0\(.\)/f\1/' "$work/remote/server/v2.0.0/SHA256SUMS"
+  sed -i -E 's/^(.)(.{63})/\2\1/' "$work/remote/server/v2.0.0/SHA256SUMS"
   refuses "altered checksums" "carries no valid signature" server 2.0.0
   sign server 2.0.0 "$release"
   refuses "checksums that do not match, signed" "does not match its checksum" server 2.0.0
@@ -143,6 +66,9 @@ check_proofs() {
   refuses "unsigned checksums" "SHA256SUMS.asc could not be downloaded" server 2.0.0
   check_keys
   publish server 2.0.0
+  echo altered >> "$file.sigstore.json"
+  refuses "an altered attestation" "$(basename "$file").sigstore.json does not match its checksum" server 2.0.0
+  publish server 2.0.0
   sed -i 's|refs/tags/v2.0.0|refs/tags/v1.2.0|' "$file.sigstore.json"
   (cd "$(dirname "$file")" && sha256sum -- playdqmj1-* > SHA256SUMS)
   sign server 2.0.0 "$release"
@@ -150,6 +76,9 @@ check_proofs() {
 }
 
 check_keys() {
+  local revoked expired
+  revoked=$(new_key revoked sign never)
+  expired=$(new_key expired sign 1d --faked-system-time 20200101T000000!)
   publish server 2.0.0
   sign server 2.0.0 "$other"
   refuses "a signature by another key" "signed by $other, not by the release key" server 2.0.0
@@ -189,6 +118,12 @@ check_archives() {
   refuses "a description of another target" "version.json describes playdqmj1-server for" server 2.0.0
   publish server 2.0.0 rm playdqmj1-server
   refuses "an archive without binary" "holds no executable" server 2.0.0
+  publish server 2.0.0 truncate -s 300M large
+  refuses "an archive that is too large once extracted" "bytes once extracted, more than the limit of 268435456" server 2.0.0
+  adapt "$work/playdqmj1-install" MAX_TREE_BYTES=1048576
+  publish server 2.0.0 touch file-{1..300}
+  refuses "an archive of too many files" "more than the limit of 1048576" server 2.0.0
+  adapt "$work/playdqmj1-install" MAX_TREE_BYTES=268435456
 }
 
 repack() {
@@ -204,9 +139,10 @@ repack() {
 check_failed_health() {
   local before
   before=$(rows log)
-  publish server 2.0.0
+  publish server 2.0.0 chmod 6755 playdqmj1-server
   touch "$work/behaviour/2.0.0/unhealthy"
   refuses "a version that is not ready" "2.0.0 was refused, 1.2.0 is active again" server 2.0.0
+  holds "no special permission is installed" test -z "$(find "$work/root" -perm /7000)"
   holds "the former binary runs again" running_is 1.2.0
   holds "the unchanged schema is written to the journal" says "schema 2 unchanged, the database is kept"
   holds "writes are kept when the schema is unchanged" test "$(rows log)" = "$before 2.0.0 1.2.0"
@@ -214,11 +150,18 @@ check_failed_health() {
   refuses "a version that does not start" "server 2.0.0 does not start" server 2.0.0
   before=$(rows log)
   echo 3 > "$work/behaviour/2.0.0/schema"
+  chown -R 65534:65534 "$work/var"
+  : > "$work/state/systemctl"
   refuses "a version that migrates then fails" "2.0.0 was refused, 1.2.0 is active again" server 2.0.0
-  holds "the restoration is written to the journal" says "schema went from 2 to 3, the database is restored from"
+  holds "the restoration is written to the journal" says "the refused database and its later writes are moved to $work/playdqmj1-refused-"
+  holds "the reason of the restoration is written to the journal" says "schema went from 2 to 3"
   holds "the schema is the former one" test "$(rows schema_meta)" = 2
   holds "the restored database is the copy made before the update" test "$(rows log)" = "$before 1.2.0"
-  holds "the migrated database is kept in a copy" migrated_copy_exists
+  holds "the restored database belongs to the service" \
+    test "$(stat -c '%u %g %a' "$work/var/playdqmj1.sqlite")" = "65534 65534 600"
+  holds "the migrated database and its later writes are kept" kept_database_holds "$before 2.0.0"
+  holds "the service is stopped before its database is replaced" \
+    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')" = "cat restart stop restart"
   rm "$work/behaviour/2.0.0/broken" "$work/behaviour/2.0.0/unhealthy"
   accepts "the same version once it is healthy" "server 2.0.0 1.2.0" server 2.0.0
   refuses "a rollback across a migration" "1.2.0 was refused, 2.0.0 is active again" --rollback server
@@ -228,26 +171,80 @@ check_failed_health() {
   publish web 1.3.0
   touch "$work/behaviour/1.3.0/unhealthy"
   refuses "a site that does not answer" "web 1.3.0 was refused, 1.0.0 is active again" web
+  rm "$work/behaviour/1.3.0/unhealthy"
+  touch "$work/behaviour/1.3.0/without-policy"
+  refuses "a site without its security headers" "does not serve $work/root/current/web/site/version.json with its security headers" web
 }
 
-migrated_copy_exists() {
-  local file
-  for file in "$work"/backups/*.zst; do
-    zstd --quiet --decompress --force "$file" -o "$work/seen.sqlite"
-    if [ "$(sqlite3 "$work/seen.sqlite" 'SELECT MAX(version) FROM schema_meta')" = 3 ]; then
-      return 0
-    fi
-  done
-  return 1
+kept_database_holds() {
+  [ "$(kept_databases | wc -l)" -eq 1 ] \
+    && [ "$(stat -c %a "$(dirname "$(kept_databases)")")" = 700 ] \
+    && [ "$(sqlite3 "$(kept_databases)" "SELECT group_concat(version, ' ') FROM (SELECT version FROM log ORDER BY rowid)")" = "$1" ]
 }
 
-wait_for() {
-  local attempt
-  for ((attempt = 0; attempt < 100; attempt++)); do
-    [ ! -e "$1" ] || return 0
-    sleep 0.1
-  done
-  return 1
+forget_kept_databases() {
+  find "$work" -maxdepth 1 -name 'playdqmj1-refused-*' -exec rm -r {} +
+}
+
+after_start() {
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$2" > "$work/behaviour/$1/after-start"
+  chmod +x "$work/behaviour/$1/after-start"
+}
+
+check_hostile_service() {
+  local before state="$work/var"
+  forget_kept_databases
+  before=$(rows log)
+  mkdir "$work/outside"
+  publish server 2.1.0
+  touch "$work/behaviour/2.1.0/broken"
+  # shellcheck disable=SC2016
+  after_start 2.1.0 'for name in .restored restored playdqmj1.sqlite playdqmj1.sqlite-wal playdqmj1.sqlite-shm playdqmj1.sqlite-journal; do
+    ln -sfn "$WORK/outside/$name" "$WORK/var/$name"
+  done'
+  refuses "a service that leaves links behind" "2.1.0 was refused, 2.0.0 is active again" server 2.1.0
+  holds "nothing is written through these links" test -z "$(find "$work/outside" -mindepth 1)"
+  holds "the database is a file again" test "$(stat -c '%F %u %a' "$state/playdqmj1.sqlite")" = "regular file 65534 600"
+  holds "the writes made before are all there" test "$(rows log)" = "$before 2.0.0"
+  # shellcheck disable=SC2016
+  after_start 2.1.0 'unlink "$WORK/var/playdqmj1.sqlite"; mkdir "$WORK/var/playdqmj1.sqlite"'
+  refuses "a service that replaces its database by a directory" "2.1.0 was refused, 2.0.0 is active again" server 2.1.0
+  holds "the writes made before are still all there" test "$(rows log)" = "$before 2.0.0 2.0.0"
+  chown -R root "$state"
+}
+
+check_unfinished_return() {
+  local before
+  forget_kept_databases
+  before="$(rows log)"
+  echo 4 > "$work/behaviour/2.1.0/schema"
+  after_start 2.1.0 ':'
+  touch "$work/state/no-stop"
+  run server 2.1.0
+  holds "a service that does not stop keeps its database" test "$status $(rows schema_meta) $(kept_databases)" = "1 2 3 4 "
+  holds "the reason is written to the journal" says "playdqmj1-server.service did not stop, the database is left as it is"
+  rm "$work/state/no-stop"
+  accepts "the next run finishes the return" "server 2.0.0 1.2.0 web 1.0.0" web 1.0.0
+  holds "the database of the former version is back" test "$(rows schema_meta) $(rows log)" = "2 3 $before 2.0.0"
+  forget_kept_databases
+  before="$(rows log)"
+  # shellcheck disable=SC2016
+  after_start 2.1.0 'mv "$WORK/backups" "$WORK/moved"'
+  run server 2.1.0
+  holds "a copy that is missing leaves the refused database in place" \
+    test "$status $(rows schema_meta) $(rows log) $(kept_databases)" = "1 2 3 4 $before 2.1.0 "
+  holds "the missing copy is named in the journal" says "could not be prepared, the database is left as it is"
+  mv "$work/moved" "$work/backups"
+  run --status
+  holds "the status names the unfinished return" \
+    test "$(sed -n 2p <<< "$output")" = "server: the activation of 2.1.0 is not finished: unless a run is in progress, the next one returns to 2.0.0 first"
+  after_start 2.1.0 ':'
+  accepts "a rollback finishes the return and goes no further" "server 2.0.0 1.2.0" --rollback server
+  holds "the copy is back once it is found" test "$(rows log)" = "$before 2.0.0"
+  holds "the refused writes are kept" kept_database_holds "$before 2.1.0"
+  echo "former=../.." > "$work/root/pending/server"
+  refuses "a file that does not describe an activation" "does not describe an activation" server
+  rm "$work/root/pending/server"
 }
 
 check_interruptions() {
@@ -291,23 +288,12 @@ check_interruptions() {
   accepts "the next run succeeds" "server 3.0.0 2.0.0" server
 }
 
-mkdir -m 0700 "$GNUPGHOME"
-mkdir -p "$work"/{root,var,backups,state,behaviour,remote}
-release=$(new_key release sign never)
-other=$(new_key other sign never)
-revoked=$(new_key revoked sign never)
-expired=$(new_key expired sign 1d --faked-system-time 20200101T000000!)
-gpg --batch --armor --export "$release" "$other" > "$work/remote/key.asc"
-create_commands
-cp "$deploy/playdqmj1-install" "$deploy/playdqmj1-backup" "$work/"
-adapt "$work/playdqmj1-install" RELEASE_FINGERPRINT="$release" ROOT="$work/root" DATABASE="$work/var/playdqmj1.sqlite" \
-  BACKUP="$work/playdqmj1-backup" LOCK="$work/lock" HEALTH_ATTEMPTS=2
-adapt "$work/playdqmj1-backup" DATABASE="$work/var/playdqmj1.sqlite" DIRECTORY="$work/backups" READERS="$(id -gn)"
-
 check_first_installs
 check_arguments
 check_proofs
 check_archives
 check_failed_health
+check_hostile_service
+check_unfinished_return
 check_interruptions
 [ "$failures" -eq 0 ]

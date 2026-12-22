@@ -9,22 +9,28 @@ readonly ISSUER=https://token.actions.githubusercontent.com
 readonly ROOT=/srv/playdqmj1
 readonly DATABASE=/var/lib/playdqmj1/playdqmj1.sqlite
 readonly BACKUP=/usr/local/sbin/playdqmj1-backup
-readonly LOCK=/run/lock/playdqmj1-install.lock
+readonly PENDING=/srv/playdqmj1/pending
+readonly LOCK=/run/playdqmj1-install.lock
 readonly SERVICE=playdqmj1-server.service
 readonly ADMIN=http://127.0.0.1:9090
 readonly SITE=http://127.0.0.1:8088
 readonly TOOLS=(curl gpg cosign sha256sum tar zstd sqlite3 flock logger systemctl)
 readonly MAX_PROOF_BYTES=1048576
 readonly MAX_ARCHIVE_BYTES=134217728
+readonly MAX_TREE_BYTES=268435456
+readonly BLOCK_BYTES=4096
 readonly HEALTH_ATTEMPTS=20
 
 component=
 staging=
 activating=no
+recovered=
+refused=
 former=
 former_previous=
 schema=
 copy=
+moving=
 
 usage() {
   cat <<'USAGE'
@@ -35,17 +41,18 @@ Usage: playdqmj1-install server|web [version]
 Installs the latest published release, or the given version, of a component.
 --rollback returns to the version that was active before.
 --status prints the active and the previous version of each component.
+An activation that was interrupted is undone first, whatever the command.
 USAGE
 }
 
 say() {
-  echo "$1"
-  logger --tag playdqmj1-install --priority daemon.info -- "$1"
+  echo "$1" || :
+  logger --tag playdqmj1-install --priority daemon.info -- "$1" || :
 }
 
 complain() {
-  echo "ERROR: $1" >&2
-  logger --tag playdqmj1-install --priority daemon.err -- "$1"
+  echo "ERROR: $1" >&2 || :
+  logger --tag playdqmj1-install --priority daemon.err -- "$1" || :
 }
 
 fail() {
@@ -172,6 +179,14 @@ check_members() {
   done <<< "$names"
 }
 
+check_size() {
+  local size
+  size=$(tar --list --verbose --numeric-owner --absolute-names --file "$1" \
+    | awk -v block="$BLOCK_BYTES" '{total += $3 + block} END {printf "%.0f", total}') || fail "$1 is not a readable archive"
+  [ "$size" -le "$MAX_TREE_BYTES" ] \
+    || fail "$(basename "$1") takes $size bytes once extracted, more than the limit of $MAX_TREE_BYTES: nothing was extracted"
+}
+
 read_field() {
   sqlite3 -readonly :memory: "SELECT json_extract(readfile('$1/version.json'), '\$.$2')"
 }
@@ -205,6 +220,7 @@ fetch_release() {
   check_sum "$archive"
   check_attestation "$archive" "$version"
   check_members "$staging/$archive"
+  check_size "$staging/$archive"
   mkdir "$staging/tree"
   tar --extract --no-same-owner --no-same-permissions --file "$staging/$archive" --directory "$staging/tree"
   chmod --recursive u=rwX,go=rX,ug-s,-t "$staging/tree"
@@ -238,43 +254,137 @@ schema_version() {
   fi
 }
 
+state_directory() {
+  realpath "$(dirname "$DATABASE")"
+}
+
 save_database() {
-  schema=
-  copy=
+  local directory
   if [ -f "$DATABASE" ]; then
+    directory=$(state_directory) || fail "the directory of $DATABASE is unreadable, $component is left as it is"
+    [ "$(stat --format=%d "$directory")" = "$(stat --format=%d "$directory/..")" ] \
+      || fail "$directory is a file system of its own: the database could not be put back after a refused migration, $component is left as it is"
     copy=$("$BACKUP") || fail "the database could not be saved, $component is left as it is"
     schema=$(schema_version) || fail "the schema of $DATABASE is unreadable, $component is left as it is"
     say "database saved in $copy, schema $schema"
   fi
 }
 
-restore_database() {
-  local now migrated
+write_marker() {
+  local marker="$PENDING/$component"
+  printf '%s=%s\n' refused "$refused" former "$former" former_previous "$former_previous" \
+    schema "$schema" copy "$copy" moving "$moving" > "$marker.new" \
+    && sync "$marker.new" \
+    && mv --no-target-directory "$marker.new" "$marker" \
+    && sync "$PENDING"
+}
+
+clear_marker() {
+  sync "$ROOT/current" "$ROOT/previous" \
+    && rm -f "${PENDING:?}/${component:?}" "${PENDING:?}/${component:?}.new" \
+    && sync "$PENDING"
+}
+
+read_marker() {
+  local name value path='^(/[A-Za-z0-9._/-]+)?$'
+  while IFS='=' read -r name value; do
+    case "$name" in
+      refused | former | former_previous | schema | copy | moving) printf -v "$name" '%s' "$value" ;;
+      *) return 1 ;;
+    esac
+  done < "$PENDING/$component"
+  is_version "$refused" || return 1
+  [ -z "$former" ] || is_version "$former" || return 1
+  [ -z "$former_previous" ] || is_version "$former_previous" || return 1
+  [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path ]]
+}
+
+return_database() {
+  local directory now
+  if ! systemctl stop "$SERVICE"; then
+    complain "$SERVICE did not stop, the database is left as it is"
+    return 1
+  fi
   [ -n "$copy" ] || return 0
-  if ! now=$(schema_version); then
-    complain "the schema of $DATABASE is unreadable, it is left as it is: the copy is $copy"
-  elif [ "$now" = "$schema" ]; then
+  if ! directory=$(state_directory); then
+    complain "the directory of $DATABASE is unreadable"
+    return 1
+  fi
+  if half_moved "$directory/$(basename "$DATABASE")"; then
+    swap_database "$directory/$(basename "$DATABASE")" "$moving"
+    return
+  fi
+  now=$(schema_version) || now=unreadable
+  if [ "$now" = "$schema" ]; then
     say "schema $schema unchanged, the database is kept"
   else
-    migrated=$("$BACKUP") || complain "the migrated database could not be saved"
-    if put_back_copy; then
-      say "schema went from $schema to $now, the database is restored from $copy; later writes are only in ${migrated:-no copy}"
-    else
-      complain "schema went from $schema to $now and $copy could not be restored"
-    fi
+    say "schema went from $schema to $now"
+    put_back_copy "$directory"
   fi
 }
 
+half_moved() {
+  local file=$1 suffix
+  [ -n "$moving" ] && [ -f "$moving/restored" ] || return 1
+  for suffix in -journal -wal -shm ''; do
+    if [ -e "$file$suffix" ] && [ -e "$moving/$(basename "$file")$suffix" ]; then
+      return 1
+    fi
+  done
+}
+
 put_back_copy() {
-  local file restored
-  file=$(realpath "$DATABASE") || return 1
-  restored="$(dirname "$file")/.restored"
-  zstd --quiet --decompress --force "$copy" -o "$restored" \
-    && chown --reference="$file" "$restored" \
-    && chmod --reference="$file" "$restored" \
-    && sync "$restored" \
-    && rm -f "$file-wal" "$file-shm" \
-    && mv --no-target-directory "$restored" "$file"
+  local directory=$1 parent prepared kept
+  parent=$(dirname "$directory") || return 1
+  if ! rm -rf "${parent:?}"/.playdqmj1-restore.* \
+    || ! prepared=$(mktemp -d "$parent/.playdqmj1-restore.XXXXXX") \
+    || ! prepare_copy "$directory" "$prepared/restored"; then
+    rm -rf "${parent:?}"/.playdqmj1-restore.*
+    complain "$copy could not be prepared, the database is left as it is"
+    return 1
+  fi
+  kept="$parent/playdqmj1-refused-$(date --utc +%Y%m%dT%H%M%S.%3NZ)"
+  if ! mv --no-target-directory "$prepared" "$kept"; then
+    complain "$kept could not be created, the database is left as it is"
+    return 1
+  fi
+  swap_database "$directory/$(basename "$DATABASE")" "$kept"
+}
+
+prepare_copy() {
+  local directory=$1 restored=$2 seen
+  zstd --quiet --decompress "$copy" -o "$restored" || return 1
+  seen=$(sqlite3 -readonly "file:$restored?immutable=1" 'PRAGMA integrity_check') || return 1
+  [ "$seen" = ok ] || return 1
+  chown --reference="$directory" "$restored" && chmod 0600 "$restored" && sync "$restored"
+}
+
+swap_database() {
+  local file=$1 kept=$2
+  say "the refused database and its later writes are moved to $kept"
+  moving=$kept
+  if ! write_marker || ! point "$ROOT/current/$component" '' || ! sync "$ROOT/current"; then
+    complain "the move could not be prepared, the database is left as it is"
+    return 1
+  fi
+  if ! move_database "$file" "$kept"; then
+    complain "$copy could not be put in place of $file, the refused database is there or in $kept"
+    return 1
+  fi
+  say "the database is restored from $copy"
+  moving=
+  write_marker
+}
+
+move_database() {
+  local file=$1 kept=$2 suffix
+  for suffix in -journal -wal -shm ''; do
+    if [ -e "$file$suffix" ] || [ -L "$file$suffix" ]; then
+      mv --no-target-directory "$file$suffix" "$kept/$(basename "$file")$suffix" || return 1
+    fi
+  done
+  mv --no-target-directory "$kept/restored" "$file" \
+    && sync "$kept" "$(dirname "$file")" "$(dirname "$kept")"
 }
 
 server_healthy() {
@@ -322,39 +432,64 @@ start() {
 }
 
 revert() {
-  local refused
-  refused=$(version_at "$ROOT/current/$component")
   activating=no
-  if [ "$component" = server ]; then
-    if systemctl stop "$SERVICE"; then
-      restore_database
-    else
-      complain "$SERVICE did not stop, the database is left as it is"
-    fi
+  if [ "$component" = server ] && ! return_database; then
+    complain "$component $refused was refused and the return to ${former:-no version} is not finished: correct the cause, then run playdqmj1-install again"
+    return 1
   fi
-  point "$ROOT/current/$component" "$former"
-  point "$ROOT/previous/$component" "$former_previous"
+  if ! point "$ROOT/current/$component" "$former" || ! point "$ROOT/previous/$component" "$former_previous"; then
+    complain "$component $refused was refused and the links of $ROOT could not be changed: correct the cause, then run playdqmj1-install again"
+    return 1
+  fi
+  answer_again
+}
+
+answer_again() {
+  local answers=no
+  if [ -n "$former" ] && start && healthy; then
+    answers=yes
+  fi
+  if ! clear_marker; then
+    complain "$PENDING/$component could not be removed: the next run returns to ${former:-no version} again"
+    return 1
+  fi
   if [ -z "$former" ]; then
     complain "$component $refused was refused, no version is active"
-  elif start && healthy; then
+  elif [ "$answers" = yes ]; then
     complain "$component $refused was refused, $former is active again"
   else
     complain "$component $refused was refused and $former does not answer: act by hand, see journalctl --unit $SERVICE"
+    return 1
   fi
 }
 
 finish() {
   local status=$?
+  trap '' INT TERM HUP PIPE
   trap - EXIT
-  trap '' INT TERM HUP
   if [ "$activating" = yes ]; then
     status=1
-    revert
+    revert || :
   fi
   if [ -n "$staging" ]; then
-    rm -rf "$staging"
+    rm -rf "${staging:?}"
   fi
   exit "$status"
+}
+
+recover() {
+  local requested=$component
+  trap '' INT TERM HUP PIPE
+  for component in server web; do
+    if [ -e "$PENDING/$component" ]; then
+      read_marker || fail "$PENDING/$component does not describe an activation: compare --status with the running version, then remove this file"
+      say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
+      revert || exit 1
+      recovered+=" $component"
+    fi
+  done
+  component=$requested
+  trap 'exit 1' INT TERM HUP PIPE
 }
 
 remove_old_releases() {
@@ -370,22 +505,31 @@ remove_old_releases() {
 }
 
 activate() {
-  local version=$1
+  trap '' HUP PIPE
+  refused=$1
+  schema=
+  copy=
+  moving=
   former=$(version_at "$ROOT/current/$component")
   former_previous=$(version_at "$ROOT/previous/$component")
   if [ "$component" = server ]; then
     save_database
   fi
   activating=yes
+  if ! write_marker; then
+    activating=no
+    fail "$PENDING/$component could not be written, $component is left as it is"
+  fi
   if [ -n "$former" ]; then
     point "$ROOT/previous/$component" "$former"
   fi
-  point "$ROOT/current/$component" "$version"
-  start || fail "$component $version does not start"
-  healthy || fail "$component $version does not answer as expected"
+  point "$ROOT/current/$component" "$refused"
+  start || fail "$component $refused does not start"
+  healthy || fail "$component $refused does not answer as expected"
+  clear_marker || fail "$PENDING/$component could not be removed"
   activating=no
   remove_old_releases
-  say "$component $version is active, previous version: ${former:-none}"
+  say "$component $refused is active, previous version: ${former:-none}"
 }
 
 install_component() {
@@ -411,6 +555,10 @@ install_component() {
 
 roll_back() {
   local previous current
+  if [[ " $recovered " == *" $component "* ]]; then
+    say "the interrupted activation of $component is undone, nothing else is rolled back"
+    return
+  fi
   previous=$(version_at "$ROOT/previous/$component")
   current=$(version_at "$ROOT/current/$component")
   if [ -z "$previous" ] || [ "$previous" = "$current" ] || [ ! -d "$ROOT/releases/$component/$previous" ]; then
@@ -425,6 +573,10 @@ print_status() {
     current=$(version_at "$ROOT/current/$component")
     previous=$(version_at "$ROOT/previous/$component")
     echo "$component: active ${current:-none}, previous ${previous:-none}"
+    if [ -e "$PENDING/$component" ]; then
+      read_marker || fail "$PENDING/$component does not describe an activation"
+      echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first"
+    fi
   done
 }
 
@@ -433,10 +585,10 @@ prepare() {
   take_lock
   require_service
   umask 022
-  mkdir -p "$ROOT/releases/$component" "$ROOT/current" "$ROOT/previous"
-  rm -rf "$ROOT/releases/$component"/.staging.*
+  mkdir -p "$ROOT/releases/$component" "$ROOT/current" "$ROOT/previous" "$PENDING"
+  rm -rf "${ROOT:?}/releases/${component:?}"/.staging.* "${PENDING:?}"/*.new
   trap finish EXIT
-  trap 'exit 1' INT TERM HUP
+  recover
 }
 
 main() {

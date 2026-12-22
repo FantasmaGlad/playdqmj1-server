@@ -26,7 +26,7 @@ create_commands() {
   cat > "$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-file=/dev/stdout format= headers= url=
+file=/dev/stdout format= headers= url= given=" $* "
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output) file=$2 && shift ;;
@@ -37,6 +37,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [[ "$url" == https:* ]]; then
+  [[ "$given" == *" --proto =https "* ]]
+  [[ "$given" == *" --head "* || "$given" == *" --proto-redir =https "*" --max-filesize "* ]]
+fi
 running=$(cat "$WORK/state/running" 2> /dev/null || true)
 answers() { [ -n "$running" ] && [ ! -e "$WORK/behaviour/$running/unhealthy" ]; }
 case "$url" in
@@ -66,8 +70,11 @@ case "$url" in
     ;;
   */version.json) cat "$WORK/root/current/web/site/version.json" ;;
   *:8088/)
-    [ ! -e "$WORK/behaviour/$(basename "$(readlink "$WORK/root/current/web")")/unhealthy" ] || exit 22
-    printf 'HTTP/1.1 200 OK\r\nContent-Security-Policy: none\r\n' > "${headers/#-//dev/stdout}"
+    behaviour="$WORK/behaviour/$(basename "$(readlink "$WORK/root/current/web")")"
+    [ ! -e "$behaviour/unhealthy" ] || exit 22
+    policy='Content-Security-Policy: none\r\n'
+    [ ! -e "$behaviour/without-policy" ] || policy=
+    printf "HTTP/1.1 200 OK\r\n$policy" > "${headers/#-//dev/stdout}"
     ;;
 esac
 STUB
@@ -75,6 +82,7 @@ STUB
 #!/usr/bin/env bash
 set -euo pipefail
 [ "$2" != --help ] || { echo "  --new-bundle-format  expect a bundle" && exit; }
+[ "$1" = verify-blob-attestation ]
 [[ " $* " == *" --new-bundle-format "* && " $* " == *" --type https://slsa.dev/provenance/v1 "* ]]
 while [ "$#" -gt 1 ]; do
   case "$1" in
@@ -84,6 +92,7 @@ while [ "$#" -gt 1 ]; do
   esac
   shift
 done
+[ ! -e "$(dirname "$1")/tree" ] || { echo "Error: the archive is already extracted" >&2 && exit 1; }
 expected="$identity $issuer $(sha256sum "$1" | cut -d ' ' -f 1)"
 [ "$(cat "$bundle")" = "$expected" ] || { echo "Error: none of the expected identities matched" >&2 && exit 1; }
 STUB
@@ -93,15 +102,23 @@ set -euo pipefail
 echo "$*" >> "$WORK/state/systemctl"
 database="$WORK/var/playdqmj1.sqlite"
 case "$1" in
-  stop) rm -f "$WORK/state/running" ;;
+  stop)
+    [ ! -e "$WORK/state/no-stop" ] || exit 1
+    rm -f "$WORK/state/running"
+    ;;
   restart)
     rm -f "$WORK/state/running"
+    [ -x "$WORK/root/current/server/playdqmj1-server" ] || exit 1
     version=$(basename "$(readlink "$WORK/root/current/server")")
     behaviour="$WORK/behaviour/$version"
     schema=$(cat "$behaviour/schema" 2> /dev/null || echo 2)
     PATH=$REAL_PATH sqlite3 "$database" "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS schema_meta(version INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS log(version TEXT)" > /dev/null
     [ "$(sqlite3 "$database" 'SELECT COALESCE(MAX(version), 0) FROM schema_meta')" -le "$schema" ] || exit 1
-    sqlite3 "$database" "INSERT OR IGNORE INTO schema_meta VALUES($schema); INSERT INTO log VALUES('$version')"
+    identifier=$(wc -l < "$WORK/state/systemctl")
+    sqlite3 -cmd '.dbconfig no_ckpt_on_close on' "$database" "INSERT OR IGNORE INTO schema_meta VALUES($schema);
+      CREATE TABLE IF NOT EXISTS writes(id INTEGER); INSERT INTO log VALUES('$version'); INSERT INTO writes VALUES($identifier)" > /dev/null
+    echo "$identifier" >> "$WORK/state/writes"
+    [ ! -x "$behaviour/after-start" ] || "$behaviour/after-start"
     [ ! -e "$behaviour/broken" ] || exit 1
     sed -n 's/.*"revision": *"\([0-9a-f]*\)".*/\1/p' "$WORK/root/current/server/version.json" > "$WORK/state/revision"
     echo "$version" > "$WORK/state/running"
@@ -109,7 +126,7 @@ case "$1" in
 esac
 STUB
   # shellcheck disable=SC2016
-  printf '#!/bin/sh\necho "$*" >> "$WORK/state/journal"\n' > "$work/bin/logger"
+  printf '#!/bin/sh\n[ ! -e "$WORK/state/no-logger" ] || exit 1\necho "$*" >> "$WORK/state/journal"\n' > "$work/bin/logger"
   printf '#!/bin/sh\necho 0\n' > "$work/bin/id"
   # shellcheck disable=SC2016
   printf '#!/bin/sh\n[ ! -e "$WORK/root/current/web/refused-by-nginx" ]\n' > "$work/bin/nginx"
