@@ -106,6 +106,7 @@ set -euo pipefail
 echo "$*" >> "$WORK/state/systemctl"
 database="$WORK/var/playdqmj1.sqlite"
 case "$1" in
+  is-enabled) [ ! -e "$WORK/state/not-enabled" ] ;;
   show) [ -e "$WORK/state/running" ] && echo active || echo inactive ;;
   stop)
     [ ! -e "$WORK/state/no-stop" ] || exit 1

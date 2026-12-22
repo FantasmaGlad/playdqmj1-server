@@ -49,6 +49,10 @@ check_arguments() {
   adapt "$work/playdqmj1-install" TOOLS="(curl absent-a gpg absent-b)"
   refuses "missing commands" "missing commands, install them first: absent-a absent-b" server
   mv "$work/complete" "$work/playdqmj1-install"
+  touch "$work/state/not-enabled"
+  refuses "an update while the return at start is not enabled" "run systemctl enable playdqmj1-resume.service" server 1.2.0
+  refuses "a rollback while the return at start is not enabled" "run systemctl enable playdqmj1-resume.service" --rollback web
+  rm "$work/state/not-enabled"
 }
 
 check_proofs() {
@@ -184,7 +188,7 @@ check_failed_health() {
     test "$(stat -c '%u %g %a' "$work/var/playdqmj1.sqlite")" = "65534 65534 600"
   holds "the migrated database and its later writes are kept" kept_database_holds "$before 2.0.0"
   holds "the service is stopped before its database is replaced" \
-    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')" = "cat reset-failed restart stop reset-failed restart"
+    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')" = "cat is-enabled reset-failed restart stop reset-failed restart"
   rm "$work/behaviour/2.0.0/broken" "$work/behaviour/2.0.0/unhealthy"
   accepts "the same version once it is healthy" "server 2.0.0 1.2.0" server 2.0.0
   refuses "a rollback across a migration" "1.2.0 was refused, 2.0.0 is active again" --rollback server

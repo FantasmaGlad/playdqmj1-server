@@ -12,6 +12,7 @@ readonly BACKUP=/usr/local/sbin/playdqmj1-backup
 readonly PENDING=/srv/playdqmj1/pending
 readonly LOCK=/run/playdqmj1-install.lock
 readonly SERVICE=playdqmj1-server.service
+readonly RESUME_SERVICE=playdqmj1-resume.service
 readonly ADMIN=http://127.0.0.1:9090
 readonly SITE=http://127.0.0.1:8088
 readonly TOOLS=(curl gpg cosign sha256sum tar zstd sqlite3 flock logger systemctl)
@@ -87,6 +88,10 @@ require_service() {
   if [ "$component" = server ]; then
     systemctl cat "$SERVICE" > /dev/null 2>&1 || fail "$SERVICE is not installed: install the unit files first"
     [ -x "$BACKUP" ] || fail "$BACKUP is not installed"
+  fi
+  if [ "$action" != accept ]; then
+    systemctl is-enabled --quiet "$RESUME_SERVICE" \
+      || fail "$RESUME_SERVICE is not enabled, a power cut would leave the refused version active: run systemctl enable $RESUME_SERVICE"
   fi
 }
 

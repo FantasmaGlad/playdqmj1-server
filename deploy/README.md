@@ -35,13 +35,14 @@ ln -sfn ../sites-available/playdqmj1.conf /etc/nginx/sites-enabled/
 rm -f /etc/nginx/sites-enabled/default
 systemd-sysusers playdqmj1.conf
 systemd-tmpfiles --create playdqmj1.conf
+systemctl enable playdqmj1-resume.service
 find /var/log/nginx -regextype posix-extended \
   -regex '.*\.log\.(1[3-9]|[2-9][0-9])(\.gz)?' -delete
 ```
 
 The last command removes the logs that the rotation of the Debian package keeps longer than this one, which never reaches them again.
 
-`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run these commands again from the new release, set the values below again, then run `systemctl daemon-reload` and restart the units whose file changed.
+`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run all these commands again from the new release, set the values below again, then run `systemctl daemon-reload` and restart the units whose file changed. An installation is refused while `playdqmj1-resume.service` is not enabled.
 
 ## Values of the host
 
@@ -88,7 +89,7 @@ systemctl daemon-reload
 systemctl restart systemd-journald.service
 playdqmj1-install server
 playdqmj1-install web
-systemctl enable playdqmj1-resume.service playdqmj1-server.service
+systemctl enable playdqmj1-server.service
 systemctl start playdqmj1-backup.service playdqmj1-cloudflare.service
 systemctl enable --now playdqmj1-backup.timer playdqmj1-cloudflare.timer
 ```
