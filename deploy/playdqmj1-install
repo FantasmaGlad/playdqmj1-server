@@ -38,6 +38,7 @@ schema=
 copy=
 moving=
 blocked=
+began=
 prepared=
 
 usage() {
@@ -291,7 +292,7 @@ save_database() {
 write_marker() {
   local marker="$PENDING/$component"
   printf '%s=%s\n' refused "$refused" former "$former" former_previous "$former_previous" \
-    schema "$schema" copy "$copy" moving "$moving" blocked "$blocked" > "$marker.new" \
+    schema "$schema" copy "$copy" moving "$moving" blocked "$blocked" began "$began" > "$marker.new" \
     && sync "$marker.new" \
     && mv --no-target-directory "$marker.new" "$marker" \
     && sync "$PENDING"
@@ -304,17 +305,17 @@ clear_marker() {
 
 read_marker() {
   local name value path='^(/[A-Za-z0-9._/-]+)?$'
-  refused='' former='' former_previous='' schema='' copy='' moving='' blocked=''
+  refused='' former='' former_previous='' schema='' copy='' moving='' blocked='' began=''
   while IFS='=' read -r name value; do
     case "$name" in
-      refused | former | former_previous | schema | copy | moving | blocked) printf -v "$name" '%s' "$value" ;;
+      refused | former | former_previous | schema | copy | moving | blocked | began) printf -v "$name" '%s' "$value" ;;
       *) return 1 ;;
     esac
   done < "$PENDING/$component"
   is_version "$refused" || return 1
   [ -z "$former" ] || is_version "$former" || return 1
   [ -z "$former_previous" ] || is_version "$former_previous" || return 1
-  [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ ]]
+  [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]]
 }
 
 return_database() {
@@ -329,6 +330,7 @@ return_database() {
     if half_moved "$file"; then
       stop_server && swap_database "$file" "$moving"
     else
+      moving=
       return_whole_database "$file"
     fi
   fi
@@ -367,8 +369,8 @@ schema_is_former() {
 
 can_put_back() {
   local file=$1
-  if [ "$recovering" = yes ] && ! chosen && written_since "$file"; then
-    complain "$component $refused has written to its database for more than $LONGEST_ACTIVATION seconds: a return would take these writes away"
+  if [ "$recovering" = yes ] && ! chosen && ! written_during_activation "$file"; then
+    complain "$component $refused may have written to its database after its activation, or the clock has changed: a return would take these writes away"
     return 1
   fi
   prepare_copy "$file"
@@ -378,14 +380,13 @@ chosen() {
   [ "$action" = rollback ] && [ "$component" = "$requested" ]
 }
 
-written_since() {
-  local file=$1 began suffix written
-  began=$(stat --format=%Y "$PENDING/$component") || return 1
+written_during_activation() {
+  local file=$1 suffix written last=0
   for suffix in -wal ''; do
     written=$(stat --format=%Y "$file$suffix" 2> /dev/null) || continue
-    [ "$((written - began))" -le "$LONGEST_ACTIVATION" ] || return 0
+    [ "$written" -le "$last" ] || last=$written
   done
-  return 1
+  [ "$began" -le "$last" ] && [ "$last" -le "$((began + LONGEST_ACTIVATION))" ] && [ "$last" -le "$(date +%s)" ]
 }
 
 keep_refused() {
@@ -464,11 +465,13 @@ swap_database() {
 }
 
 begin_move() {
-  local former_moving=$moving
+  local former_moving=$moving former_blocked=$blocked
   moving=$1
+  blocked=
   if ! write_marker || ! point "$ROOT/current/$component" ''; then
     moving=$former_moving
-    write_marker || :
+    blocked=$former_blocked
+    write_marker || complain "$PENDING/$component could not be written"
     return 1
   fi
 }
@@ -595,7 +598,6 @@ recover() {
       if [ "$blocked" = yes ] && ! chosen; then
         fail "the activation of $component $refused waits for a choice: playdqmj1-install --accept $component keeps it, playdqmj1-install --rollback $component returns to ${former:-no version}"
       fi
-      blocked=
       say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
       revert || exit 1
       recovered+=" $component"
@@ -668,6 +670,7 @@ activate() {
   if [ "$component" = server ]; then
     save_database
   fi
+  began=$(date +%s)
   activating=yes
   if ! write_marker; then
     activating=no

@@ -125,7 +125,7 @@ After a power cut, `playdqmj1-resume.service` returns to the former version befo
 The return waits for a choice, and the version that was being installed keeps running on its own database, in two cases:
 
 1. The refused version changed the schema, and the copy made before it is missing or damaged.
-2. The refused version changed the schema, and wrote to its database more than ten minutes after its activation began. An activation ends sooner than that, so these are writes of players.
+2. The refused version changed the schema, and the dates of its database do not show that every write was made in the ten minutes after its activation began. An activation ends sooner than that, so later writes are those of players. A clock that went back gives the same doubt.
 
 `--status` names this state. To keep the version that runs:
 

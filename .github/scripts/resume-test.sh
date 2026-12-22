@@ -6,13 +6,18 @@ scripts=$(dirname "$(realpath "$0")")
 # shellcheck source-path=SCRIPTDIR source=install-bench.sh
 source "$scripts/install-bench.sh"
 
-create_failing_move() {
+create_failing_commands() {
   cat > "$work/bin/mv" <<'STUB'
 #!/usr/bin/env bash
 [ ! -e "$WORK/state/no-move" ] || [[ "$*" != *$(cat "$WORK/state/no-move")* ]] || exit 1
 PATH=$REAL_PATH exec mv "$@"
 STUB
-  chmod +x "$work/bin/mv"
+  cat > "$work/bin/rm" <<'STUB'
+#!/usr/bin/env bash
+[ ! -e "$WORK/state/no-remove" ] || [[ "$*" != *$(cat "$WORK/state/no-remove")* ]] || exit 1
+PATH=$REAL_PATH exec rm "$@"
+STUB
+  chmod +x "$work/bin/mv" "$work/bin/rm"
 }
 
 save_world() {
@@ -74,8 +79,17 @@ pending_is() {
   [ "$(find "$work/root/pending" -type f -printf '%f ')" = "$1" ]
 }
 
+seconds_ago() {
+  echo "$(($(date +%s) - $1))"
+}
+
 age_marker() {
-  touch --date="@$(($(date +%s) - $1))" "$work/root/pending/server"
+  sed -i "s/^began=.*/began=$(seconds_ago "$1")/" "$work/root/pending/server"
+}
+
+date_writes() {
+  touch --date="@$(seconds_ago "$1")" "$work/var/playdqmj1.sqlite-wal"
+  touch --date="@$(seconds_ago "$2")" "$work/var/playdqmj1.sqlite"
 }
 
 check_power_cut() {
@@ -159,6 +173,80 @@ check_later_writes() {
     test "$(sqlite3 "$(kept_databases)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
 }
 
+check_dates() {
+  local name marker log main
+  while IFS='|' read -r name marker log main; do
+    restore_world
+    cut_during_health_check server 2.0.0
+    age_marker "$marker"
+    date_writes "$log" "$main"
+    power_off
+    run --resume
+    holds "$name leaves the choice" test "$status $(active server) $(sed -n 's/^blocked=//p' "$work/root/pending/server")" = "0 server 2.0.0 1.0.0 yes"
+  done <<'DATES'
+an activation dated in the future|-7200|0|0
+writes dated before the activation|5|100|100
+writes dated in the future|10|-300|-300
+a late write of the journal alone|700|0|690
+a late write of the database alone|700|690|0
+DATES
+  restore_world
+  cut_during_health_check server 2.0.0
+  age_marker 700
+  date_writes 690 695
+  power_on
+  holds "writes of the activation alone are undone, however old" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+}
+
+wait_for_a_choice() {
+  restore_world
+  cut_during_health_check server 2.0.0
+  play
+  age_marker 700
+  power_on
+}
+
+check_choice() {
+  local marker
+  wait_for_a_choice
+  marker=$(cat "$work/root/pending/server")
+  refuses "a rollback of the site decides nothing for the server" "waits for a choice" --rollback web
+  echo /current/server > "$work/state/no-remove"
+  run --rollback server
+  holds "a rollback that cannot begin leaves the activation as it was" test "$status $(cat "$work/root/pending/server")" = "1 $marker"
+  holds "the refused version runs again after it" test "$(cat "$work/state/running")" = 2.0.0
+  rm "$work/state/no-remove"
+  power_on
+  holds "the next start still waits for the choice" test "$(active server) $(rows log | grep -c player)" = "server 2.0.0 1.0.0 1"
+  mkdir "$work/.playdqmj1-restore.left" "$work/root/releases/server/0.9.0"
+  accepts "the version is kept after a rollback that failed" "server 2.0.0 1.0.0" --accept server
+  holds "a version that is kept leaves no prepared copy" test ! -e "$work/.playdqmj1-restore.left"
+  holds "a version that is kept removes the older releases" releases_are server "1.0.0 2.0.0"
+  restore_world
+  cut_during_health_check server 2.0.0
+  age_marker 700
+  play
+  run --rollback web
+  holds "a rollback of the site takes no late write of the server away" test "$status $(active server) $(rows log)" = "1 server 2.0.0 1.0.0 1.0.0 2.0.0 player"
+}
+
+check_two_databases() {
+  local kept="$work/playdqmj1-refused-before"
+  restore_world
+  cut_during_health_check server 2.0.0
+  mkdir "$kept"
+  zstd --quiet --decompress "$(find "$work/backups" -type f)" -o "$kept/restored"
+  sqlite3 "$kept/playdqmj1.sqlite" "CREATE TABLE log(version); INSERT INTO log VALUES('kept')"
+  sed -i "s|^moving=.*|moving=$kept|" "$work/root/pending/server"
+  echo "$work/playdqmj1-refused-2" > "$work/state/no-move"
+  run web 1.0.0
+  holds "a new move that cannot begin starts the refused version again" test "$status $(cat "$work/state/running")" = "1 2.0.0"
+  rm "$work/state/no-move"
+  power_on
+  holds "a database already moved aside is never replaced" test "$(sqlite3 "$kept/playdqmj1.sqlite" 'SELECT version FROM log')" = kept
+  holds "the return then uses another directory" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+}
+
 check_unfinished_move() {
   restore_world
   cut_during_health_check server 2.0.0
@@ -195,7 +283,7 @@ check_site_and_state() {
   holds "a file that does not describe an activation is a failure of the start" test "$status" = 1
 }
 
-create_failing_move
+create_failing_commands
 publish server 1.0.0
 publish web 1.0.0
 publish server 2.0.0
@@ -208,6 +296,9 @@ check_power_cut
 check_missing_copy
 check_damaged_copy
 check_later_writes
+check_dates
+check_choice
+check_two_databases
 check_unfinished_move
 check_refused_move
 check_site_and_state

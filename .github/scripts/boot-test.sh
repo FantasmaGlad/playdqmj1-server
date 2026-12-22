@@ -50,7 +50,7 @@ prepare_unfinished_move() {
   cp --preserve=ownership "$state/playdqmj1.sqlite" "$kept/restored"
   mv "$state"/playdqmj1.sqlite* "$kept/"
   rm /srv/playdqmj1/current/server
-  printf '%s\n' "refused=$next" "former=$version" former_previous= schema=2 copy=/var/backups/playdqmj1/absent "moving=$kept" blocked= \
+  printf '%s\n' "refused=$next" "former=$version" former_previous= schema=2 copy=/var/backups/playdqmj1/absent "moving=$kept" blocked= "began=$(date +%s)" \
     > /srv/playdqmj1/pending/server
   install -d "$(dirname "$obstacle")"
   printf '[Service]\nReadWritePaths=\nReadWritePaths=/srv/playdqmj1 /run\n' > "$obstacle"
