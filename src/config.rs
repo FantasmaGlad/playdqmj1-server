@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod revision;
 mod settings;
 
 use std::ffi::OsString;

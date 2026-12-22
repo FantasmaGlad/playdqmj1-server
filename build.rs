@@ -1,22 +1,16 @@
-use std::path::Path;
-use std::process::Command;
+#[path = "src/config/revision.rs"]
+mod revision;
 
-fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    output.status.success().then(|| text.trim().to_owned())
-}
+use std::path::Path;
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    for name in ["HEAD", "logs/HEAD"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", name])
-            && Path::new(&path).exists()
-        {
-            println!("cargo:rerun-if-changed={path}");
-        }
+    let root = Path::new(".");
+    for source in revision::SOURCES {
+        println!("cargo:rerun-if-changed={source}");
     }
-    let revision =
-        git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| String::from("unknown"));
+    for path in revision::history(root) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let revision = revision::read(root).unwrap_or_else(|| String::from("unknown"));
     println!("cargo:rustc-env=PLAYDQMJ1_BUILD_REVISION={revision}");
 }
