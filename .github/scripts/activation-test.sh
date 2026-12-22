@@ -118,7 +118,7 @@ lost_writes() {
       if grep -qsF "$(dirname "$database")" "$work/state/journal" "$work/output"; then
         identifiers "$database"
       fi
-    done < <(kept_databases && kept_databases replaced)
+    done < <(kept_databases refused && kept_databases replaced)
   } | sort -u > "$work/found"
   sort -u "$work/state/writes" | comm -23 - "$work/found"
 }

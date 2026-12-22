@@ -194,7 +194,7 @@ check_interrupted_activation() {
   holds "the choice still waits, as it was" test "$(cat "$work/root/pending/server")" = "$marker"
   accepts "a version without answer nor copy is left with an older copy" "server 1.0.0 none" --restore "$older"
   holds "the former version runs on the older copy" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
-  holds "the refused database is kept" test "$(sqlite3 "$(kept_databases)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
+  holds "the refused database is kept" test "$(sqlite3 "$(kept_databases refused)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
   holds "the activation is over" pending_is ""
   rm "$work/behaviour/2.0.0/unhealthy"
 }

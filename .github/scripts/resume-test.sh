@@ -89,7 +89,7 @@ check_later_writes() {
   start_server
   accepts "a rollback that is asked for returns to the former version" "server 1.0.0 none" --rollback server
   holds "the later writes are kept beside the database" \
-    test "$(sqlite3 "$(kept_databases)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
+    test "$(sqlite3 "$(kept_databases refused)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
 }
 
 check_writes_during_the_return() {
