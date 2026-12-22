@@ -106,6 +106,15 @@ rm "$work/pending/server"
 "$script" > /dev/null
 check "the copy is removed once the activation is finished" test ! -e "$backups/$in_use"
 
+sqlite3 -cmd '.dbconfig defensive off' "$work/unsorted.sqlite" "CREATE TABLE pairs(first, second); CREATE INDEX sorted ON pairs(first);
+  INSERT INTO pairs VALUES(1, 2); PRAGMA writable_schema=ON;
+  UPDATE sqlite_schema SET sql='CREATE INDEX sorted ON pairs(second)' WHERE name = 'sorted'" > /dev/null
+kept=$(names)
+set_constant DATABASE "$work/unsorted.sqlite"
+check "a copy that fails its integrity check" refused "fails its integrity check, no backup is kept: row 1 missing from index sorted"
+check "a copy that fails its integrity check is not kept" test "$(names)" = "$kept"
+set_constant DATABASE "$database"
+
 kept=$(names)
 printf 'garbage' | dd of="$database" bs=1 seek=8192 count=7 conv=notrunc status=none
 truncate -s -4096 "$database"

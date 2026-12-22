@@ -175,6 +175,29 @@ check_notes() {
   check "they refuse an attestation of another workflow" test "$(tail -n 1 <<< "$outcome")" = "Error: none of the expected identities matched"
 }
 
+check_listeners() {
+  local listeners
+  listeners=$(ss -Hltn '( sport = :8080 or sport = :8088 or sport = :9090 )' | awk '{print $4}' | sort | paste -sd ' ')
+  check "the server and the local site listen on the loopback interface only" test "$listeners" = "127.0.0.1:8080 127.0.0.1:8088 127.0.0.1:9090"
+}
+
+main_process() {
+  systemctl show --property=MainPID --value playdqmj1-server.service
+}
+
+check_watchdog() {
+  local frozen attempt
+  frozen=$(main_process)
+  kill -STOP "$frozen"
+  for ((attempt = 0; attempt < 60; attempt++)); do
+    [ "$(main_process)" = "$frozen" ] || [ "$(main_process)" = 0 ] || break
+    sleep 1
+  done
+  check "a server that no longer responds is seen by the watchdog" journal_says playdqmj1-server.service "Watchdog timeout"
+  check "it is replaced" test "$(main_process)" != "$frozen"
+  check "the server answers again" server_answers
+}
+
 check_firewall_step() {
   follow Firewall
   check "the firewall is loaded" firewall_is_loaded
@@ -249,6 +272,8 @@ create_host_values
 create_network
 check_firewall_step
 check_first_installation
+check_listeners
+check_watchdog
 check_public_access
 check_refused_versions
 check_restoration

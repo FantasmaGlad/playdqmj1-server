@@ -32,6 +32,7 @@ echo "$*" >> "$WORK/calls"
 case "$1 $2" in
   "attestation verify")
     [ "$6" = --repo ] && [ "$8" = --cert-identity ] && [ "${10}" = --source-ref ] && [ "${12}" = --source-digest ]
+    [ "${14}" = --deny-self-hosted-runners ]
     [ "$(cat "$5")" = "$7 $9 ${11} ${13} $(sha256sum "$3" | cut -d ' ' -f 1)" ]
     ;;
   "release create") ;;
@@ -114,7 +115,7 @@ check_draft() {
 }
 
 runs() {
-  jq -n --arg commit "$commit" --argjson app "$2" --arg status "$3" --arg conclusion "$4" --argjson count "$1" \
+  jq -n --arg commit "${5:-$commit}" --argjson app "$2" --arg status "$3" --arg conclusion "$4" --argjson count "$1" \
     '{check_runs: [range($count) | {head_sha: $commit, app: {id: $app}, status: $status, conclusion: $conclusion, html_url: "url"}]}' \
     > "$work/runs"
 }
@@ -129,8 +130,19 @@ check_ci() {
   check "a failed check" "did not succeed" "${run[@]}"
   runs 1 15368 in_progress ""
   check "a check that is not finished" "did not succeed" "${run[@]}"
+  runs 1 15368 completed success fedcba9876543210fedcba9876543210fedcba98
+  check "a check of another commit" "did not succeed" "${run[@]}"
   runs 1 99 completed success
   check "a check written by another application" "did not succeed" "${run[@]}"
+}
+
+check_tool() {
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\necho altered > "${*: -1}"\n' > "$work/bin/curl"
+  chmod +x "$work/bin/curl"
+  check "an altered cargo-cyclonedx" "FAILED" "$scripts/install-cyclonedx.sh" "$work/tools"
+  check "an altered cargo-cyclonedx is not installed" accepted test ! -e "$work/tools"
+  rm "$work/bin/curl"
 }
 
 compile() {
@@ -211,5 +223,6 @@ check_verification
 check_draft
 check_rebuild
 check_ci
+check_tool
 check_binaries
 [ "$failures" -eq 0 ]
