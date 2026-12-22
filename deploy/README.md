@@ -7,7 +7,9 @@ The notes of each release give the commands that verify its archive before it is
 ## Packages
 
 ```bash
-apt-get install --no-install-recommends ca-certificates curl gpg cosign zstd sqlite3 nginx libnginx-mod-http-brotli-static nftables logrotate
+apt-get install --no-install-recommends \
+  ca-certificates cosign curl gpg logrotate nftables nginx \
+  libnginx-mod-http-brotli-static sqlite3 zstd
 ```
 
 ## Files
@@ -15,11 +17,12 @@ apt-get install --no-install-recommends ca-certificates curl gpg cosign zstd sql
 The site that Debian enables on port 80 is removed.
 
 ```bash
-install -d /etc/nftables.d /etc/nginx/snippets /etc/sysusers.d /etc/systemd/journald.conf.d /etc/tmpfiles.d
+install -d /etc/nftables.d /etc/nginx/snippets /etc/sysusers.d
+install -d /etc/systemd/journald.conf.d /etc/tmpfiles.d
 install -d -m 0700 /etc/nginx/certs
-install -m 0755 deploy/playdqmj1-install deploy/playdqmj1-backup deploy/playdqmj1-cloudflare /usr/local/sbin/
+install -m 0755 deploy/playdqmj1-* /usr/local/sbin/
 install -m 0644 deploy/systemd/* /etc/systemd/system/
-install -m 0644 deploy/journald.conf.d/playdqmj1.conf /etc/systemd/journald.conf.d/
+install -m 0644 deploy/journald.conf.d/* /etc/systemd/journald.conf.d/
 install -m 0644 deploy/logrotate.d/nginx /etc/logrotate.d/
 install -m 0644 deploy/sysusers.d/playdqmj1.conf /etc/sysusers.d/
 install -m 0644 deploy/tmpfiles.d/playdqmj1.conf /etc/tmpfiles.d/
@@ -28,7 +31,7 @@ install -m 0644 deploy/nginx/snippets/* /etc/nginx/snippets/
 install -m 0644 deploy/nginx/playdqmj1.conf /etc/nginx/sites-available/
 install -m 0644 deploy/nftables/cloudflare-*.nft /etc/nftables.d/
 install -m 0755 deploy/nftables/nftables.conf /etc/
-ln -sfn ../sites-available/playdqmj1.conf /etc/nginx/sites-enabled/playdqmj1.conf
+ln -sfn ../sites-available/playdqmj1.conf /etc/nginx/sites-enabled/
 rm -f /etc/nginx/sites-enabled/default
 systemd-sysusers playdqmj1.conf
 systemd-tmpfiles --create playdqmj1.conf
@@ -61,7 +64,8 @@ A wrong `LAN4` closes SSH. The second command removes the firewall after five mi
 
 ```bash
 nft --check --file /etc/nftables.conf
-systemd-run --on-active=5min --unit=playdqmj1-firewall-undo systemctl disable --now nftables.service
+systemd-run --on-active=5min --unit=playdqmj1-firewall-undo \
+  systemctl disable --now nftables.service
 systemctl enable --now nftables.service
 ```
 
@@ -148,15 +152,18 @@ The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/ngin
 The directory of the database belongs to the account of the service, so a copy is prepared outside it and only renamed into it. To restore the newest copy, or the one named in `copy`:
 
 ```bash
-copy=$(find /var/backups/playdqmj1 -name 'playdqmj1-*.sqlite.zst' | sort | tail -n 1)
+copy=$(find /var/backups/playdqmj1 -name '*.sqlite.zst' |
+  sort | tail -n 1)
 state=$(realpath /var/lib/playdqmj1)
 work=$(mktemp -d /var/lib/private/playdqmj1-replaced.XXXXXX)
 zstd --decompress "$copy" -o "$work/restored"
-sqlite3 -readonly "file:$work/restored?immutable=1" 'PRAGMA integrity_check'
+sqlite3 -readonly "file:$work/restored?immutable=1" \
+  'PRAGMA integrity_check'
 chown --reference="$state" "$work/restored"
 chmod 0600 "$work/restored"
 systemctl stop playdqmj1-server.service
-find "$state" -maxdepth 1 -name 'playdqmj1.sqlite*' -exec mv --target-directory="$work" {} +
+find "$state" -maxdepth 1 -name 'playdqmj1.sqlite*' \
+  -exec mv --target-directory="$work" {} +
 mv --no-target-directory "$work/restored" "$state/playdqmj1.sqlite"
 systemctl start playdqmj1-server.service
 ```

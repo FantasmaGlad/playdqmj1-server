@@ -27,12 +27,14 @@
 
 ## Install
 
-Each [release](https://github.com/FantasmaGlad/playdqmj1-server/releases) holds one Linux archive for `x86_64` and one for `aarch64`, for glibc 2.36 or later. Its notes give the commands that check the signature, the checksum and the provenance. On Debian 13, follow `deploy/README.md` in the archive, then run `playdqmj1-install server`.
+Each [release](https://github.com/FantasmaGlad/playdqmj1-server/releases) holds one Linux archive for `x86_64` and one for `aarch64`, for glibc 2.36 or later. Its notes give the commands that check the signature, the checksum and the provenance with the [release key](https://security.dqmj1.wiki). On Debian 13, follow `deploy/README.md` in the archive, then run `playdqmj1-install server`.
 
 From source, `playdqmj1-server --help` lists the settings:
 
 ```sh
-cargo install --locked --git https://github.com/FantasmaGlad/playdqmj1-server playdqmj1-server
+cargo install --locked --git \
+  https://github.com/FantasmaGlad/playdqmj1-server \
+  playdqmj1-server
 ```
 
 The server reads battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM: `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, and for items `DamageItemTbl.bin` and `ItemTbl.bin`. No game data is part of a release.
@@ -59,4 +61,4 @@ Read the [contributing guide](docs/CONTRIBUTING.md) and the [code of conduct](do
 
 ## License
 
-MIT: [LICENSE](LICENSE). It does not cover the cover art or the game Dragon Quest Monsters: Joker, whose rights are all reserved to SQUARE ENIX. PlayDQMJ1 is an unofficial fan project, not affiliated with SQUARE ENIX.
+MIT: [LICENSE](LICENSE). It covers neither the cover art nor the game Dragon Quest Monsters: Joker: all rights to both belong to SQUARE ENIX. PlayDQMJ1 is an unofficial fan project, not affiliated with SQUARE ENIX.

@@ -27,12 +27,14 @@
 
 ## Installer
 
-Chaque [version](https://github.com/FantasmaGlad/playdqmj1-server/releases) contient une archive Linux pour `x86_64` et une pour `aarch64`, pour glibc 2.36 ou plus récente. Ses notes donnent les commandes qui contrôlent la signature, la somme et la provenance. Sous Debian 13, suivez `deploy/README.md` dans l'archive, puis lancez `playdqmj1-install server`.
+Chaque [version](https://github.com/FantasmaGlad/playdqmj1-server/releases) contient une archive Linux pour `x86_64` et une pour `aarch64`, pour glibc 2.36 ou plus récente. Ses notes donnent les commandes qui contrôlent la signature, la somme et la provenance avec la [clé des versions](https://security.dqmj1.wiki/fr/). Sous Debian 13, suivez `deploy/README.md` dans l'archive, puis lancez `playdqmj1-install server`.
 
 Depuis les sources, `playdqmj1-server --help` liste les réglages :
 
 ```sh
-cargo install --locked --git https://github.com/FantasmaGlad/playdqmj1-server playdqmj1-server
+cargo install --locked --git \
+  https://github.com/FantasmaGlad/playdqmj1-server \
+  playdqmj1-server
 ```
 
 Le serveur lit des tables de combat que [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) tire de votre propre ROM : `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, et pour les objets `DamageItemTbl.bin` et `ItemTbl.bin`. Aucune version ne contient de données du jeu.

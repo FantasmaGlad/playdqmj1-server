@@ -27,12 +27,14 @@
 
 ## インストール
 
-各[リリース](https://github.com/FantasmaGlad/playdqmj1-server/releases)には、`x86_64` 用と `aarch64` 用の Linux アーカイブが 1 つずつあります（glibc 2.36 以降）。署名、チェックサム、来歴を確認するコマンドは、リリースノートにあります。Debian 13 では、アーカイブ内の `deploy/README.md` に従ったあと、`playdqmj1-install server` を実行してください。
+各[リリース](https://github.com/FantasmaGlad/playdqmj1-server/releases)には、`x86_64` 用と `aarch64` 用の Linux アーカイブが 1 つずつあります（glibc 2.36 以降）。[リリース鍵](https://security.dqmj1.wiki/ja/)で署名、チェックサム、来歴を確認するコマンドは、リリースノートにあります。Debian 13 では、アーカイブ内の `deploy/README.md` に従ったあと、`playdqmj1-install server` を実行してください。
 
 ソースからビルドする場合は次のとおりです。設定は `playdqmj1-server --help` で確認できます。
 
 ```sh
-cargo install --locked --git https://github.com/FantasmaGlad/playdqmj1-server playdqmj1-server
+cargo install --locked --git \
+  https://github.com/FantasmaGlad/playdqmj1-server \
+  playdqmj1-server
 ```
 
 サーバーは、[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) がご自身の ROM から取り出したバトル用のテーブルを読み込みます：`DamageTbl.bin`、`TokugiDataTbl.bin`、`EnmyKindTbl.bin`、道具を使う場合は `DamageItemTbl.bin` と `ItemTbl.bin`。リリースにゲームのデータは含まれていません。
