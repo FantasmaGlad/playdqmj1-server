@@ -15,7 +15,7 @@ env:
 
 concurrency:
   group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fuzz-smoke:
@@ -25,14 +25,21 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             .
             fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-
       - name: install fuzzing toolchain
         run: |
           set -euo pipefail
@@ -52,3 +59,24 @@ jobs:
             cargo "+$FUZZ_TOOLCHAIN" fuzz run "$target" -- -max_total_time="$seconds" -rss_limit_mb=1024
           done < "$RUNNER_TEMP/targets"
           git diff --exit-code -- fuzz/Cargo.lock
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ github.run_attempt }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Reduce the corpus
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          while IFS= read -r target; do
+            cargo "+$FUZZ_TOOLCHAIN" fuzz cmin "$target" -- -rss_limit_mb=1024
+          done < "$RUNNER_TEMP/targets"
+      - name: Save the corpus
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
