@@ -30,6 +30,11 @@ if cmp --silent "$published/$archive" "$rebuilt/$archive"; then
   exit 0
 fi
 
+if cmp --silent <(gzip --decompress --stdout "$published/$archive") <(gzip --decompress --stdout "$rebuilt/$archive"); then
+  echo "::warning title=Compressed otherwise::$archive holds the same files, their compression differs: $(gzip --version | head -n 1) is not the one of the release."
+  exit 0
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/published" "$work/rebuilt"

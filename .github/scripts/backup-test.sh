@@ -55,6 +55,7 @@ cp "$deploy/playdqmj1-backup" "$script"
 set_constant DATABASE "$database"
 set_constant DIRECTORY "$backups"
 set_constant READERS "$(id -gn)"
+set_constant PENDING "$work/pending"
 mkdir "$backups"
 
 check "an absent database" refused "does not exist"
@@ -93,6 +94,30 @@ newest=$(basename "$("$script")")
 oldest="playdqmj1-$(date --utc --date='50 days ago' +%Y%m%dT)"
 check "three copies are kept whatever their age" test "$(names | wc -w)" -eq 3
 check "the newest copies are the ones kept" test "$(names | grep -c "^$oldest.* $newest\$")" -eq 1
+
+mkdir "$work/pending"
+in_use="playdqmj1-$(date --utc --date='90 days ago' +%Y%m%dT%H%M%S.000Z).sqlite.zst"
+touch "$backups/$in_use" "$backups/${in_use/.000Z/.001Z}"
+printf 'refused=2.0.0\nschema=2\ncopy=%s\nmoving=\n' "$backups/$in_use" > "$work/pending/server"
+"$script" > /dev/null
+check "the copy that an interrupted activation names is never removed" test -e "$backups/$in_use"
+check "a copy of the same age that nothing names is removed" test ! -e "$backups/${in_use/.000Z/.001Z}"
+mv "$work/pending/server" "$work/marker"
+mkdir "$work/pending/server"
+check "an unreadable activation" refused "is unreadable, no copy is removed"
+check "no copy is removed while an activation is unreadable" test -e "$backups/$in_use"
+rmdir "$work/pending/server"
+"$script" > /dev/null
+check "the copy is removed once the activation is finished" test ! -e "$backups/$in_use"
+
+sqlite3 -cmd '.dbconfig defensive off' "$work/unsorted.sqlite" "CREATE TABLE pairs(first, second); CREATE INDEX sorted ON pairs(first);
+  INSERT INTO pairs VALUES(1, 2); PRAGMA writable_schema=ON;
+  UPDATE sqlite_schema SET sql='CREATE INDEX sorted ON pairs(second)' WHERE name = 'sorted'" > /dev/null
+kept=$(names)
+set_constant DATABASE "$work/unsorted.sqlite"
+check "a copy that fails its integrity check" refused "fails its integrity check, no backup is kept: row 1 missing from index sorted"
+check "a copy that fails its integrity check is not kept" test "$(names)" = "$kept"
+set_constant DATABASE "$database"
 
 kept=$(names)
 printf 'garbage' | dd of="$database" bs=1 seek=8192 count=7 conv=notrunc status=none

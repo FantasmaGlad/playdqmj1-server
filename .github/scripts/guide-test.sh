@@ -5,37 +5,14 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
   echo "usage: guide-test.sh <server archive>" >&2
   exit 2
 fi
-if [ ! -e /run/.containerenv ] && [ ! -e /.dockerenv ] || [ ! -d /run/systemd/system ]; then
-  echo "ERROR: this test installs a whole host, run it in a disposable Debian 13 container started by systemd" >&2
-  exit 1
-fi
 
-scripts=$(dirname "$(realpath "$0")")
+# shellcheck source-path=SCRIPTDIR source=guide-bench.sh
+source "$(dirname "$(realpath "$0")")/guide-bench.sh"
+
 archive=$(realpath "$1")
-export WORK=/opt/guide
 export GNUPGHOME="$WORK/keys"
 work="$WORK"
 certs=/etc/nginx/certs
-database=/var/lib/playdqmj1/playdqmj1.sqlite
-failures=0
-
-check() {
-  local name=$1
-  shift
-  if "$@"; then
-    echo "OK $name"
-  else
-    echo "ERROR $name"
-    failures=$((failures + 1))
-  fi
-}
-
-follow() {
-  local commands
-  commands=$("$scripts/guide-commands.sh" "$1")
-  echo "Commands under \"$1\":"
-  (cd "$WORK/release" && bash -euxo pipefail -c "$commands")
-}
 
 create_remote_commands() {
   cat > /usr/local/bin/curl <<'STUB'
@@ -46,10 +23,12 @@ arguments=("$@")
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output | -o) output=$2 && shift ;;
+    -*O) output= ;;
     https://*) address=$1 ;;
   esac
   shift
 done
+output=${output:-${address##*/}}
 case "$address" in
   https://github.com/*/releases/latest)
     component=${address%/releases/latest}
@@ -59,7 +38,7 @@ case "$address" in
     path=${address#*playdqmj1-}
     cp "/opt/guide/remote/${path%%/*}/${path#*/download/}" "$output"
     ;;
-  https://raw.githubusercontent.com/*) cp /opt/guide/remote/key.asc "$output" ;;
+  https://raw.githubusercontent.com/* | https://security.dqmj1.wiki/release.asc) cp /opt/guide/remote/key.asc "$output" ;;
   https://www.cloudflare.com/*) cp "/opt/guide/remote/${address##*/}" "$output" ;;
   *) exec /usr/bin/curl "${arguments[@]}" ;;
 esac
@@ -72,7 +51,7 @@ create_host_values() {
   openssl req -x509 -newkey ed25519 -nodes -days 2 -subj "/CN=Test origin pull CA" \
     -keyout "$WORK/pull-ca.key" -out "$certs/cloudflare-origin-pull-ca.pem" 2> /dev/null
   openssl req -x509 -newkey ed25519 -nodes -days 2 -subj "/CN=play.example.org" \
-    -addext "subjectAltName=DNS:play.example.org,DNS:example.org" -keyout "$certs/origin.key" -out "$certs/origin.pem" 2> /dev/null
+    -addext "subjectAltName=DNS:play.example.org" -keyout "$certs/origin.key" -out "$certs/origin.pem" 2> /dev/null
   openssl req -newkey ed25519 -nodes -subj "/CN=Test edge" -keyout "$WORK/edge.key" -out "$WORK/edge.csr" 2> /dev/null
   openssl x509 -req -days 2 -in "$WORK/edge.csr" -CA "$certs/cloudflare-origin-pull-ca.pem" \
     -CAkey "$WORK/pull-ca.key" -out "$WORK/edge.pem" 2> /dev/null
@@ -121,10 +100,35 @@ crashing_server_tree() {
   '"'"
 }
 
+migrating_server_tree() {
+  unhealthy_server_tree "$1" "sqlite3 $database 'INSERT INTO schema_meta VALUES (99, 0)' 2> /dev/null
+exec perl \"\$(dirname \"\$0\")/answer.pl\" $1"
+  cat > answer.pl <<'PERL'
+use strict;
+use IO::Socket::INET;
+use IO::Socket::UNIX;
+my ($version) = @ARGV;
+my ($revision) = do { local (@ARGV, $/) = '/srv/playdqmj1/current/server/version.json'; <> } =~ /"revision": *"(.{7})/;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1:9090', Listen => 16, ReuseAddr => 1, Timeout => 5) or die $!;
+(my $address = $ENV{NOTIFY_SOCKET}) =~ s/^@/\0/;
+my $systemd = IO::Socket::UNIX->new(Type => SOCK_DGRAM, Peer => $address) or die $!;
+$systemd->send('READY=1');
+while (1) {
+  my $client = $server->accept;
+  $systemd->send('WATCHDOG=1');
+  next unless $client;
+  <$client>;
+  my $status = -e '/srv/playdqmj1/data/answers' ? '200 OK' : '503 Service Unavailable';
+  print $client "HTTP/1.0 $status\r\n\r\nplaydqmj1_build_info{version=\"$version\",revision=\"$revision\"} 1\n";
+  shutdown $client, 1;
+  1 while <$client>;
+}
+PERL
+}
+
 site_tree() {
   echo "add_header Content-Security-Policy \"default-src 'self'\" always;" > headers.conf
   echo "<p>page</p>" > site/index.html
-  mkdir apex
 }
 
 publish_releases() {
@@ -133,9 +137,11 @@ publish_releases() {
   release=$(new_key release sign never)
   gpg --batch --armor --export "$release" > "$WORK/remote/key.asc"
   adapt "$WORK/release/deploy/playdqmj1-install" RELEASE_FINGERPRINT="$release"
+  publish server 103.0.0 migrating_server_tree 103.0.0
   publish server 102.0.0 crashing_server_tree 102.0.0
   publish server 101.0.0 unhealthy_server_tree 101.0.0 "sqlite3 $database 'INSERT INTO schema_meta VALUES (99, 0)'; exit 1"
   publish server 100.0.0 unhealthy_server_tree 100.0.0 'exit 1'
+  publish_with_another_identity 105.0.0
   publish server "$version" server_tree "$version"
   publish web 1.0.0 site_tree
   apt-get purge gpg-agent > /dev/null
@@ -143,20 +149,92 @@ publish_releases() {
   sed 's/^elements = { //; s/ }$//; s/,/\n/g' "$scripts/../../deploy/nftables/cloudflare-ipv6.nft" > "$WORK/remote/ips-v6"
 }
 
-active() {
-  systemctl is-active --quiet "$@"
-}
-
-server_answers() {
-  curl --fail --silent --max-time 5 --retry 10 --retry-connrefused --output /dev/null http://127.0.0.1:9090/readyz
-}
-
-journal_says() {
-  journalctl --quiet --no-pager --unit "$1" | grep -qF -- "$2"
-}
-
 firewall_is_loaded() {
   nft list table inet playdqmj1 > /dev/null
+}
+
+verify_with_notes() {
+  local notes="$WORK/notes.md"
+  sed -e "s|@VERSION@|$1|g" -e "s|@REPOSITORY@|FantasmaGlad/playdqmj1-server|g" "$scripts/../release/notes.md" > "$notes"
+  rm -rf "$WORK/download"
+  mkdir "$WORK/download"
+  (cd "$WORK/download" && bash -euo pipefail -c "$("$scripts/guide-commands.sh" Verification "$notes")")
+}
+
+publish_with_another_identity() {
+  local directory="$WORK/remote/server/v$1"
+  publish server "$1" server_tree "$1"
+  sed -i 's/release.yml/ci.yml/' "$directory"/*.sigstore.json
+  (cd "$directory" && sha256sum -- playdqmj1-* > SHA256SUMS)
+  sign server "$1" "$release"
+}
+
+check_notes() {
+  local outcome
+  check "the commands of the release notes accept a release" verify_with_notes "$version"
+  outcome=$(verify_with_notes 105.0.0 2>&1) && outcome=accepted
+  check "they refuse an attestation of another workflow" test "$(tail -n 1 <<< "$outcome")" = "Error: none of the expected identities matched"
+}
+
+check_listeners() {
+  local listeners
+  listeners=$(ss -Hltn '( sport = :8080 or sport = :8088 or sport = :9090 )' | awk '{print $4}' | sort | paste -sd ' ')
+  check "the server and the local site listen on the loopback interface only" test "$listeners" = "127.0.0.1:8080 127.0.0.1:8088 127.0.0.1:9090"
+}
+
+main_process() {
+  systemctl show --property=MainPID --value playdqmj1-server.service
+}
+
+check_watchdog() {
+  local frozen attempt
+  frozen=$(main_process)
+  kill -STOP "$frozen"
+  for ((attempt = 0; attempt < 60; attempt++)); do
+    [ "$(main_process)" = "$frozen" ] || [ "$(main_process)" = 0 ] || break
+    sleep 1
+  done
+  check "a server that no longer responds is seen by the watchdog" journal_says playdqmj1-server.service "Watchdog timeout"
+  check "it is replaced" test "$(main_process)" != "$frozen"
+  check "the server answers again" server_answers
+}
+
+rotate_logs() {
+  printf 'logrotate state -- version 2\n"/var/log/nginx/access.log" 2020-1-1-0:0:0\n"/var/log/nginx/error.log" 2020-1-1-0:0:0\n' \
+    > /var/lib/logrotate/status
+  systemctl start logrotate.service && [ "$(systemctl show --property=ConditionResult --value logrotate.service)" = yes ]
+}
+
+rotate_on_battery() {
+  install -d /etc/systemd/system/logrotate.service.d
+  printf '[Unit]\nConditionACPower=\n' > /etc/systemd/system/logrotate.service.d/battery.conf
+  systemctl daemon-reload
+}
+
+check_rotation() {
+  local stranger
+  rotate_on_battery
+  check "the logs rotate under systemd" rotate_logs
+  check "the former log is kept" test -s /var/log/nginx/access.log.1
+  request 173.245.48.5 /after-rotation > /dev/null
+  check "nginx writes to the new log" grep -q "GET /after-rotation" /var/log/nginx/access.log
+  systemctl stop nginx.service
+  sleep 600 &
+  stranger=$!
+  echo "$stranger" > /run/nginx.pid
+  check "the logs rotate while nginx is stopped" rotate_logs
+  check "the process that a stale file names is left alone" kill -0 "$stranger"
+  kill "$stranger"
+  rm /run/nginx.pid
+  systemctl start nginx.service
+}
+
+check_order() {
+  local unit
+  for unit in playdqmj1-server playdqmj1-backup nginx; do
+    check "the return precedes $unit at start" \
+      grep -qw "$unit.service" <(systemctl show --property=Before --value playdqmj1-resume.service)
+  done
 }
 
 check_firewall_step() {
@@ -170,6 +248,7 @@ check_first_installation() {
   follow "First installation"
   check "the server and the timers run" active playdqmj1-server.service playdqmj1-backup.timer playdqmj1-cloudflare.timer nginx.service
   check "the server starts with the host" systemctl is-enabled --quiet playdqmj1-server.service
+  check "an interrupted activation is undone when the host starts" systemctl is-enabled --quiet playdqmj1-resume.service
   check "both components are active" test "$(playdqmj1-install --status)" = \
     "server: active $version, previous none"$'\n'"web: active 1.0.0, previous none"
   check "the backup unit writes a copy" test "$(find /var/backups/playdqmj1 -name '*.zst' | wc -l)" -ge 1
@@ -226,12 +305,17 @@ WORK="$WORK" source "$scripts/fake-release.sh"
 follow Packages
 create_remote_commands
 publish_releases
+check_notes
 follow Files
 create_host_values
 create_network
 check_firewall_step
 check_first_installation
+check_listeners
+check_watchdog
 check_public_access
+check_rotation
+check_order
 check_refused_versions
 check_restoration
 [ "$failures" -eq 0 ]

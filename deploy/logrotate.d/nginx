@@ -1,0 +1,15 @@
+/var/log/nginx/*.log {
+	daily
+	rotate 12
+	missingok
+	ifempty
+	compress
+	delaycompress
+	create 0640 www-data adm
+	sharedscripts
+	postrotate
+		if systemctl is-active --quiet nginx.service; then
+			systemctl kill --kill-whom=main --signal=USR1 nginx.service
+		fi
+	endscript
+}

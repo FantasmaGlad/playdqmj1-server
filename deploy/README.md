@@ -2,10 +2,14 @@
 
 These files run `playdqmj1-server` and the site of `playdqmj1-web` on one Debian 13 host behind Cloudflare. The commands below are run by root, in this order, from the directory that holds this `deploy` directory.
 
+The notes of each release give the commands that verify its archive before it is extracted: signature, checksum, and provenance with `cosign`. On a new host, install the packages below first.
+
 ## Packages
 
 ```bash
-apt-get install --no-install-recommends ca-certificates curl gpg cosign zstd sqlite3 nginx libnginx-mod-http-brotli-static nftables
+apt-get install --no-install-recommends \
+  ca-certificates cosign curl gpg logrotate nftables nginx \
+  libnginx-mod-http-brotli-static sqlite3 zstd
 ```
 
 ## Files
@@ -13,10 +17,13 @@ apt-get install --no-install-recommends ca-certificates curl gpg cosign zstd sql
 The site that Debian enables on port 80 is removed.
 
 ```bash
-install -d /etc/nftables.d /etc/nginx/snippets /etc/sysusers.d /etc/tmpfiles.d
+install -d /etc/nftables.d /etc/nginx/snippets /etc/sysusers.d
+install -d /etc/systemd/journald.conf.d /etc/tmpfiles.d
 install -d -m 0700 /etc/nginx/certs
-install -m 0755 deploy/playdqmj1-install deploy/playdqmj1-backup deploy/playdqmj1-cloudflare /usr/local/sbin/
+install -m 0755 deploy/playdqmj1-* /usr/local/sbin/
 install -m 0644 deploy/systemd/* /etc/systemd/system/
+install -m 0644 deploy/journald.conf.d/* /etc/systemd/journald.conf.d/
+install -m 0644 deploy/logrotate.d/nginx /etc/logrotate.d/
 install -m 0644 deploy/sysusers.d/playdqmj1.conf /etc/sysusers.d/
 install -m 0644 deploy/tmpfiles.d/playdqmj1.conf /etc/tmpfiles.d/
 install -m 0644 deploy/nginx/nginx.conf /etc/nginx/
@@ -24,11 +31,18 @@ install -m 0644 deploy/nginx/snippets/* /etc/nginx/snippets/
 install -m 0644 deploy/nginx/playdqmj1.conf /etc/nginx/sites-available/
 install -m 0644 deploy/nftables/cloudflare-*.nft /etc/nftables.d/
 install -m 0755 deploy/nftables/nftables.conf /etc/
-ln -sfn ../sites-available/playdqmj1.conf /etc/nginx/sites-enabled/playdqmj1.conf
+ln -sfn ../sites-available/playdqmj1.conf /etc/nginx/sites-enabled/
 rm -f /etc/nginx/sites-enabled/default
 systemd-sysusers playdqmj1.conf
 systemd-tmpfiles --create playdqmj1.conf
+systemctl enable playdqmj1-resume.service
+find /var/log/nginx -regextype posix-extended \
+  -regex '.*\.log\.(1[3-9]|[2-9][0-9])(\.gz)?' -delete
 ```
+
+The last command removes the logs that the rotation of the Debian package keeps longer than this one, which never reaches them again.
+
+`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run all these commands again from the new release, set the values below again, then run `systemctl daemon-reload` and restart the units whose file changed. An installation is refused while `playdqmj1-resume.service` is not enabled.
 
 ## Values of the host
 
@@ -36,7 +50,7 @@ The installed copies hold documentation values. Replace them:
 
 | File | Value | Meaning |
 | :--- | :--- | :--- |
-| `/etc/nginx/sites-available/playdqmj1.conf` | `play.example.org`, `example.org` | Names of the game and of the domain page |
+| `/etc/nginx/sites-available/playdqmj1.conf` | `play.example.org` | Name of the site |
 | `/etc/nftables.conf` | `LAN4`, `LAN6` | Local networks. SSH is accepted from `LAN4` only, and the host opens no connection to either |
 | `/etc/nftables.conf` | `DHCP4` | DHCP server, and the broadcast address |
 | `/etc/nftables.conf` | `RESOLVER4`, `RESOLVER6` | Name servers that `/etc/resolv.conf` lists, in each family. A name server of the local network that is absent from this list is unreachable, and with it every download |
@@ -55,7 +69,8 @@ A wrong `LAN4` closes SSH. The second command removes the firewall after five mi
 
 ```bash
 nft --check --file /etc/nftables.conf
-systemd-run --on-active=5min --unit=playdqmj1-firewall-undo systemctl disable --now nftables.service
+systemd-run --on-active=5min --unit=playdqmj1-firewall-undo \
+  systemctl disable --now nftables.service
 systemctl enable --now nftables.service
 ```
 
@@ -71,6 +86,7 @@ After a later change of `/etc/nftables.conf`, run the first two commands again, 
 
 ```bash
 systemctl daemon-reload
+systemctl restart systemd-journald.service
 playdqmj1-install server
 playdqmj1-install web
 systemctl enable playdqmj1-server.service
@@ -92,13 +108,39 @@ systemctl enable --now playdqmj1-backup.timer playdqmj1-cloudflare.timer
 | `playdqmj1-install server\|web` | Install the latest published release |
 | `playdqmj1-install server\|web 1.2.3` | Install this version; a version older than the active one is refused |
 | `playdqmj1-install --rollback server\|web` | Return to the version active before |
+| `playdqmj1-install --accept server\|web` | Keep the version of an interrupted activation, if it answers |
+| `playdqmj1-install --resume` | Undo interrupted activations before the services start. Run by `playdqmj1-resume.service` |
 | `playdqmj1-install --status` | Print the active and previous versions, and an activation that is not finished |
 
 A release is installed when `SHA256SUMS` is signed by the release key, the archive matches its checksum, and its attestation names the release workflow at the tag of this version. An archive that takes more than 256 MiB once extracted is refused. No option skips a check. The new version must then answer: the server on `/readyz` with its own build in `/metrics`, the site on `127.0.0.1:8088`. Otherwise the former version is active again and the command exits with a non-zero status. Messages are in `journalctl --identifier playdqmj1-install`.
 
-A closed terminal does not stop an activation, and Ctrl-C returns to the former version. After a power cut or a killed command, the next run of `playdqmj1-install` returns to the former version first, whatever its arguments, and `--rollback` then goes no further.
+A closed terminal does not stop an activation, and Ctrl-C returns to the former version.
 
 An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
+
+## Interrupted activation
+
+After a power cut, `playdqmj1-resume.service` returns to the former version before the server and nginx start. After a killed command, the next installation or rollback does it first, and `--rollback` then goes no further.
+
+The return waits for a choice, and the version that was being installed keeps running on its own database, in two cases:
+
+1. The refused version changed the schema, and the copy made before it is missing or damaged.
+2. The refused version changed the schema, and the dates of its database do not show that every write was made in the ten minutes after its activation began. An activation ends sooner than that, so later writes are those of players. A clock that went back gives the same doubt.
+
+`--status` names this state and the three ways out of it. To keep the version that runs, if it answers:
+
+```bash
+playdqmj1-install --status
+playdqmj1-install --accept server
+```
+
+To return to the former version and to the copy instead, run `playdqmj1-install --rollback server`. The later writes are then moved with the refused database.
+
+When the version does not answer and its copy is unusable, both commands fail. Install a newer version by its number, for example `playdqmj1-install server 1.2.4`: it starts on the database as it is, saved first, and the refused version becomes the previous one. A version that is not newer than the refused one is not accepted there. Until the newer version is verified and ready, nothing changes.
+
+A copy that an interrupted activation needs is not removed by the backup.
+
+If a database is half moved and the move cannot be finished, no version is active and the server does not start. Correct the cause named in `journalctl --identifier playdqmj1-install`, then run `systemctl start playdqmj1-resume.service playdqmj1-server.service`.
 
 ## Settings
 
@@ -108,22 +150,29 @@ An older server refuses a newer database schema. The installer saves the databas
 
 `playdqmj1-cloudflare.timer` reads the published ranges once per day and loads them in the firewall and in nginx. The former ranges stay when the firewall is not loaded, when a list holds a range that is not public, or when more than half of the ranges in use are missing from it. Messages are in `journalctl --unit playdqmj1-cloudflare.service`.
 
+## Logs
+
+The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/nginx` replaces the file of the Debian package and removes a log after thirteen days. nginx opens the new log on a signal that systemd sends to its main process, only while it runs. `/etc/systemd/journald.conf.d/playdqmj1.conf` closes the journal file each day and removes it after twelve days.
+
 ## Backups
 
-`playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest.
+`playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest and the copy that an interrupted activation needs.
 
 The directory of the database belongs to the account of the service, so a copy is prepared outside it and only renamed into it. To restore the newest copy, or the one named in `copy`:
 
 ```bash
-copy=$(find /var/backups/playdqmj1 -name 'playdqmj1-*.sqlite.zst' | sort | tail -n 1)
+copy=$(find /var/backups/playdqmj1 -name '*.sqlite.zst' |
+  sort | tail -n 1)
 state=$(realpath /var/lib/playdqmj1)
 work=$(mktemp -d /var/lib/private/playdqmj1-replaced.XXXXXX)
 zstd --decompress "$copy" -o "$work/restored"
-sqlite3 -readonly "file:$work/restored?immutable=1" 'PRAGMA integrity_check'
+sqlite3 -readonly "file:$work/restored?immutable=1" \
+  'PRAGMA integrity_check'
 chown --reference="$state" "$work/restored"
 chmod 0600 "$work/restored"
 systemctl stop playdqmj1-server.service
-find "$state" -maxdepth 1 -name 'playdqmj1.sqlite*' -exec mv --target-directory="$work" {} +
+find "$state" -maxdepth 1 -name 'playdqmj1.sqlite*' \
+  -exec mv --target-directory="$work" {} +
 mv --no-target-directory "$work/restored" "$state/playdqmj1.sqlite"
 systemctl start playdqmj1-server.service
 ```

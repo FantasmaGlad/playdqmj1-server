@@ -5,6 +5,10 @@
 <h1 align="center">playdqmj1-server</h1>
 
 <p align="center">
+  <b>English</b> · <a href="docs/README.fr.md">Français</a> · <a href="docs/README.ja.md">日本語</a>
+</p>
+
+<p align="center">
   PvP server and public API of PlayDQMJ1, in one Rust binary.
 </p>
 
@@ -23,12 +27,14 @@
 
 ## Install
 
-Each [release](https://github.com/FantasmaGlad/playdqmj1-server/releases) holds one Linux archive for `x86_64` and one for `aarch64`, for glibc 2.36 or later. Its notes give the commands that check the signature, the checksum and the provenance. On Debian 13, follow `deploy/README.md` in the archive, then run `playdqmj1-install server`.
+Each [release](https://github.com/FantasmaGlad/playdqmj1-server/releases) holds one Linux archive for `x86_64` and one for `aarch64`, for glibc 2.36 or later. Its notes give the commands that check the signature, the checksum and the provenance with the [release key](https://security.dqmj1.wiki). On Debian 13, follow `deploy/README.md` in the archive, then run `playdqmj1-install server`.
 
 From source, `playdqmj1-server --help` lists the settings:
 
 ```sh
-cargo install --locked --git https://github.com/FantasmaGlad/playdqmj1-server playdqmj1-server
+cargo install --locked --git \
+  https://github.com/FantasmaGlad/playdqmj1-server \
+  playdqmj1-server
 ```
 
 The server reads battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM: `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, and for items `DamageItemTbl.bin` and `ItemTbl.bin`. No game data is part of a release.
@@ -39,11 +45,15 @@ By default it listens on the loopback interface only. Put a reverse proxy with T
 
 Report a vulnerability privately: [security policy](docs/SECURITY.md).
 
+## Contributing
+
+Read the [contributing guide](docs/CONTRIBUTING.md) and the [code of conduct](docs/CODE_OF_CONDUCT.md) first.
+
 ## Related
 
 | Repository | Content |
 | :--- | :--- |
-| [playdqmj1-client](https://github.com/FantasmaGlad/playdqmj1-client) | The game, for desktop and browser |
+| [playdqmj1-client](https://github.com/FantasmaGlad/playdqmj1-client) | The client, for desktop and browser |
 | [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | [play.dqmj1.wiki](https://play.dqmj1.wiki) |
 | [playdqmj1-core](https://github.com/FantasmaGlad/playdqmj1-core) | Formats, battles and protocol |
 | [playdqmj1-reverse](https://github.com/FantasmaGlad/playdqmj1-reverse) | ROM tools and verification |
@@ -51,4 +61,4 @@ Report a vulnerability privately: [security policy](docs/SECURITY.md).
 
 ## License
 
-MIT: [LICENSE](LICENSE). The cover art belongs to Square Enix and is not covered by this license.
+MIT: [LICENSE](LICENSE). It covers neither the cover art nor the game Dragon Quest Monsters: Joker: all rights to both belong to SQUARE ENIX. PlayDQMJ1 is an unofficial fan project, not affiliated with SQUARE ENIX.

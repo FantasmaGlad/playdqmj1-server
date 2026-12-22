@@ -8,7 +8,7 @@ if [ "$#" -eq 0 ]; then
   trap 'rm -rf "$logs"' EXIT
   failed=0
   pids=()
-  breakages=(kill power terminate interrupt hang-up terminal pipe logger)
+  breakages=(kill power boot resume terminate interrupt hang-up terminal pipe logger)
   for breakage in "${breakages[@]}"; do
     "$0" "$breakage" > "$logs/$breakage" 2>&1 &
     pids+=("$!")
@@ -51,7 +51,7 @@ create_breakage() {
   local action
   # shellcheck disable=SC2016
   case "$breakage" in
-    kill | power) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
+    kill | power | boot | resume) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
     terminate) action='kill -TERM "$(cat "$WORK/state/pid")"' ;;
     interrupt) action='kill -INT -- "-$(cat "$WORK/state/pid")"' ;;
     hang-up) action='kill -HUP -- "-$(cat "$WORK/state/pid")"' ;;
@@ -65,7 +65,7 @@ while grep -qs "^State:.[^Z]" "/proc/$other/status"; do /usr/bin/sleep 0.01; don
 }
 
 launch() {
-  local command="$work/playdqmj1-install server 2.0.0"
+  local command="$work/playdqmj1-install $1"
   export PATH="$work/counted:$work/bin:$PATH"
   rm -f "$work/tube"
   case "$breakage" in
@@ -133,6 +133,12 @@ consistent() {
     && [ -z "$(find "$work" -maxdepth 4 \( -name '.staging.*' -o -name '.playdqmj1-restore.*' \) -not -path "$work/saved/*")" ]
 }
 
+start_host() {
+  rm -f "$work/state/running"
+  PATH="$work/bin:$PATH" "$work/playdqmj1-install" --resume >> "$work/output" 2>&1 || return 1
+  restart_after_power_cut
+}
+
 activation_began() {
   [ "$(find "$work/backups" -type f | wc -l)" -gt "$(find "$work/saved/backups" -type f | wc -l)" ]
 }
@@ -145,11 +151,13 @@ outcome_is_right() {
     fi
     run web 1.0.0
     [ "$status" -eq 0 ] || return 1
+  elif [[ "$breakage" = boot || "$breakage" = resume ]]; then
+    start_host || return 1
   fi
   version=$(basename "$(readlink "$work/root/current/server")")
-  if [ "$1" = refused ] || [[ "$breakage" = interrupt || "$breakage" = terminate || "$breakage" = hang-up ]]; then
+  if [[ "$1" = refused || "$1" = resumed ]] || [[ "$breakage" = interrupt || "$breakage" = terminate || "$breakage" = hang-up ]]; then
     consistent "$version" && [[ "$1" = accepted || "$version" = 1.0.0 ]]
-  elif [[ "$breakage" = kill || "$breakage" = power ]]; then
+  elif [[ "$breakage" = kill || "$breakage" = power || "$breakage" = boot ]]; then
     consistent "$version"
   elif activation_began; then
     consistent 2.0.0
@@ -159,11 +167,11 @@ outcome_is_right() {
 }
 
 check_every_command() {
-  local kind=$1 count=0 met=yes
+  local kind=$1 command=${2:-server 2.0.0} count=0 met=yes
   while :; do
     count=$((count + 1))
     restore_world "$count"
-    (launch)
+    (launch "$command")
     if ! outcome_is_right "$kind"; then
       met=no
       echo "ERROR $breakage before command $count: $(active server), running $(cat "$work/state/running" 2> /dev/null || echo nothing)," \
@@ -174,6 +182,17 @@ check_every_command() {
     [ "$(cat "$work/state/count")" -ge "$count" ] || break
   done
   report "$breakage before each of the $((count - 1)) commands of an activation that is $kind" "$([ "$met" = yes ] && [ "$count" -gt 20 ] && echo yes)"
+}
+
+cut_during_health_check() {
+  restore_world 0
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\nkill -KILL -- "-$(cat "$WORK/state/pid")"\n' > "$work/bin/sleep"
+  (launch "server 2.0.0")
+  printf '#!/bin/sh\n' > "$work/bin/sleep"
+  rm -r "$work/saved"
+  rm -f "$work/state/running"
+  save_world
 }
 
 create_counter
@@ -189,7 +208,12 @@ run server 2.0.0
 adapt "$work/playdqmj1-install" HEALTH_ATTEMPTS=1
 identifiers "$work/var/playdqmj1.sqlite" > "$work/state/writes"
 save_world
-check_every_command refused
-rm "$work/behaviour/2.0.0/unhealthy"
-check_every_command accepted
+if [ "$breakage" = resume ]; then
+  cut_during_health_check
+  check_every_command resumed --resume
+else
+  check_every_command refused
+  rm "$work/behaviour/2.0.0/unhealthy"
+  check_every_command accepted
+fi
 [ "$failures" -eq 0 ]

@@ -13,9 +13,14 @@ check_first_installs() {
   refuses "a first version that does not start" "server 1.0.0 was refused, no version is active" server
   rm "$work/behaviour/1.0.0/broken"
   publish web 1.0.0
+  rm -r "$work/root" && mkdir "$work/root"
+  umask 000
   accepts "first installation of the server" "server 1.0.0 none" server
+  umask 077
   accepts "first installation of the site" "web 1.0.0 none" web
+  umask 022
   holds "nothing installed is writable by others" test -z "$(find "$work/root" ! -type l -perm /022)"
+  holds "everything installed is readable by the services" test -z "$(find "$work/root" ! -type l ! -perm -044)"
   accepts "the active version again" "server 1.0.0 none" server
   refuses "a rollback without previous version" "has no previous version" --rollback server
   publish server 1.1.0
@@ -44,6 +49,10 @@ check_arguments() {
   adapt "$work/playdqmj1-install" TOOLS="(curl absent-a gpg absent-b)"
   refuses "missing commands" "missing commands, install them first: absent-a absent-b" server
   mv "$work/complete" "$work/playdqmj1-install"
+  touch "$work/state/not-enabled"
+  refuses "an update while the return at start is not enabled" "run systemctl enable playdqmj1-resume.service" server 1.2.0
+  refuses "a rollback while the return at start is not enabled" "run systemctl enable playdqmj1-resume.service" --rollback web
+  rm "$work/state/not-enabled"
 }
 
 check_proofs() {
@@ -136,8 +145,26 @@ repack() {
   seal server 2.0.0
 }
 
+check_unsafe_databases() {
+  local shared
+  shared="/dev/shm/playdqmj1-$$.sqlite"
+  publish server 2.0.0
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" DATABASE="$shared"
+  sqlite3 "$shared" "CREATE TABLE log(version)"
+  refuses "a database on a file system of its own" "/dev/shm is a file system of its own" server 2.0.0
+  rm "$shared"
+  mv "$work/complete" "$work/playdqmj1-install"
+  sqlite3 "$work/var/playdqmj1.sqlite" "ALTER TABLE schema_meta RENAME COLUMN version TO other"
+  refuses "a schema that is unreadable" "is unreadable, server is left as it is" server 2.0.0
+  sqlite3 "$work/var/playdqmj1.sqlite" "ALTER TABLE schema_meta RENAME COLUMN other TO version"
+}
+
 check_failed_health() {
   local before
+  touch "$work/behaviour/2.0.0/other-build"
+  refuses "an answer of another build" "in http://127.0.0.1:9090/metrics is missing" server 2.0.0
+  rm "$work/behaviour/2.0.0/other-build"
   before=$(rows log)
   publish server 2.0.0 chmod 7755 playdqmj1-server deploy
   touch "$work/behaviour/2.0.0/unhealthy"
@@ -161,7 +188,7 @@ check_failed_health() {
     test "$(stat -c '%u %g %a' "$work/var/playdqmj1.sqlite")" = "65534 65534 600"
   holds "the migrated database and its later writes are kept" kept_database_holds "$before 2.0.0"
   holds "the service is stopped before its database is replaced" \
-    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')" = "cat reset-failed restart stop reset-failed restart"
+    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')" = "cat is-enabled reset-failed restart stop reset-failed restart"
   rm "$work/behaviour/2.0.0/broken" "$work/behaviour/2.0.0/unhealthy"
   accepts "the same version once it is healthy" "server 2.0.0 1.2.0" server 2.0.0
   refuses "a rollback across a migration" "1.2.0 was refused, 2.0.0 is active again" --rollback server
@@ -172,6 +199,9 @@ check_failed_health() {
   touch "$work/behaviour/1.3.0/unhealthy"
   refuses "a site that does not answer" "web 1.3.0 was refused, 1.0.0 is active again" web
   rm "$work/behaviour/1.3.0/unhealthy"
+  touch "$work/behaviour/1.3.0/other-site"
+  refuses "a site of another version" "does not serve $work/root/current/web/site/version.json with its security headers" web
+  rm "$work/behaviour/1.3.0/other-site"
   touch "$work/behaviour/1.3.0/without-policy"
   refuses "a site without its security headers" "does not serve $work/root/current/web/site/version.json with its security headers" web
 }
@@ -241,7 +271,7 @@ check_unfinished_return() {
   mv "$work/moved" "$work/backups"
   run --status
   holds "the status names the unfinished return" \
-    test "$(sed -n 2p <<< "$output")" = "server: the activation of 2.1.0 is not finished: unless a run is in progress, the next one returns to 2.0.0 first"
+    test "$(sed -n 2p <<< "$output")" = "server: the activation of 2.1.0 is not finished and waits for a choice: run playdqmj1-install --accept server to keep 2.1.0 if it answers, --rollback server to return to 2.0.0, or server <version> to replace it by a newer version"
   after_start 2.1.0 ':'
   accepts "a rollback finishes the return and goes no further" "server 2.0.0 1.2.0" --rollback server
   holds "the copy is back once it is found" test "$(rows log)" = "$before 2.0.0"
@@ -296,6 +326,7 @@ check_first_installs
 check_arguments
 check_proofs
 check_archives
+check_unsafe_databases
 check_failed_health
 check_hostile_service
 check_unfinished_return

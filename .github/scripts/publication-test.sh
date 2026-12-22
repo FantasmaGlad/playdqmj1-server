@@ -32,6 +32,7 @@ echo "$*" >> "$WORK/calls"
 case "$1 $2" in
   "attestation verify")
     [ "$6" = --repo ] && [ "$8" = --cert-identity ] && [ "${10}" = --source-ref ] && [ "${12}" = --source-digest ]
+    [ "${14}" = --deny-self-hosted-runners ]
     [ "$(cat "$5")" = "$7 $9 ${11} ${13} $(sha256sum "$3" | cut -d ' ' -f 1)" ]
     ;;
   "release create") ;;
@@ -94,27 +95,42 @@ check_verification() {
   check "an attestation of another tag" "is not attested by $identity" "${run[@]}"
 }
 
+check_notes() {
+  local notes="$scripts/../release/notes.md" fingerprint
+  fingerprint=$(gpg --batch --quiet --show-keys --with-colons "$scripts/../release/playdqmj1-release-key.asc" | awk -F: '$1 == "fpr" {print $10; exit}')
+  check "the notes give the fingerprint of the release key" accepted grep -qxF "\`$fingerprint\`" <(tr -d ' ' < "$notes")
+  check "the notes accept a signature of this key only" accepted grep -qF 'gpgv --keyring ./release.gpg SHA256SUMS.asc SHA256SUMS &&' "$notes"
+}
+
 check_draft() {
-  local run=("$scripts/draft-release.sh" "$work/dist" v1.0.0 "$scripts/../release/notes.md")
+  local run verified
   create_files
   "$scripts/verify-release.sh" "$work/dist" v1.0.0 "$commit" > /dev/null
+  verified=$(sha256sum < "$work/dist/SHA256SUMS" | cut -d ' ' -f 1)
+  run=("$scripts/draft-release.sh" "$work/dist" v1.0.0 "$scripts/../release/notes.md" "$verified")
   : > "$work/calls"
   : > "$work/releases"
   check "a first draft" "draft created" "${run[@]}"
   check "the release is only a draft" accepted grep -E '^release create v1\.0\.0 .*--draft --verify-tag ' "$work/calls"
-  check "nothing publishes the release" "" test -z "$(grep -E 'release edit|--draft=false|PATCH' "$work/calls" || true)"
+  check "nothing publishes the release" accepted test -z "$(grep -E 'release edit|--draft=false|PATCH' "$work/calls" || true)"
   echo "41 true" > "$work/releases"
   check "a former draft is replaced" "removed the former draft 41" "${run[@]}"
   echo "42 false" > "$work/releases"
   : > "$work/calls"
   check "a published release" "already published" "${run[@]}"
-  check "a published release is left alone" "" test -z "$(grep -E 'DELETE|release create' "$work/calls" || true)"
+  check "a published release is left alone" accepted test -z "$(grep -E 'DELETE|release create' "$work/calls" || true)"
+  echo extra > "$work/dist/extra"
+  check "a file added after verification" "the files to publish are not the verified ones" "${run[@]}"
+  rm "$work/dist/extra"
   echo altered >> "$work/dist/playdqmj1-server-linux-x86_64.tar.gz"
   check "a file altered after verification" "the files changed after verification" "${run[@]}"
+  verified=$(cd "$work/dist" && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum --)
+  echo "$verified" > "$work/dist/SHA256SUMS"
+  check "a file altered with its checksum" "is not the one that the verification wrote" "${run[@]}"
 }
 
 runs() {
-  jq -n --arg commit "$commit" --argjson app "$2" --arg status "$3" --arg conclusion "$4" --argjson count "$1" \
+  jq -n --arg commit "${5:-$commit}" --argjson app "$2" --arg status "$3" --arg conclusion "$4" --argjson count "$1" \
     '{check_runs: [range($count) | {head_sha: $commit, app: {id: $app}, status: $status, conclusion: $conclusion, html_url: "url"}]}' \
     > "$work/runs"
 }
@@ -129,8 +145,19 @@ check_ci() {
   check "a failed check" "did not succeed" "${run[@]}"
   runs 1 15368 in_progress ""
   check "a check that is not finished" "did not succeed" "${run[@]}"
+  runs 1 15368 completed success fedcba9876543210fedcba9876543210fedcba98
+  check "a check of another commit" "did not succeed" "${run[@]}"
   runs 1 99 completed success
   check "a check written by another application" "did not succeed" "${run[@]}"
+}
+
+check_tool() {
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\necho altered > "${*: -1}"\n' > "$work/bin/curl"
+  chmod +x "$work/bin/curl"
+  check "an altered cargo-cyclonedx" "FAILED" "$scripts/install-cyclonedx.sh" "$work/tools"
+  check "an altered cargo-cyclonedx is not installed" accepted test ! -e "$work/tools"
+  rm "$work/bin/curl"
 }
 
 compile() {
@@ -179,10 +206,15 @@ package() {
 }
 
 check_rebuild() {
+  local archive="$work/rebuilt/playdqmj1-server-linux-x86_64.tar.gz"
   local run=("$scripts/compare-release.sh" "$work/published" "$work/rebuilt" x86_64)
   package "$work/published" "cc 13.3.0" binary
   package "$work/rebuilt" "cc 13.3.0" binary
   check "the same files" "are rebuilt byte for byte" "${run[@]}"
+  gzip --decompress --stdout "$archive" | gzip -1 -n > "$work/fast" && mv "$work/fast" "$archive"
+  check "the same files compressed otherwise" "accepted ::warning title=Compressed otherwise::" "${run[@]}"
+  echo "not compressed" > "$archive"
+  check "a file that is not an archive" "not in gzip format" "${run[@]}"
   package "$work/rebuilt" "cc 13.3.0" other
   check "another binary from the same compilers" "differs from the published one, with the same compilers" "${run[@]}"
   package "$work/rebuilt" "cc 13.3.1" other
@@ -203,8 +235,10 @@ check_rebuild() {
 
 create_gh
 check_verification
+check_notes
 check_draft
 check_rebuild
 check_ci
+check_tool
 check_binaries
 [ "$failures" -eq 0 ]

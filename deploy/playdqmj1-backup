@@ -4,6 +4,7 @@ set -euo pipefail
 readonly DATABASE=/var/lib/playdqmj1/playdqmj1.sqlite
 readonly DIRECTORY=/var/backups/playdqmj1
 readonly READERS=playdqmj1-backup
+readonly PENDING=/srv/playdqmj1/pending
 readonly KEEP_DAYS=14
 readonly KEEP_COPIES=3
 
@@ -21,11 +22,19 @@ copy_database() {
   [ "$result" = ok ] || fail "the copy of $DATABASE fails its integrity check, no backup is kept: $result"
 }
 
+copies_in_use() {
+  local marker
+  for marker in "$PENDING"/*; do
+    [ ! -e "$marker" ] || sed -n 's/^copy=//p' "$marker" || return 1
+  done
+}
+
 remove_old_copies() {
-  local oldest name
+  local oldest name in_use
+  in_use=$(copies_in_use) || fail "$PENDING is unreadable, no copy is removed"
   oldest="playdqmj1-$(date --utc --date="$KEEP_DAYS days ago" +%Y%m%dT%H%M%S)"
   while IFS= read -r name; do
-    if [[ "$name" < "$oldest" ]]; then
+    if [[ "$name" < "$oldest" ]] && ! grep -qxF "$DIRECTORY/$name" <<< "$in_use"; then
       rm -f "${DIRECTORY:?}/$name"
     fi
   done < <(find "$DIRECTORY" -maxdepth 1 -type f -name 'playdqmj1-*.sqlite.zst' -printf '%f\n' \
@@ -48,5 +57,6 @@ chmod 0640 "$partial/$name"
 sync "$partial/$name"
 mv --no-clobber --no-target-directory "$partial/$name" "$DIRECTORY/$name"
 [ ! -e "$partial/$name" ] || fail "$DIRECTORY/$name already exists"
+sync "$DIRECTORY"
 remove_old_copies
 echo "$DIRECTORY/$name"

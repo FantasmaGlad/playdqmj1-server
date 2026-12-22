@@ -2,6 +2,7 @@
 Description=PlayDQMJ1 multiplayer server
 After=network-online.target
 Wants=network-online.target
+AssertFileIsExecutable=/srv/playdqmj1/current/server/playdqmj1-server
 
 [Service]
 Type=notify

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+mkdir -p /var/log/nginx
+for rank in 2 12 13 14 27; do
+  echo "198.51.100.7 GET /first-day" | gzip > "/var/log/nginx/access.log.$rank.gz"
+done
 "$(dirname "$(realpath "$0")")/deploy-models.sh"
 
 certs=/etc/nginx/certs
@@ -9,7 +13,7 @@ previous=/srv/playdqmj1/releases/web/0.9.0
 work=$(mktemp -d)
 failures=0
 api_headers=("cross-origin-resource-policy: cross-origin" "x-content-type-options: nosniff" "referrer-policy: no-referrer"
-  "content-security-policy: default-src 'none'; frame-ancestors 'none'")
+  "content-security-policy: default-src 'none'; frame-ancestors 'none'" "x-robots-tag: noindex")
 trap 'nginx -s quit; rm -rf "$work"' EXIT
 
 compressed() {
@@ -19,18 +23,18 @@ compressed() {
 }
 
 create_site() {
-  local site="$current/site" apex="$current/apex" key=apex/.well-known/openpgpkey/hu
-  mkdir -p "$site/assets" "$site/status" "$previous/site/assets" "$current/$key" "$current/apex/.well-known"
+  local site="$current/site"
+  mkdir -p "$site/assets" "$site/status" "$site/fr/status" "$previous/site/assets"
   compressed "$site/index.html" "<p>current site</p>"
   compressed "$site/status/index.html" "<p>status page</p>"
+  compressed "$site/fr/index.html" "<p>page en français</p>"
+  compressed "$site/fr/status/index.html" "<p>état du serveur</p>"
+  compressed "$site/404.html" "<p>no such page</p>"
   compressed "$site/assets/engine-AAAA.wasm" "current engine"
   compressed "$site/manifest.webmanifest" "{}"
   compressed "$previous/site/assets/shell-BBBB.js" "previous shell"
   compressed "$previous/site/old.html" "previous page"
   echo "User-agent: *" > "$site/robots.txt"
-  compressed "$apex/index.html" "<p>domain page</p>"
-  compressed "$apex/security.asc" "key"
-  echo key > "$current/$key/abc"
   chmod -R a+rX /srv/playdqmj1
   ln -sfn "$previous" /srv/playdqmj1/previous/web
 }
@@ -120,7 +124,12 @@ check_missing_files() {
   request play.example.org /old.html
   expect "page of the previous version" "http/2 404 " "cache-control: no-store"
   request play.example.org /absent
-  expect "absent page" "http/2 404 " "cache-control: no-store" "!cloudflare-cdn-cache-control"
+  expect "absent page" "http/2 404 " "cache-control: no-store" "!cloudflare-cdn-cache-control" "content-security-policy: default-src 'self'"
+  expect_text "absent page, in the site" "no such page" "$work/body"
+  request play.example.org /absent -H "Accept-Encoding: br"
+  expect "absent page in Brotli" "http/2 404 " "content-encoding: br" "cache-control: no-store"
+  request play.example.org /404.html
+  expect "the page of an absent address has no address" "http/2 404 "
   for path in /healthz /readyz /metrics; do
     request play.example.org "$path"
     expect "administration probe $path" "http/2 404 " "cache-control: no-store"
@@ -144,13 +153,14 @@ check_proxy() {
   expect "interface, address header of a known proxy" "seen: client=203.0.113.7 upgrade= connection= host=play.example.org"
 }
 
-check_apex() {
-  request example.org / -H "Accept-Encoding: br"
-  expect "domain page" "http/2 200 " "content-encoding: br" "!access-control-allow-origin"
-  request www.example.org /security.asc
-  expect "public key" "http/2 200 " "content-type: application/pgp-keys" "cache-control: public, max-age=3600"
-  request example.org /.well-known/openpgpkey/hu/abc
-  expect "key directory" "http/2 200 " "access-control-allow-origin: \*" "cache-control: public, max-age=3600"
+check_languages() {
+  local path
+  for path in /fr/ /fr/status; do
+    request play.example.org "$path" -H "Accept-Encoding: br"
+    expect "page $path" "http/2 200 " "content-encoding: br" "content-type: text/html" "cache-control: public, max-age=0, must-revalidate"
+  done
+  request play.example.org /fr/status
+  expect_text "page of the language asked for" "état du serveur" "$work/body"
 }
 
 check_refusals() {
@@ -204,6 +214,70 @@ check_addresses() {
   fi
 }
 
+microseconds() {
+  local value
+  value=$(systemd-analyze cat-config systemd/journald.conf | sed -n "s/^$1=//p" | tail -n 1)
+  systemd-analyze timespan "$value" | awk 'NR == 2 {print $2}'
+}
+
+report() {
+  if [ "$2" = yes ]; then
+    echo "OK $1"
+  else
+    echo "ERROR $1"
+    failures=$((failures + 1))
+  fi
+}
+
+create_systemctl() {
+  mkdir "$work/bin"
+  cat > "$work/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  "is-active --quiet nginx.service") [ ! -e /run/nginx-is-stopped ] ;;
+  "kill --kill-whom=main --signal=USR1 nginx.service") kill -USR1 "$(cat /run/nginx.pid)" ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x "$work/bin/systemctl"
+}
+
+rotate_after_a_day() {
+  local yesterday
+  yesterday=$(date --date=yesterday +%Y-%-m-%-d-%-H:%-M:%-S)
+  printf 'logrotate state -- version 2\n"/var/log/nginx/access.log" %s\n"/var/log/nginx/error.log" %s\n' \
+    "$yesterday" "$yesterday" > "$work/rotations"
+  PATH="$work/bin:$PATH" logrotate --state "$work/rotations" /etc/logrotate.d/nginx
+}
+
+first_day_is_kept() {
+  [ -n "$(find /var/log/nginx -type f -exec zgrep -q "GET /first-day" {} \; -print -quit)" ]
+}
+
+check_logs() {
+  local days=0
+  create_systemctl
+  report "the ranks above twelve left by the Debian package are removed, the others wait for their turn" \
+    "$([ "$(find /var/log/nginx -name '*.gz' -printf '%f\n' | sort | paste -sd ' ')" = "access.log.12.gz access.log.2.gz" ] && echo yes)"
+  request play.example.org /first-day
+  report "a request is written to the log" "$(first_day_is_kept && echo yes)"
+  while first_day_is_kept && [ "$days" -lt 20 ]; do
+    rotate_after_a_day
+    days=$((days + 1))
+  done
+  report "an address leaves the logs of nginx in less than fourteen days, without a newer request: $days days" \
+    "$([ "$days" -gt 1 ] && [ "$days" -lt 14 ] && echo yes)"
+  sleep 1
+  request play.example.org /after-rotation
+  report "nginx writes to the new log after a rotation" "$(grep -q "GET /after-rotation" /var/log/nginx/access.log && echo yes)"
+  touch /run/nginx-is-stopped
+  report "a rotation succeeds while nginx is stopped" "$(rotate_after_a_day && echo yes)"
+  rm /run/nginx-is-stopped
+  report "the logs are closed to others" "$([ -z "$(find /var/log/nginx -type f -perm /007)" ] && echo yes)"
+  report "an address leaves the journal in less than fourteen days" \
+    "$([ "$(($(microseconds MaxFileSec) + $(microseconds MaxRetentionSec)))" -lt "$((14 * 86400 * 1000000))" ] && echo yes)"
+}
+
 create_site
 create_upstream
 nginx -t -q
@@ -211,9 +285,10 @@ nginx
 check_encodings
 check_missing_files
 check_proxy
-check_apex
+check_languages
 check_refusals
 check_loopback
 check_addresses
+check_logs
 check_stopped_server
 [ "$failures" -eq 0 ]

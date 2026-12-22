@@ -66,9 +66,13 @@ case "$url" in
     ;;
   */metrics)
     answers || exit 22
+    [ ! -e "$WORK/behaviour/$running/other-build" ] || echo 0000000 > "$WORK/state/revision"
     printf 'playdqmj1_ready 1\nplaydqmj1_build_info{version="%s",revision="%s"} 1\n' "$running" "$(cut -c 1-7 "$WORK/state/revision")"
     ;;
-  */version.json) cat "$WORK/root/current/web/site/version.json" ;;
+  */version.json)
+    [ ! -e "$WORK/behaviour/$(basename "$(readlink "$WORK/root/current/web")")/other-site" ] || printf other
+    cat "$WORK/root/current/web/site/version.json"
+    ;;
   *:8088/)
     behaviour="$WORK/behaviour/$(basename "$(readlink "$WORK/root/current/web")")"
     [ ! -e "$behaviour/unhealthy" ] || exit 22
@@ -102,6 +106,14 @@ set -euo pipefail
 echo "$*" >> "$WORK/state/systemctl"
 database="$WORK/var/playdqmj1.sqlite"
 case "$1" in
+  is-enabled) [ ! -e "$WORK/state/not-enabled" ] ;;
+  show)
+    if [ -e "$WORK/state/unit-state" ]; then
+      cat "$WORK/state/unit-state"
+    else
+      [ -e "$WORK/state/running" ] && echo active || echo inactive
+    fi
+    ;;
   stop)
     [ ! -e "$WORK/state/no-stop" ] || exit 1
     rm -f "$WORK/state/running"
