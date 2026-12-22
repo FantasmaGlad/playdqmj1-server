@@ -2,11 +2,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use playdqmj1_core::proto::{
-    ALG_MASK_ED25519, CHALLENGE_NONCE_LEN, ClientAuth, PUBLIC_KEY_LEN, ProtoError, SIGNATURE_LEN,
-    ServerHello, SignatureAlgorithm, SignatureVerifier, verify_client_auth,
+    ALG_MASK_ED25519, CHALLENGE_NONCE_LEN, ClientAuth, KeyId, Nickname, PUBLIC_KEY_LEN, ProtoError,
+    SIGNATURE_LEN, ServerHello, SignatureAlgorithm, SignatureVerifier, verify_client_auth,
 };
 
 use crate::error::ServerError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Player {
+    pub key_id: KeyId,
+    pub public_key: [u8; PUBLIC_KEY_LEN],
+    pub alg: SignatureAlgorithm,
+    pub nickname: Nickname,
+}
+
+impl From<&ClientAuth> for Player {
+    fn from(auth: &ClientAuth) -> Self {
+        Self {
+            key_id: auth.key_id,
+            public_key: auth.public_key,
+            alg: auth.alg,
+            nickname: auth.nickname,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Ed25519Verifier;

@@ -8,6 +8,7 @@ use playdqmj1_core::proto::{
 
 use super::deadlines::{Deadlines, TurnDeadline};
 use super::{Delivery, PvpHub, SessionIdentity, lock};
+use crate::auth::Player;
 use crate::config::StorageLocation;
 use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
@@ -34,11 +35,14 @@ fn hub(turn_timeout: Duration) -> Result<PvpHub, Box<dyn std::error::Error>> {
 fn identity(hub: &PvpHub, seed: u8) -> Result<SessionIdentity, Box<dyn std::error::Error>> {
     let session_id = hub.allocate_session_id()?;
     hub.register_session(session_id)?;
-    Ok(SessionIdentity {
-        session_id,
-        key_id: KeyId::derive(SignatureAlgorithm::Ed25519, &[seed; 32]),
+    let alg = SignatureAlgorithm::Ed25519;
+    let player = Player {
+        key_id: KeyId::derive(alg, &[seed; 32]),
+        public_key: [seed; 32],
+        alg,
         nickname: Nickname::from_str_checked("Tester")?,
-    })
+    };
+    Ok(SessionIdentity { session_id, player })
 }
 
 fn team() -> Result<BattleTeamSnapshot, Box<dyn std::error::Error>> {

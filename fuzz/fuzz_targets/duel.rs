@@ -1,6 +1,8 @@
+use playdqmj1_server::auth::Player;
 use playdqmj1_server::proto::{
     BattleTeamSnapshot, ClientMessage, KeyId, League, MAX_FRAME_LEN, Nickname, ServerMessage,
-    SubmitTurnOrders, TeamMonster, decode_client_frame, decode_server_frame, encode_server_frame,
+    SignatureAlgorithm, SubmitTurnOrders, TeamMonster, decode_client_frame, decode_server_frame,
+    encode_server_frame,
 };
 use playdqmj1_server::pvp::{ActiveMatch, PlayerSeat, SessionId};
 use playdqmj1_server::rules::LoadedRules;
@@ -27,10 +29,14 @@ pub fn team() -> Option<BattleTeamSnapshot> {
 fn start() -> Option<ActiveMatch> {
     let team = team()?;
     let nickname = Nickname::from_str_checked("P").ok()?;
-    let [first, second] = SESSIONS.map(|session_id| PlayerSeat {
-        session_id,
-        key_id: KeyId([u8::try_from(session_id).unwrap_or(0); 16]),
-        nickname,
+    let [first, second] = [1, 2].map(|seed| PlayerSeat {
+        session_id: SESSIONS[usize::from(seed) - 1],
+        player: Player {
+            key_id: KeyId([seed; 16]),
+            public_key: [seed; 32],
+            alg: SignatureAlgorithm::Ed25519,
+            nickname,
+        },
     });
     Some(ActiveMatch::new(
         1,

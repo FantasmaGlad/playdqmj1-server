@@ -7,6 +7,7 @@ use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::RatingOutcome;
 use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use rusqlite::OptionalExtension;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -73,13 +74,15 @@ fn play(store: &StorageHandle, match_id: u64) -> TestResult<oneshot::Receiver<Ra
     Ok(store.try_record_match(MatchRecord {
         match_id,
         league: League::Vanilla,
-        p0_key_id: player(1).key_id,
-        p1_key_id: player(2).key_id,
+        players: [1, 2].map(|seed| PlayerUpsert {
+            seen_at_s: 200,
+            ..player(seed)
+        }),
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
         winning_species: [Some(1), None, None],
-        finished_at_s: 100,
+        finished_at_s: 200,
     })?)
 }
 
@@ -113,6 +116,16 @@ async fn play_through_one_refusal(
     wait_until(|| store.error_count() > refusals).await?;
     external.execute_batch("COMMIT")?;
     Ok(receipt.await?)
+}
+
+fn first_seen(conn: &rusqlite::Connection, seed: u16) -> TestResult<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT first_seen_s FROM players WHERE key_id = ?1",
+            [player(seed).key_id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn wal_bytes(database: &Path) -> TestResult<u64> {
@@ -193,6 +206,24 @@ async fn each_outage_gets_the_whole_retry_budget() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_result_registers_players_whose_login_was_lost() -> TestResult {
+    let database = Database::new("registration")?;
+    let store = database.open(65_536)?;
+    assert_eq!(play(&store, 1)?.await?.p0_delta, 16);
+    store.flush().await?;
+    let standings = store.snapshots();
+    let names: Vec<_> = standings
+        .vanilla
+        .entries
+        .iter()
+        .map(|entry| entry.nickname.as_str())
+        .collect();
+    assert_eq!(names, ["P1", "P2"]);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_journal_shrinks_after_a_long_reader() -> TestResult {
     const LIMIT: u64 = 16 * 1024 * 1024;
     let database = Database::new("journal")?;
@@ -231,17 +262,35 @@ async fn pruning_spares_connected_players() -> TestResult {
         }
     }
     let external = rusqlite::Connection::open(database.path())?;
-    let stored = |seed: u16| {
-        external.query_row(
-            "SELECT EXISTS(SELECT 1 FROM players WHERE key_id = ?1)",
-            [player(seed).key_id.as_bytes().as_slice()],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    assert!(stored(1)? && stored(2)?);
-    assert!(!stored(3)?);
+    for seed in [1, 2] {
+        assert_eq!(first_seen(&external, seed)?, Some(100));
+    }
+    assert_eq!(first_seen(&external, 3)?, None);
     assert_eq!(play(&store, 1)?.await?.p0_delta, 16);
     drop(leases);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pruning_spares_players_named_by_a_queued_result() -> TestResult {
+    let database = Database::new("awaited")?;
+    let store = database.open(64)?;
+    store.protect_connected(ConnectionLimiter::new(8, 8, 1));
+    for seed in 1..=3 {
+        store.try_upsert_player(player(seed))?;
+    }
+    store.flush().await?;
+    let external = rusqlite::Connection::open(database.path())?;
+    external.execute_batch(
+        "CREATE TABLE padding (bytes BLOB);
+         INSERT INTO padding VALUES (zeroblob(180 * 1024));",
+    )?;
+    assert_eq!(play(&store, 1)?.await?.p0_delta, 16);
+    for seed in [1, 2] {
+        assert_eq!(first_seen(&external, seed)?, Some(100));
+    }
+    assert_eq!(first_seen(&external, 3)?, None);
     store.shutdown().await?;
     Ok(())
 }

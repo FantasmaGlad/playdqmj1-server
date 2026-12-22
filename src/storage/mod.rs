@@ -1,5 +1,6 @@
 mod batch;
 mod inbox;
+mod players;
 mod prune;
 mod publisher;
 mod results;
@@ -16,6 +17,7 @@ use arc_swap::ArcSwap;
 use playdqmj1_core::proto::{KeyId, League, MatchEndReason, PUBLIC_KEY_LEN, SignatureAlgorithm};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::auth::Player;
 use crate::config::StorageLocation;
 use crate::error::ServerError;
 use crate::metrics::{Counter, Histogram};
@@ -60,7 +62,7 @@ impl LeaderboardSnapshots {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PlayerUpsert {
     pub key_id: KeyId,
     pub public_key: [u8; PUBLIC_KEY_LEN],
@@ -69,12 +71,23 @@ pub struct PlayerUpsert {
     pub seen_at_s: u64,
 }
 
-#[derive(Debug)]
+impl PlayerUpsert {
+    pub fn new(player: &Player, seen_at_s: u64) -> Self {
+        Self {
+            key_id: player.key_id,
+            public_key: player.public_key,
+            alg: player.alg,
+            nickname: player.nickname.as_str().to_owned(),
+            seen_at_s,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct MatchRecord {
     pub match_id: u64,
     pub league: League,
-    pub p0_key_id: KeyId,
-    pub p1_key_id: KeyId,
+    pub players: [PlayerUpsert; 2],
     pub winner_side: u8,
     pub end_reason: MatchEndReason,
     pub turns: u16,
@@ -86,7 +99,7 @@ pub struct MatchRecord {
 pub(crate) enum StorageCommand {
     UpsertPlayer(PlayerUpsert),
     RecordMatch {
-        record: MatchRecord,
+        record: Box<MatchRecord>,
         reply: oneshot::Sender<RatingOutcome>,
         confirmed: Option<RecordedMatch>,
         _hold: Hold,
@@ -134,11 +147,12 @@ impl StorageHandle {
         &self,
         record: MatchRecord,
     ) -> Result<oneshot::Receiver<RatingOutcome>, ServerError> {
-        let hold = self.retention.hold([record.p0_key_id, record.p1_key_id])?;
+        let [p0, p1] = &record.players;
+        let hold = self.retention.hold([p0.key_id, p1.key_id])?;
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send(StorageCommand::RecordMatch {
-                record,
+                record: Box::new(record),
                 reply: tx,
                 confirmed: None,
                 _hold: hold,

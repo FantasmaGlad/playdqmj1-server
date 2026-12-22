@@ -231,12 +231,13 @@ mod tests {
     use axum::body::Bytes;
     use playdqmj1_core::proto::{
         BattleTeamSnapshot, ClientMessage, KeyId, League, Nickname, QueueJoin, ServerMessage,
-        TeamMonster, decode_server_frame,
+        SignatureAlgorithm, TeamMonster, decode_server_frame,
     };
     use tokio::sync::{Notify, mpsc};
     use tokio::time::{sleep, timeout};
 
     use super::*;
+    use crate::auth::Player;
     use crate::pvp::{RatingOutcome, SessionIdentity};
     use crate::storage::StorageCommand;
 
@@ -251,11 +252,13 @@ mod tests {
         hub.register_session(session_id)?;
         let (frames, received) = mpsc::channel(4);
         registry.insert(session_id, frames, Arc::new(Notify::new()));
-        let identity = SessionIdentity {
-            session_id,
+        let player = Player {
             key_id: KeyId([seed; 16]),
+            public_key: [seed; 32],
+            alg: SignatureAlgorithm::Ed25519,
             nickname: Nickname::from_str_checked("Player")?,
         };
+        let identity = SessionIdentity { session_id, player };
         let monster = TeamMonster {
             species_id: 1,
             level: 20,

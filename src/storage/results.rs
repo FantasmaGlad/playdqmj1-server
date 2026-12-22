@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Savepoint, params};
 use crate::error::ServerError;
 use crate::pvp::{INITIAL_RATING, RatingOutcome, compute_elo_update};
 use crate::storage::MatchRecord;
+use crate::storage::players::register_missing;
 
 pub(super) fn sql_integer(value: u64) -> Result<i64, ServerError> {
     i64::try_from(value)
@@ -47,7 +48,11 @@ pub(super) fn record_match(
             )
             .optional()?)
     };
-    let ratings = [rating(m.p0_key_id)?, rating(m.p1_key_id)?];
+    let [p0_key, p1_key] = m.players.each_ref().map(|player| player.key_id);
+    for player in &m.players {
+        register_missing(sp, player)?;
+    }
+    let ratings = [rating(p0_key)?, rating(p1_key)?];
     let new_players = ratings.iter().filter(|known| known.is_none()).count() as u64;
     let [p0, p1] = ratings.map(|known| known.unwrap_or(INITIAL_RATING));
     let elo = compute_elo_update(p0, p1, m.winner_side);
@@ -61,8 +66,8 @@ pub(super) fn record_match(
         params![
             match_id,
             league,
-            m.p0_key_id.as_bytes().as_slice(),
-            m.p1_key_id.as_bytes().as_slice(),
+            p0_key.as_bytes().as_slice(),
+            p1_key.as_bytes().as_slice(),
             i64::from(m.winner_side),
             i64::from(m.end_reason.as_u8()),
             i64::from(m.turns),
@@ -91,7 +96,7 @@ fn build_rating_updates(
     (
         RatingUpdate {
             league,
-            key_id: m.p0_key_id,
+            key_id: m.players[0].key_id,
             rating: elo.p0_new,
             species: if w0 == 1 {
                 m.winning_species
@@ -105,7 +110,7 @@ fn build_rating_updates(
         },
         RatingUpdate {
             league,
-            key_id: m.p1_key_id,
+            key_id: m.players[1].key_id,
             rating: elo.p1_new,
             species: if w1 == 1 {
                 m.winning_species
@@ -159,19 +164,15 @@ fn upsert_rating(sp: &Savepoint<'_>, u: &RatingUpdate) -> Result<(), ServerError
 
 #[cfg(test)]
 mod tests {
-    use playdqmj1_core::proto::{League, MatchEndReason};
+    use playdqmj1_core::proto::{League, MatchEndReason, SignatureAlgorithm};
 
     use super::*;
+    use crate::storage::PlayerUpsert;
     use crate::storage::schema::configure_and_migrate;
 
     fn database() -> Result<Connection, ServerError> {
         let conn = Connection::open_in_memory()?;
         configure_and_migrate(&conn, 4096)?;
-        conn.execute_batch(
-            "INSERT INTO players VALUES
-                 (x'01010101010101010101010101010101', x'01', 1, 'A', 1, 1),
-                 (x'02020202020202020202020202020202', x'02', 1, 'B', 1, 1);",
-        )?;
         Ok(conn)
     }
 
@@ -179,8 +180,13 @@ mod tests {
         MatchRecord {
             match_id,
             league: League::Vanilla,
-            p0_key_id: KeyId([1; 16]),
-            p1_key_id: KeyId([2; 16]),
+            players: [1, 2].map(|seed| PlayerUpsert {
+                key_id: KeyId([seed; 16]),
+                public_key: [seed; 32],
+                alg: SignatureAlgorithm::Ed25519,
+                nickname: format!("P{seed}"),
+                seen_at_s: finished_at_s.min(10),
+            }),
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 3,

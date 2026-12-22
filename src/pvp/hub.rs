@@ -2,11 +2,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::{
-    ClientMessage, KeyId, League, MatchEndReason, Nickname, ProtocolErrorFrame, ServerMessage,
-    SubmitTurnOrders,
+    ClientMessage, League, MatchEndReason, ProtocolErrorFrame, ServerMessage, SubmitTurnOrders,
 };
 
-use crate::auth::random_u32;
+use crate::auth::{Player, random_u32};
 use crate::error::ServerError;
 use crate::pvp::match_state::{ActiveMatch, PlayerSeat};
 use crate::pvp::room::leave_waiting_room;
@@ -18,8 +17,7 @@ pub type SessionId = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionIdentity {
     pub session_id: SessionId,
-    pub key_id: KeyId,
-    pub nickname: Nickname,
+    pub player: Player,
 }
 
 pub use settlement::Delivery;
@@ -286,8 +284,7 @@ pub(super) fn stop_spectating(lobby: &Lobby, match_id: u64, session_id: SessionI
 pub(super) fn seat_of(ident: SessionIdentity) -> PlayerSeat {
     PlayerSeat {
         session_id: ident.session_id,
-        key_id: ident.key_id,
-        nickname: ident.nickname,
+        player: ident.player,
     }
 }
 

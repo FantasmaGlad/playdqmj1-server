@@ -113,7 +113,7 @@ pub(crate) fn join_live_match_as_spectator(
         return Err(ServerError::RoomFull);
     }
     active.spectators.push(session_id);
-    let msg = match_started_frame(&active, 2, active.players[0].nickname);
+    let msg = match_started_frame(&active, 2, active.players[0].player.nickname);
     drop(active);
     guard
         .locations

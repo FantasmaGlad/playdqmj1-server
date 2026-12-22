@@ -7,7 +7,7 @@ use super::{Lobby, PvpHub, SessionId, lock};
 use crate::auth::unix_timestamp_secs;
 use crate::pvp::RatingOutcome;
 use crate::pvp::match_state::ActiveMatch;
-use crate::storage::MatchRecord;
+use crate::storage::{MatchRecord, PlayerUpsert};
 
 #[derive(Debug)]
 pub struct Delivery {
@@ -89,16 +89,17 @@ impl PvpHub {
         winner_side: u8,
         reason: MatchEndReason,
     ) -> Vec<Delivery> {
+        let finished_at_s = unix_timestamp_secs();
+        let players = active.players;
         let result = self.storage.try_record_match(MatchRecord {
             match_id: active.match_id,
             league: active.league,
-            p0_key_id: active.players[0].key_id,
-            p1_key_id: active.players[1].key_id,
+            players: players.map(|seat| PlayerUpsert::new(&seat.player, finished_at_s)),
             winner_side,
             end_reason: reason,
             turns: active.state.turn,
             winning_species: active.winning_species(winner_side),
-            finished_at_s: unix_timestamp_secs(),
+            finished_at_s,
         });
         match result {
             Ok(rx) => {

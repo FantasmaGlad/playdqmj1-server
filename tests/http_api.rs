@@ -304,30 +304,29 @@ async fn verify_websocket_pairs(addr: SocketAddr) -> TestResult {
 
 async fn seed(server: &ServerInstance) -> TestResult<MatchRecord> {
     let storage = server.storage();
-    let key = |i| KeyId::derive(SignatureAlgorithm::Ed25519, &[i; 32]);
+    let player = |i| PlayerUpsert {
+        key_id: KeyId::derive(SignatureAlgorithm::Ed25519, &[i; 32]),
+        public_key: [i; 32],
+        alg: SignatureAlgorithm::Ed25519,
+        nickname: format!("P{i}"),
+        seen_at_s: 1_750_000_000,
+    };
     for i in 1..=52 {
-        storage.try_upsert_player(PlayerUpsert {
-            key_id: key(i),
-            public_key: [i; 32],
-            alg: SignatureAlgorithm::Ed25519,
-            nickname: format!("P{i}"),
-            seen_at_s: 1_750_000_000,
-        })?;
+        storage.try_upsert_player(player(i))?;
     }
     let mut last = None;
     for i in 1..=51 {
         let record = MatchRecord {
             match_id: u64::from(i),
             league: League::Vanilla,
-            p0_key_id: key(i),
-            p1_key_id: key(52),
+            players: [player(i), player(52)],
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 4,
             finished_at_s: 1_750_000_001,
             winning_species: [Some(12), Some(7), None],
         };
-        drop(storage.try_record_match(MatchRecord { ..record })?);
+        drop(storage.try_record_match(record.clone())?);
         last = Some(record);
     }
     storage.flush().await?;
@@ -387,10 +386,7 @@ async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
         409
     );
     record.match_id += 1;
-    server
-        .storage()
-        .try_record_match(MatchRecord { ..record })?
-        .await?;
+    server.storage().try_record_match(record.clone())?.await?;
     let second = wait_for_matches(addr, 52).await?;
     assert_ne!(second.header("etag"), first.header("etag"));
     assert_eq!(get(addr, &next).await?.body, original.body);

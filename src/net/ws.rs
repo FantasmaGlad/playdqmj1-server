@@ -16,7 +16,7 @@ use playdqmj1_core::proto::{
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 
-use crate::auth::{AuthChallenge, unix_timestamp_secs};
+use crate::auth::{AuthChallenge, Player, unix_timestamp_secs};
 use crate::error::ServerError;
 use crate::net::limits::{ConnectionLimiter, FrameRateLimiter, IpLease, KeyLease};
 use crate::pvp::{Delivery, PvpHub, SessionId, SessionIdentity};
@@ -287,7 +287,8 @@ async fn authenticate_socket(
         return None;
     };
     let now_s = unix_timestamp_secs();
-    persist_authenticated_player(socket, state, &auth, now_s).await?;
+    let player = Player::from(&auth);
+    persist_authenticated_player(socket, state, PlayerUpsert::new(&player, now_s)).await?;
     let Ok(session_id) = state.hub.allocate_session_id() else {
         let _ = send_error(
             socket,
@@ -309,29 +310,14 @@ async fn authenticate_socket(
     {
         return None;
     }
-    Some((
-        SessionIdentity {
-            session_id,
-            key_id: auth.key_id,
-            nickname: auth.nickname,
-        },
-        key_lease,
-    ))
+    Some((SessionIdentity { session_id, player }, key_lease))
 }
 
 async fn persist_authenticated_player(
     socket: &mut WebSocket,
     state: &WsState,
-    auth: &playdqmj1_core::proto::ClientAuth,
-    now_s: u64,
+    upsert: PlayerUpsert,
 ) -> Option<()> {
-    let upsert = PlayerUpsert {
-        key_id: auth.key_id,
-        public_key: auth.public_key,
-        alg: auth.alg,
-        nickname: auth.nickname.as_str().to_string(),
-        seen_at_s: now_s,
-    };
     if let Err(err) = state.storage.try_upsert_player(upsert) {
         tracing::warn!(error = %err, "rejecting auth due to storage pressure");
         let (code, detail) = match err {
