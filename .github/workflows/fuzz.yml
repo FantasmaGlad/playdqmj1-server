@@ -14,7 +14,7 @@ env:
   FUZZ_TOOLCHAIN: nightly-2026-12-20
 
 concurrency:
-  group: fuzz-${{ github.ref }}
+  group: fuzz-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
