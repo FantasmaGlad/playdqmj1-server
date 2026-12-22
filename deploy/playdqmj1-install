@@ -1,0 +1,619 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+readonly RELEASE_FINGERPRINT=7AF3AFFCF7102D5D244F1D6F73F4573A6E278260
+readonly OWNER=https://github.com/FantasmaGlad
+readonly KEY_URL=https://raw.githubusercontent.com/FantasmaGlad/playdqmj1-server/main/.github/release/playdqmj1-release-key.asc
+readonly ISSUER=https://token.actions.githubusercontent.com
+readonly ROOT=/srv/playdqmj1
+readonly DATABASE=/var/lib/playdqmj1/playdqmj1.sqlite
+readonly BACKUP=/usr/local/sbin/playdqmj1-backup
+readonly PENDING=/srv/playdqmj1/pending
+readonly LOCK=/run/playdqmj1-install.lock
+readonly SERVICE=playdqmj1-server.service
+readonly ADMIN=http://127.0.0.1:9090
+readonly SITE=http://127.0.0.1:8088
+readonly TOOLS=(curl gpg cosign sha256sum tar zstd sqlite3 flock logger systemctl)
+readonly MAX_PROOF_BYTES=1048576
+readonly MAX_ARCHIVE_BYTES=134217728
+readonly MAX_TREE_BYTES=268435456
+readonly BLOCK_BYTES=4096
+readonly HEALTH_ATTEMPTS=20
+
+component=
+staging=
+activating=no
+recovered=
+refused=
+former=
+former_previous=
+schema=
+copy=
+moving=
+
+usage() {
+  cat <<'USAGE'
+Usage: playdqmj1-install server|web [version]
+       playdqmj1-install --rollback server|web
+       playdqmj1-install --status
+
+Installs the latest published release, or the given version, of a component.
+--rollback returns to the version that was active before.
+--status prints the active and the previous version of each component.
+An activation that was interrupted is undone first, whatever the command.
+USAGE
+}
+
+say() {
+  echo "$1" || :
+  logger --tag playdqmj1-install --priority daemon.info -- "$1" || :
+}
+
+complain() {
+  echo "ERROR: $1" >&2 || :
+  logger --tag playdqmj1-install --priority daemon.err -- "$1" || :
+}
+
+fail() {
+  complain "$1"
+  exit 1
+}
+
+require_tools() {
+  local tool missing=()
+  [ "$(id -u)" -eq 0 ] || { echo "ERROR: root is required" >&2 && exit 1; }
+  for tool in "${TOOLS[@]}"; do
+    command -v "$tool" > /dev/null || missing+=("$tool")
+  done
+  if [ "$component" = web ] && ! command -v nginx > /dev/null; then
+    missing+=(nginx)
+  fi
+  [ "${#missing[@]}" -eq 0 ] || { echo "ERROR: missing commands, install them first: ${missing[*]}" >&2 && exit 1; }
+}
+
+require_service() {
+  if [ "$component" = server ]; then
+    systemctl cat "$SERVICE" > /dev/null 2>&1 || fail "$SERVICE is not installed: install the unit files first"
+    [ -x "$BACKUP" ] || fail "$BACKUP is not installed"
+  fi
+}
+
+take_lock() {
+  exec 9> "$LOCK"
+  flock --nonblock 9 || { echo "ERROR: another run holds $LOCK" >&2 && exit 1; }
+}
+
+version_at() {
+  if [ -L "$1" ]; then
+    basename "$(readlink "$1")"
+  fi
+}
+
+is_version() {
+  [[ "$1" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
+}
+
+older() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort --version-sort | head -n 1)" = "$1" ]
+}
+
+latest_version() {
+  local target
+  target=$(curl --fail --silent --show-error --proto '=https' --max-time 30 --retry 3 --head \
+    --output /dev/null --write-out '%{redirect_url}' "$OWNER/playdqmj1-$component/releases/latest") \
+    || fail "the latest release of playdqmj1-$component could not be read"
+  case "$target" in
+    "$OWNER/playdqmj1-$component/releases/tag/v"*) echo "${target##*/v}" ;;
+    *) fail "playdqmj1-$component has no published release" ;;
+  esac
+}
+
+archive_name() {
+  case "$component" in
+    server) echo "playdqmj1-server-linux-$(uname -m).tar.gz" ;;
+    web) echo "playdqmj1-web-$1.tar.zst" ;;
+  esac
+}
+
+download() {
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 600 --retry 3 --max-filesize "$3" "$1" --output "$2" \
+    || fail "$1 could not be downloaded"
+}
+
+check_signature() {
+  local home="$staging/gnupg" status good key primary
+  mkdir -m 0700 "$home"
+  gpg --homedir "$home" --batch --quiet --no-autostart --import "$staging/release-key.asc" 2> /dev/null \
+    || fail "$KEY_URL holds no usable public key"
+  status=$(gpg --homedir "$home" --batch --no-autostart --status-fd 1 \
+    --verify "$staging/SHA256SUMS.asc" "$staging/SHA256SUMS" 2> /dev/null) || status+=$'\nrefused'
+  if grep -qE '^\[GNUPG:\] REVKEYSIG ' <<< "$status"; then
+    fail "SHA256SUMS is signed by a revoked key"
+  fi
+  if grep -qE '^\[GNUPG:\] (EXPKEYSIG|EXPSIG) ' <<< "$status"; then
+    fail "SHA256SUMS is signed by an expired key or carries an expired signature"
+  fi
+  good=$(awk '$2 == "GOODSIG" {print $3}' <<< "$status")
+  key=$(awk '$2 == "VALIDSIG" {print $3}' <<< "$status")
+  primary=$(awk '$2 == "VALIDSIG" {print $12}' <<< "$status")
+  if [[ "$status" == *$'\nrefused' || -z "$good" || "$good" != "${key: -16}" ]]; then
+    fail "SHA256SUMS carries no valid signature of the release key $RELEASE_FINGERPRINT"
+  fi
+  [ "$primary" = "$RELEASE_FINGERPRINT" ] || fail "SHA256SUMS is signed by $primary, not by the release key $RELEASE_FINGERPRINT"
+}
+
+check_sum() {
+  local expected actual
+  expected=$(awk -v name="$1" '$2 == name || $2 == "*" name {print $1}' "$staging/SHA256SUMS")
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "SHA256SUMS does not list $1 exactly once"
+  actual=$(sha256sum "$staging/$1" | cut -d ' ' -f 1)
+  [ "$actual" = "$expected" ] || fail "$1 does not match its checksum in SHA256SUMS"
+}
+
+check_attestation() {
+  local identity options=() help
+  identity="$OWNER/playdqmj1-$component/.github/workflows/release.yml@refs/tags/v$2"
+  help=$(cosign verify-blob-attestation --help 2>&1) || fail "cosign does not verify blob attestations: install version 2.4 or later"
+  if [[ "$help" == *--new-bundle-format* ]]; then
+    options+=(--new-bundle-format)
+  fi
+  TUF_ROOT="$staging/sigstore" cosign verify-blob-attestation "${options[@]}" \
+    --bundle "$staging/$1.sigstore.json" --certificate-identity "$identity" \
+    --certificate-oidc-issuer "$ISSUER" --type https://slsa.dev/provenance/v1 \
+    "$staging/$1" > "$staging/cosign.log" 2>&1 \
+    || fail "$1 is not attested by $identity: $(tail -n 1 "$staging/cosign.log")"
+}
+
+check_members() {
+  local kinds names name
+  kinds=$(tar --list --verbose --absolute-names --file "$1" | cut -c 1 | sort -u | tr -d '\n') || fail "$1 is not a readable archive"
+  [[ "$kinds" =~ ^-?d?$ ]] || fail "$1 holds an entry that is neither a file nor a directory"
+  names=$(tar --list --absolute-names --quoting-style=escape --file "$1")
+  while IFS= read -r name; do
+    [[ "$name" =~ ^[A-Za-z0-9._+@~/-]+$ ]] || fail "$1 holds an unexpected name: $name"
+    case "/$name/" in
+      //* | */../*) fail "$1 holds a path that leaves the archive: $name" ;;
+    esac
+  done <<< "$names"
+}
+
+check_size() {
+  local size
+  size=$(tar --list --verbose --numeric-owner --absolute-names --file "$1" \
+    | awk -v block="$BLOCK_BYTES" '{total += $3 + block} END {printf "%.0f", total}') || fail "$1 is not a readable archive"
+  [ "$size" -le "$MAX_TREE_BYTES" ] \
+    || fail "$(basename "$1") takes $size bytes once extracted, more than the limit of $MAX_TREE_BYTES: nothing was extracted"
+}
+
+read_field() {
+  sqlite3 -readonly :memory: "SELECT json_extract(readfile('$1/version.json'), '\$.$2')"
+}
+
+check_description() {
+  local tree=$1 version=$2 name target
+  [ "$(read_field "$tree" version)" = "$version" ] || fail "version.json does not describe version $version"
+  if [ "$component" = server ]; then
+    name=$(read_field "$tree" name)
+    target=$(read_field "$tree" target)
+    [ "$name $target" = "playdqmj1-server $(uname -m)-unknown-linux-gnu" ] \
+      || fail "version.json describes $name for $target"
+    [ -x "$tree/playdqmj1-server" ] || fail "the archive holds no executable playdqmj1-server"
+  else
+    [[ -s "$tree/site/version.json" && -s "$tree/headers.conf" ]] || fail "the archive holds no site"
+  fi
+}
+
+fetch_release() {
+  local version=$1 archive source
+  archive=$(archive_name "$version")
+  source="$OWNER/playdqmj1-$component/releases/download/v$version"
+  staging=$(mktemp -d "$ROOT/releases/$component/.staging.XXXXXX")
+  download "$KEY_URL" "$staging/release-key.asc" "$MAX_PROOF_BYTES"
+  download "$source/SHA256SUMS" "$staging/SHA256SUMS" "$MAX_PROOF_BYTES"
+  download "$source/SHA256SUMS.asc" "$staging/SHA256SUMS.asc" "$MAX_PROOF_BYTES"
+  check_signature
+  download "$source/$archive.sigstore.json" "$staging/$archive.sigstore.json" "$MAX_PROOF_BYTES"
+  check_sum "$archive.sigstore.json"
+  download "$source/$archive" "$staging/$archive" "$MAX_ARCHIVE_BYTES"
+  check_sum "$archive"
+  check_attestation "$archive" "$version"
+  check_members "$staging/$archive"
+  check_size "$staging/$archive"
+  mkdir "$staging/tree"
+  tar --extract --no-same-owner --no-same-permissions --file "$staging/$archive" --directory "$staging/tree"
+  chmod --recursive u=rwX,go=rX,ug-s,-t "$staging/tree"
+  check_description "$staging/tree" "$version"
+  sync --file-system "$staging/tree"
+  mv --no-target-directory "$staging/tree" "$ROOT/releases/$component/$version"
+  say "$component $version: signature, checksum and provenance verified"
+}
+
+point() {
+  local link=$1 version=$2
+  if [ -z "$version" ]; then
+    rm -f "$link"
+  else
+    ln --symbolic --force --no-dereference "$ROOT/releases/$component/$version" "$link.new"
+    mv --no-target-directory "$link.new" "$link"
+  fi
+}
+
+query() {
+  sqlite3 -readonly -cmd '.timeout 10000' "$DATABASE" "$1"
+}
+
+schema_version() {
+  local tables
+  tables=$(query "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'") || return 1
+  if [ "$tables" = 0 ]; then
+    echo 0
+  else
+    query 'SELECT COALESCE(MAX(version), 0) FROM schema_meta'
+  fi
+}
+
+state_directory() {
+  realpath "$(dirname "$DATABASE")"
+}
+
+save_database() {
+  local directory
+  if [ -e "$DATABASE" ] || [ -L "$DATABASE" ]; then
+    directory=$(state_directory) || fail "the directory of $DATABASE is unreadable, $component is left as it is"
+    [ "$(stat --format=%d "$directory")" = "$(stat --format=%d "$directory/..")" ] \
+      || fail "$directory is a file system of its own: the database could not be put back after a refused migration, $component is left as it is"
+    copy=$("$BACKUP") || fail "the database could not be saved, $component is left as it is"
+    schema=$(schema_version) || fail "the schema of $DATABASE is unreadable, $component is left as it is"
+    say "database saved in $copy, schema $schema"
+  fi
+}
+
+write_marker() {
+  local marker="$PENDING/$component"
+  printf '%s=%s\n' refused "$refused" former "$former" former_previous "$former_previous" \
+    schema "$schema" copy "$copy" moving "$moving" > "$marker.new" \
+    && sync "$marker.new" \
+    && mv --no-target-directory "$marker.new" "$marker" \
+    && sync "$PENDING"
+}
+
+clear_marker() {
+  sync "$ROOT/current" "$ROOT/previous" \
+    && rm -f "${PENDING:?}/${component:?}" "${PENDING:?}/${component:?}.new" \
+    && sync "$PENDING"
+}
+
+read_marker() {
+  local name value path='^(/[A-Za-z0-9._/-]+)?$'
+  while IFS='=' read -r name value; do
+    case "$name" in
+      refused | former | former_previous | schema | copy | moving) printf -v "$name" '%s' "$value" ;;
+      *) return 1 ;;
+    esac
+  done < "$PENDING/$component"
+  is_version "$refused" || return 1
+  [ -z "$former" ] || is_version "$former" || return 1
+  [ -z "$former_previous" ] || is_version "$former_previous" || return 1
+  [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path ]]
+}
+
+return_database() {
+  local directory now
+  if ! systemctl stop "$SERVICE"; then
+    complain "$SERVICE did not stop, the database is left as it is"
+    return 1
+  fi
+  [ -n "$copy" ] || return 0
+  if ! directory=$(state_directory); then
+    complain "the directory of $DATABASE is unreadable"
+    return 1
+  fi
+  if half_moved "$directory/$(basename "$DATABASE")"; then
+    swap_database "$directory/$(basename "$DATABASE")" "$moving"
+    return
+  fi
+  now=$(schema_version) || now=unreadable
+  if [ "$now" = "$schema" ]; then
+    say "schema $schema unchanged, the database is kept"
+  else
+    say "schema went from $schema to $now"
+    put_back_copy "$directory"
+  fi
+}
+
+half_moved() {
+  local file=$1 suffix
+  [ -n "$moving" ] && [ -f "$moving/restored" ] || return 1
+  for suffix in -journal -wal -shm ''; do
+    if [ -e "$file$suffix" ] && [ -e "$moving/$(basename "$file")$suffix" ]; then
+      return 1
+    fi
+  done
+}
+
+put_back_copy() {
+  local directory=$1 parent prepared kept
+  parent=$(dirname "$directory") || return 1
+  if ! rm -rf "${parent:?}"/.playdqmj1-restore.* \
+    || ! prepared=$(mktemp -d "$parent/.playdqmj1-restore.XXXXXX") \
+    || ! prepare_copy "$directory" "$prepared/restored"; then
+    rm -rf "${parent:?}"/.playdqmj1-restore.*
+    complain "$copy could not be prepared, the database is left as it is"
+    return 1
+  fi
+  kept="$parent/playdqmj1-refused-$(date --utc +%Y%m%dT%H%M%S.%3NZ)"
+  if ! mv --no-target-directory "$prepared" "$kept"; then
+    complain "$kept could not be created, the database is left as it is"
+    return 1
+  fi
+  swap_database "$directory/$(basename "$DATABASE")" "$kept"
+}
+
+prepare_copy() {
+  local directory=$1 restored=$2 seen
+  zstd --quiet --decompress "$copy" -o "$restored" || return 1
+  seen=$(sqlite3 -readonly "file:$restored?immutable=1" 'PRAGMA integrity_check') || return 1
+  [ "$seen" = ok ] || return 1
+  chown --reference="$directory" "$restored" && chmod 0600 "$restored" && sync "$restored"
+}
+
+swap_database() {
+  local file=$1 kept=$2
+  say "the refused database and its later writes are moved to $kept"
+  moving=$kept
+  if ! write_marker || ! point "$ROOT/current/$component" '' || ! sync "$ROOT/current"; then
+    complain "the move could not be prepared, the database is left as it is"
+    return 1
+  fi
+  if ! move_database "$file" "$kept"; then
+    complain "$copy could not be put in place of $file, the refused database is there or in $kept"
+    return 1
+  fi
+  say "the database is restored from $copy"
+  moving=
+  write_marker
+}
+
+move_database() {
+  local file=$1 kept=$2 suffix
+  for suffix in -journal -wal -shm ''; do
+    if [ -e "$file$suffix" ] || [ -L "$file$suffix" ]; then
+      mv --no-target-directory "$file$suffix" "$kept/$(basename "$file")$suffix" || return 1
+    fi
+  done
+  mv --no-target-directory "$kept/restored" "$file" \
+    && sync "$kept" "$(dirname "$file")" "$(dirname "$kept")"
+}
+
+server_healthy() {
+  local tree revision build attempt
+  tree="$ROOT/current/server"
+  revision=$(read_field "$tree" revision)
+  build="playdqmj1_build_info{version=\"$(read_field "$tree" version)\",revision=\"${revision:0:7}\"} 1"
+  for ((attempt = 0; attempt < HEALTH_ATTEMPTS; attempt++)); do
+    if curl --fail --silent --max-time 5 --output /dev/null "$ADMIN/readyz" \
+      && curl --fail --silent --max-time 5 --max-filesize "$MAX_PROOF_BYTES" "$ADMIN/metrics" | grep -xF "$build" > /dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  complain "$ADMIN/readyz or $build in $ADMIN/metrics is missing"
+  return 1
+}
+
+site_healthy() {
+  local expected="$ROOT/current/web/site/version.json" headers attempt
+  for ((attempt = 0; attempt < HEALTH_ATTEMPTS; attempt++)); do
+    if headers=$(curl --fail --silent --max-time 5 --output /dev/null --dump-header - "$SITE/") \
+      && grep -qi '^content-security-policy:' <<< "$headers" \
+      && curl --fail --silent --max-time 5 --max-filesize "$MAX_PROOF_BYTES" "$SITE/version.json" | cmp --silent - "$expected"; then
+      return 0
+    fi
+    sleep 1
+  done
+  complain "$SITE does not serve $expected with its security headers"
+  return 1
+}
+
+healthy() {
+  case "$component" in
+    server) server_healthy ;;
+    web) site_healthy ;;
+  esac
+}
+
+start() {
+  case "$component" in
+    server)
+      systemctl reset-failed "$SERVICE" 2> /dev/null || :
+      systemctl restart "$SERVICE"
+      ;;
+    web) nginx -t -q && systemctl reload-or-restart nginx.service ;;
+  esac
+}
+
+revert() {
+  activating=no
+  if [ "$component" = server ] && ! return_database; then
+    complain "$component $refused was refused and the return to ${former:-no version} is not finished: correct the cause, then run playdqmj1-install again"
+    return 1
+  fi
+  if ! point "$ROOT/current/$component" "$former" || ! point "$ROOT/previous/$component" "$former_previous"; then
+    complain "$component $refused was refused and the links of $ROOT could not be changed: correct the cause, then run playdqmj1-install again"
+    return 1
+  fi
+  answer_again
+}
+
+answer_again() {
+  local answers=no
+  if [ -n "$former" ] && start && healthy; then
+    answers=yes
+  fi
+  if ! clear_marker; then
+    complain "$PENDING/$component could not be removed: the next run returns to ${former:-no version} again"
+    return 1
+  fi
+  if [ -z "$former" ]; then
+    complain "$component $refused was refused, no version is active"
+  elif [ "$answers" = yes ]; then
+    complain "$component $refused was refused, $former is active again"
+  else
+    complain "$component $refused was refused and $former does not answer: act by hand, see journalctl --unit $SERVICE"
+    return 1
+  fi
+}
+
+finish() {
+  local status=$?
+  trap '' INT TERM HUP PIPE
+  trap - EXIT
+  if [ "$activating" = yes ]; then
+    status=1
+    revert || :
+  fi
+  if [ -n "$staging" ]; then
+    rm -rf "${staging:?}"
+  fi
+  exit "$status"
+}
+
+recover() {
+  local requested=$component
+  trap '' INT TERM HUP PIPE
+  for component in server web; do
+    if [ -e "$PENDING/$component" ]; then
+      read_marker || fail "$PENDING/$component does not describe an activation: compare --status with the running version, then remove this file"
+      say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
+      revert || exit 1
+      recovered+=" $component"
+    fi
+  done
+  component=$requested
+  trap 'exit 1' INT TERM HUP PIPE
+}
+
+remove_old_releases() {
+  local directory version current previous
+  current=$(version_at "$ROOT/current/$component")
+  previous=$(version_at "$ROOT/previous/$component")
+  for directory in "$ROOT/releases/$component"/*/; do
+    version=$(basename "$directory")
+    if is_version "$version" && [ "$version" != "$current" ] && [ "$version" != "$previous" ]; then
+      rm -rf "${ROOT:?}/releases/$component/$version"
+    fi
+  done
+}
+
+activate() {
+  trap '' HUP PIPE
+  refused=$1
+  schema=
+  copy=
+  moving=
+  former=$(version_at "$ROOT/current/$component")
+  former_previous=$(version_at "$ROOT/previous/$component")
+  if [ "$component" = server ]; then
+    save_database
+  fi
+  activating=yes
+  if ! write_marker; then
+    activating=no
+    fail "$PENDING/$component could not be written, $component is left as it is"
+  fi
+  if [ -n "$former" ]; then
+    point "$ROOT/previous/$component" "$former"
+  fi
+  point "$ROOT/current/$component" "$refused"
+  start || fail "$component $refused does not start"
+  healthy || fail "$component $refused does not answer as expected"
+  clear_marker || fail "$PENDING/$component could not be removed"
+  activating=no
+  remove_old_releases
+  say "$component $refused is active, previous version: ${former:-none}"
+}
+
+install_component() {
+  local version=$1 current
+  if [ -z "$version" ]; then
+    version=$(latest_version)
+  fi
+  is_version "$version" || fail "\"$version\" is not a version of the form 1.2.3"
+  current=$(version_at "$ROOT/current/$component")
+  if [ "$version" = "$current" ]; then
+    healthy || fail "$component $version is already active but does not answer as expected"
+    say "$component $version is already active"
+    return
+  fi
+  if [ -n "$current" ] && older "$version" "$current"; then
+    fail "$component $version is older than the active $current: use playdqmj1-install --rollback $component"
+  fi
+  if [ ! -d "$ROOT/releases/$component/$version" ]; then
+    fetch_release "$version"
+  fi
+  activate "$version"
+}
+
+roll_back() {
+  local previous current
+  if [[ " $recovered " == *" $component "* ]]; then
+    say "the interrupted activation of $component is undone, nothing else is rolled back"
+    return
+  fi
+  previous=$(version_at "$ROOT/previous/$component")
+  current=$(version_at "$ROOT/current/$component")
+  if [ -z "$previous" ] || [ "$previous" = "$current" ] || [ ! -d "$ROOT/releases/$component/$previous" ]; then
+    fail "$component has no previous version to return to"
+  fi
+  activate "$previous"
+}
+
+print_status() {
+  local current previous
+  for component in server web; do
+    current=$(version_at "$ROOT/current/$component")
+    previous=$(version_at "$ROOT/previous/$component")
+    echo "$component: active ${current:-none}, previous ${previous:-none}"
+    if [ -e "$PENDING/$component" ]; then
+      read_marker || fail "$PENDING/$component does not describe an activation"
+      echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first"
+    fi
+  done
+}
+
+prepare() {
+  require_tools
+  take_lock
+  require_service
+  umask 022
+  mkdir -p "$ROOT/releases/$component" "$ROOT/current" "$ROOT/previous" "$PENDING"
+  rm -rf "${ROOT:?}/releases/${component:?}"/.staging.* "${PENDING:?}"/*.new
+  trap finish EXIT
+  recover
+}
+
+main() {
+  local action=install
+  if [ "$#" -eq 1 ] && [ "$1" = --status ]; then
+    print_status
+    return
+  fi
+  if [ "${1:-}" = --rollback ]; then
+    action=rollback
+    shift
+  fi
+  component=${1:-}
+  if [[ "$component" != server && "$component" != web ]] || [ "$#" -gt 2 ] || { [ "$action" = rollback ] && [ "$#" -ne 1 ]; }; then
+    usage >&2
+    exit 2
+  fi
+  prepare
+  case "$action" in
+    install) install_component "${2:-}" ;;
+    rollback) roll_back ;;
+  esac
+}
+
+main "$@"
