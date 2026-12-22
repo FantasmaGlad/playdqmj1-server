@@ -66,6 +66,8 @@ mod service_manager {
 
     use super::*;
 
+    const PERIODS_TO_STALL: usize = 10;
+
     struct Manager {
         socket: UnixDatagram,
         name: String,
@@ -120,6 +122,9 @@ mod service_manager {
             let request = "GET /api/v1/openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n";
             reader.write_all(request.repeat(100).as_bytes())?;
             reader.read_exact(&mut [0u8; 1])?;
+            for _ in 0..PERIODS_TO_STALL {
+                assert_eq!(self.state()?, "WATCHDOG=1");
+            }
             let id = process.id().to_string();
             assert!(Command::new("kill").arg(id).status()?.success());
             while self.state()? != "STOPPING=1" {}
