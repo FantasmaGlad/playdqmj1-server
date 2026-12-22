@@ -204,6 +204,51 @@ check_addresses() {
   fi
 }
 
+microseconds() {
+  local value
+  value=$(systemd-analyze cat-config systemd/journald.conf | sed -n "s/^$1=//p" | tail -n 1)
+  systemd-analyze timespan "$value" | awk 'NR == 2 {print $2}'
+}
+
+report() {
+  if [ "$2" = yes ]; then
+    echo "OK $1"
+  else
+    echo "ERROR $1"
+    failures=$((failures + 1))
+  fi
+}
+
+rotate_after_a_day() {
+  local yesterday
+  yesterday=$(date --date=yesterday +%Y-%-m-%-d-%-H:%-M:%-S)
+  printf 'logrotate state -- version 2\n"/var/log/nginx/access.log" %s\n"/var/log/nginx/error.log" %s\n' \
+    "$yesterday" "$yesterday" > "$work/rotations"
+  logrotate --state "$work/rotations" /etc/logrotate.d/nginx
+}
+
+first_day_is_kept() {
+  find /var/log/nginx -type f -exec zgrep -q "GET /first-day" {} \; -print | grep -q .
+}
+
+check_logs() {
+  local days=0
+  request play.example.org /first-day
+  report "a request is written to the log" "$(first_day_is_kept && echo yes)"
+  while first_day_is_kept && [ "$days" -lt 20 ]; do
+    rotate_after_a_day
+    days=$((days + 1))
+  done
+  report "an address leaves the logs of nginx in less than fourteen days, without a newer request: $days days" \
+    "$([ "$days" -gt 1 ] && [ "$days" -lt 14 ] && echo yes)"
+  sleep 1
+  request play.example.org /after-rotation
+  report "nginx writes to the new log after a rotation" "$(grep -q "GET /after-rotation" /var/log/nginx/access.log && echo yes)"
+  report "the logs are closed to others" "$([ -z "$(find /var/log/nginx -type f -perm /007)" ] && echo yes)"
+  report "an address leaves the journal in less than fourteen days" \
+    "$([ "$(($(microseconds MaxFileSec) + $(microseconds MaxRetentionSec)))" -lt "$((14 * 86400 * 1000000))" ] && echo yes)"
+}
+
 create_site
 create_upstream
 nginx -t -q
@@ -215,5 +260,6 @@ check_apex
 check_refusals
 check_loopback
 check_addresses
+check_logs
 check_stopped_server
 [ "$failures" -eq 0 ]

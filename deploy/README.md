@@ -5,7 +5,7 @@ These files run `playdqmj1-server` and the site of `playdqmj1-web` on one Debian
 ## Packages
 
 ```bash
-apt-get install --no-install-recommends ca-certificates curl gpg cosign zstd sqlite3 nginx libnginx-mod-http-brotli-static nftables
+apt-get install --no-install-recommends ca-certificates curl gpg cosign zstd sqlite3 nginx libnginx-mod-http-brotli-static nftables logrotate
 ```
 
 ## Files
@@ -13,10 +13,12 @@ apt-get install --no-install-recommends ca-certificates curl gpg cosign zstd sql
 The site that Debian enables on port 80 is removed.
 
 ```bash
-install -d /etc/nftables.d /etc/nginx/snippets /etc/sysusers.d /etc/tmpfiles.d
+install -d /etc/nftables.d /etc/nginx/snippets /etc/sysusers.d /etc/systemd/journald.conf.d /etc/tmpfiles.d
 install -d -m 0700 /etc/nginx/certs
 install -m 0755 deploy/playdqmj1-install deploy/playdqmj1-backup deploy/playdqmj1-cloudflare /usr/local/sbin/
 install -m 0644 deploy/systemd/* /etc/systemd/system/
+install -m 0644 deploy/journald.conf.d/playdqmj1.conf /etc/systemd/journald.conf.d/
+install -m 0644 deploy/logrotate.d/nginx /etc/logrotate.d/
 install -m 0644 deploy/sysusers.d/playdqmj1.conf /etc/sysusers.d/
 install -m 0644 deploy/tmpfiles.d/playdqmj1.conf /etc/tmpfiles.d/
 install -m 0644 deploy/nginx/nginx.conf /etc/nginx/
@@ -71,6 +73,7 @@ After a later change of `/etc/nftables.conf`, run the first two commands again, 
 
 ```bash
 systemctl daemon-reload
+systemctl restart systemd-journald.service
 playdqmj1-install server
 playdqmj1-install web
 systemctl enable playdqmj1-resume.service playdqmj1-server.service
@@ -129,6 +132,10 @@ If a database is half moved and the move cannot be finished, no version is activ
 ## Cloudflare ranges
 
 `playdqmj1-cloudflare.timer` reads the published ranges once per day and loads them in the firewall and in nginx. The former ranges stay when the firewall is not loaded, when a list holds a range that is not public, or when more than half of the ranges in use are missing from it. Messages are in `journalctl --unit playdqmj1-cloudflare.service`.
+
+## Logs
+
+The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/nginx` replaces the file of the Debian package and removes a log after thirteen days. `/etc/systemd/journald.conf.d/playdqmj1.conf` closes the journal file each day and removes it after twelve days.
 
 ## Backups
 
