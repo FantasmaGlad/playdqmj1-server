@@ -19,7 +19,8 @@ fi
 
 refs=(refs/remotes/origin/main:refs/heads/main)
 strangers=()
-published=$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')
+listed=yes
+published=$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName') || listed=no
 while read -r version; do
   if [ -z "$version" ]; then
     continue
@@ -48,6 +49,10 @@ if grep -q '^!.*\[rejected\]' <<< "$outcome"; then
 fi
 if [ "$status" -ne 0 ]; then
   echo "ERROR: $remote did not take the copy after $ATTEMPTS attempts" >&2
+  exit 1
+fi
+if [ "$listed" = no ]; then
+  echo "ERROR: main is copied, the published versions could not be read" >&2
   exit 1
 fi
 if [ "${#strangers[@]}" -gt 0 ]; then

@@ -24,6 +24,7 @@ create_commands() {
   cat > "$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 [ "$*" = "release list --exclude-drafts --limit 1000 --json tagName --jq .[].tagName" ] || exit 2
+[ ! -e "$WORK/outage" ] || exit 1
 cat "$WORK/published"
 STUB
   cat > "$work/bin/ssh" <<'STUB'
@@ -111,15 +112,22 @@ check_strangers() {
   check "neither is copied" test "$(copied_refs)" = "refs/heads/main refs/tags/v0.9.0 refs/tags/v1.0.0"
   check "the commits are copied all the same" test "$(at copy main)" = "$(at source main)"
   echo v1.0.0 > "$work/published"
+  commit outage
+  touch "$work/outage"
+  run "$work/copy" 0
+  check "versions that cannot be read are reported" refused "the published versions could not be read"
+  check "the commits are copied without them" test "$(at copy main)" = "$(at source main)"
+  rm "$work/outage"
 }
 
 check_history() {
-  local before
+  local before start=$SECONDS
   before=$(at copy refs/tags/v1.0.0)
   commit fourth
   git -C "$work/source" tag --force v1.0.0 > /dev/null
-  run "$work/copy" 0
+  run "$work/copy" 9
   check "a moved version is refused" refused "no longer has"
+  check "a refusal is not tried again" test "$((SECONDS - start))" -lt 9
   check "the copy keeps the first one" test "$(at copy refs/tags/v1.0.0)" = "$before"
   check "the commits are copied all the same" test "$(at copy main)" = "$(at source main)"
   git -C "$work/source" tag --force v1.0.0 "$before" > /dev/null
