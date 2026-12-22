@@ -127,14 +127,18 @@ The return waits for a choice, and the version that was being installed keeps ru
 1. The refused version changed the schema, and the copy made before it is missing or damaged.
 2. The refused version changed the schema, and the dates of its database do not show that every write was made in the ten minutes after its activation began. An activation ends sooner than that, so later writes are those of players. A clock that went back gives the same doubt.
 
-`--status` names this state. To keep the version that runs:
+`--status` names this state and the three ways out of it. To keep the version that runs, if it answers:
 
 ```bash
 playdqmj1-install --status
 playdqmj1-install --accept server
 ```
 
-To return to the former version and to the copy instead, run `playdqmj1-install --rollback server`. The later writes are then moved with the refused database. A copy that an interrupted activation needs is not removed by the backup.
+To return to the former version and to the copy instead, run `playdqmj1-install --rollback server`. The later writes are then moved with the refused database.
+
+When the version does not answer and its copy is unusable, both commands fail. Install a newer version by its number, for example `playdqmj1-install server 1.2.4`: it starts on the database as it is, saved first, and the refused version becomes the previous one. A version that is not newer than the refused one is not accepted there. Until the newer version is verified and ready, nothing changes.
+
+A copy that an interrupted activation needs is not removed by the backup.
 
 If a database is half moved and the move cannot be finished, no version is active and the server does not start. Correct the cause named in `journalctl --identifier playdqmj1-install`, then run `systemctl start playdqmj1-resume.service playdqmj1-server.service`.
 

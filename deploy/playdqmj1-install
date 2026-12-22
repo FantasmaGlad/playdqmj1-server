@@ -27,6 +27,7 @@ readonly LONGEST_ACTIVATION=600
 action=
 component=
 requested=
+requested_version=
 recovering=no
 staging=
 activating=no
@@ -54,7 +55,8 @@ Installs the latest published release, or the given version, of a component.
 --accept keeps the version of an interrupted activation if it answers.
 --resume undoes interrupted activations before the services start.
 --status prints the active and the previous version of each component.
-Any other command undoes an interrupted activation first.
+Any other command undoes an interrupted activation first. When the return
+needs a choice, a version newer than the refused one can also replace it.
 USAGE
 }
 
@@ -380,6 +382,12 @@ chosen() {
   [ "$action" = rollback ] && [ "$component" = "$requested" ]
 }
 
+replaces_refused() {
+  [ "$action" = install ] && [ "$component" = "$requested" ] && is_version "$requested_version" \
+    && older "$refused" "$requested_version" \
+    && [ "$(version_at "$ROOT/current/$component")" = "$refused" ]
+}
+
 written_during_activation() {
   local file=$1 suffix written last=0
   for suffix in -wal ''; do
@@ -541,7 +549,7 @@ start() {
 revert() {
   activating=no
   if [ "$component" = server ] && ! return_database; then
-    complain "$component $refused was refused and the return to ${former:-no version} is not finished: correct the cause, then run playdqmj1-install --rollback $component, or keep $refused with playdqmj1-install --accept $component"
+    complain "$component $refused was refused and the return to ${former:-no version} is not finished: correct the cause, then $(choices)"
     return 1
   fi
   if ! point "$ROOT/current/$component" "$former" || ! point "$ROOT/previous/$component" "$former_previous"; then
@@ -588,15 +596,24 @@ finish() {
   exit "$status"
 }
 
+choices() {
+  echo "run playdqmj1-install --accept $component to keep $refused if it answers, --rollback $component to return to ${former:-no version}, or $component <version> to replace it by a newer version"
+}
+
 recover() {
   requested=$component
+  requested_version=${1:-}
   recovering=yes
   trap '' INT TERM HUP PIPE
   for component in server web; do
     if [ -e "$PENDING/$component" ]; then
       read_interrupted
+      if [ "$blocked" = yes ] && replaces_refused; then
+        say "the activation of $component $refused is given up once $requested_version is ready to replace it"
+        continue
+      fi
       if [ "$blocked" = yes ] && ! chosen; then
-        fail "the activation of $component $refused waits for a choice: playdqmj1-install --accept $component keeps it, playdqmj1-install --rollback $component returns to ${former:-no version}"
+        fail "the activation of $component $refused waits for a choice: $(choices)"
       fi
       say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
       revert || exit 1
@@ -732,7 +749,7 @@ print_status() {
     if [ -e "$PENDING/$component" ]; then
       read_marker || fail "$PENDING/$component does not describe an activation"
       if [ "$blocked" = yes ]; then
-        echo "$component: the activation of $refused is not finished and waits for a choice: --accept $component keeps it, --rollback $component returns to ${former:-no version}"
+        echo "$component: the activation of $refused is not finished and waits for a choice: $(choices)"
       else
         echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first"
       fi
@@ -794,7 +811,7 @@ main() {
       ;;
     install)
       prepare_component
-      recover
+      recover "${2:-}"
       install_component "${2:-}"
       ;;
   esac
