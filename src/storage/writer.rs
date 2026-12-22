@@ -3,15 +3,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use tokio::sync::{mpsc, watch};
 
 use crate::config::StorageLocation;
 use crate::error::ServerError;
 use crate::storage::batch::apply_batch;
 use crate::storage::inbox::Inbox;
+use crate::storage::prune::prune_if_near_cap;
 use crate::storage::publisher::Publisher;
 use crate::storage::results::next_match_id;
+use crate::storage::retention::Retention;
 use crate::storage::schema::configure_and_migrate;
 use crate::storage::snapshots::{LeagueTotals, load_snapshots};
 use crate::storage::{Health, StorageCommand, StorageHandle};
@@ -44,8 +46,13 @@ pub fn spawn_writer(
     let snapshots = Arc::new(ArcSwap::from_pointee(initial));
     let (tx, rx) = mpsc::channel(queue_capacity);
     let health = Arc::new(Health::default());
+    let retention = Arc::new(Retention::default());
     let writer = Writer {
-        conn,
+        database: Database {
+            conn,
+            max_page_count,
+            retention: Arc::clone(&retention),
+        },
         inbox: Inbox::new(rx, timing.recovery)?,
         publisher: Publisher {
             snapshots: Arc::clone(&snapshots),
@@ -54,7 +61,6 @@ pub fn spawn_writer(
             generation,
         },
         health: Arc::clone(&health),
-        max_page_count,
         batch_interval: timing.batch,
         refused_since: None,
     };
@@ -65,6 +71,7 @@ pub fn spawn_writer(
     Ok(StorageHandle {
         tx,
         health,
+        retention,
         snapshots,
         generations,
         initial_next_match_id,
@@ -79,12 +86,50 @@ fn open_connection(location: &StorageLocation) -> Result<Connection, ServerError
     }
 }
 
-struct Writer {
+struct Database {
     conn: Connection,
+    max_page_count: u32,
+    retention: Arc<Retention>,
+}
+
+impl Database {
+    fn prune(&mut self) -> Result<(), ServerError> {
+        prune_if_near_cap(&mut self.conn, self.max_page_count, &self.retention)
+    }
+
+    fn apply(
+        &mut self,
+        writes: &mut [StorageCommand],
+        health: &Health,
+        last_try: bool,
+    ) -> Result<bool, ServerError> {
+        self.prune()?;
+        apply_batch(&mut self.conn, writes, health, last_try)
+    }
+
+    fn recover(&mut self, publisher: &Publisher) {
+        if !publisher.health.is_stale() {
+            return;
+        }
+        let before = publisher.health.error_count();
+        let checked = self.prune().and_then(|()| {
+            self.conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?
+                .commit()?;
+            publisher.publish(&self.conn, before)
+        });
+        match checked {
+            Ok(()) => tracing::info!("sqlite storage recovered"),
+            Err(err) => tracing::warn!(error = %err, "sqlite recovery check failed"),
+        }
+    }
+}
+
+struct Writer {
+    database: Database,
     inbox: Inbox,
     publisher: Publisher,
     health: Arc<Health>,
-    max_page_count: u32,
     batch_interval: Duration,
     refused_since: Option<Instant>,
 }
@@ -92,10 +137,7 @@ struct Writer {
 impl Writer {
     fn run(mut self) {
         let mut due = Instant::now();
-        while let Some(first) = self
-            .inbox
-            .wait(|| self.publisher.recover(&mut self.conn, self.max_page_count))
-        {
+        while let Some(first) = self.inbox.wait(|| self.database.recover(&self.publisher)) {
             let mut batch = self.inbox.collect(first, due);
             let closing = batch.closing;
             self.store(std::mem::take(&mut batch.writes));
@@ -118,7 +160,7 @@ impl Writer {
         confirm(writes);
         let recovered = self.health.is_stale() && before == self.health.error_count();
         if (refresh || recovered)
-            && let Err(err) = self.publisher.publish(&self.conn, before)
+            && let Err(err) = self.publisher.publish(&self.database.conn, before)
         {
             self.health.fail();
             tracing::error!(error = %err, "failed to refresh leaderboard snapshots");
@@ -131,14 +173,7 @@ impl Writer {
             let before = self.health.error_count();
             let since = self.refused_since.unwrap_or_else(Instant::now);
             let last_try = since.elapsed() >= RETRY_BUDGET;
-            let applied = apply_batch(
-                &mut self.conn,
-                writes,
-                self.max_page_count,
-                &self.health,
-                last_try,
-            );
-            let err = match applied {
+            let err = match self.database.apply(writes, &self.health, last_try) {
                 Ok(refresh) => {
                     self.refused_since = None;
                     return Some((refresh, before));

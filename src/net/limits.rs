@@ -72,6 +72,12 @@ impl ConnectionLimiter {
         self.inner.lock().map_or(0, |g| g.total)
     }
 
+    pub(crate) fn is_connected(&self, key_id: KeyId) -> bool {
+        self.inner
+            .lock()
+            .map_or(true, |g| g.per_key.contains_key(&key_id))
+    }
+
     pub fn active_for_key(&self, key_id: KeyId) -> usize {
         self.inner
             .lock()

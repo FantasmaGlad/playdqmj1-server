@@ -4,18 +4,12 @@ use crate::error::ServerError;
 use crate::storage::results::{record_match, sql_integer};
 use crate::storage::{Health, PlayerUpsert, StorageCommand};
 
-const PRUNE_BATCH_SIZE: i64 = 256;
-const VACUUM_STEP_PAGES: i64 = 64;
-const UNRANKED_PLAYER_GRACE_SECS: u64 = 3_600;
-
 pub(super) fn apply_batch(
     conn: &mut Connection,
     batch: &mut [StorageCommand],
-    max_page_count: u32,
     health: &Health,
     last_try: bool,
 ) -> Result<bool, ServerError> {
-    prune_if_near_cap(conn, max_page_count)?;
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut refresh = false;
     for command in batch {
@@ -64,38 +58,6 @@ fn is_transient(err: &ServerError) -> bool {
                 | ErrorCode::SystemIoFailure
         )
     )
-}
-
-pub(super) fn prune_if_near_cap(conn: &Connection, max_page_count: u32) -> Result<(), ServerError> {
-    let page_count: u32 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
-    let freelist_count: u32 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
-    let active_pages = page_count.saturating_sub(freelist_count);
-    let threshold = max_page_count.saturating_mul(85) / 100;
-    if active_pages >= threshold {
-        conn.execute(
-            "DELETE FROM matches WHERE match_id IN (
-                SELECT match_id FROM matches ORDER BY finished_at_s ASC LIMIT ?1
-            )",
-            params![PRUNE_BATCH_SIZE],
-        )?;
-        let cutoff = i64::try_from(
-            crate::auth::unix_timestamp_secs().saturating_sub(UNRANKED_PLAYER_GRACE_SECS),
-        )
-        .unwrap_or(0);
-        conn.execute(
-            "DELETE FROM players WHERE key_id IN (
-                SELECT p.key_id FROM players p
-                LEFT JOIN league_ratings r ON r.key_id = p.key_id
-                WHERE r.key_id IS NULL AND p.last_seen_s < ?1
-                ORDER BY p.last_seen_s ASC LIMIT ?2
-            )",
-            params![cutoff, PRUNE_BATCH_SIZE],
-        )?;
-    }
-    if freelist_count > u32::try_from(VACUUM_STEP_PAGES).unwrap_or(64) {
-        conn.execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_STEP_PAGES});"))?;
-    }
-    Ok(())
 }
 
 fn upsert_player(sp: &Savepoint<'_>, p: &PlayerUpsert) -> Result<bool, ServerError> {

@@ -187,6 +187,7 @@ fn build_state(
         config.max_per_ip,
         config.max_per_key,
     );
+    storage.protect_connected(limiter.clone());
     let registry = SessionRegistry::new();
 
     Ok(WsState {

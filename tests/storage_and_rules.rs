@@ -7,6 +7,7 @@ use playdqmj1_core::proto::{
     TeamMonster, build_auth_transcript, solve_pow,
 };
 use playdqmj1_server::auth::AuthChallenge;
+use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::INITIAL_RATING;
 use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
@@ -249,6 +250,7 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
     let dir = temp_dir_path("prune");
     let path = dir.join("bounded.sqlite3");
     let storage = StorageHandle::spawn(&StorageLocation::File(path.clone()), 64, timing(5), 4_096)?;
+    storage.protect_connected(ConnectionLimiter::new(1, 1, 1));
     for i in 1u32..=1_200 {
         let (key_id, public_key) = key_for(i);
         storage.try_upsert_player(PlayerUpsert {

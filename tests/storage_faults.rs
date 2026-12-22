@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::{KeyId, League, MatchEndReason, SignatureAlgorithm};
 use playdqmj1_server::StorageLocation;
+use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::RatingOutcome;
 use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
@@ -28,13 +29,18 @@ impl Database {
         self.0.join("state.sqlite3")
     }
 
-    fn open(&self) -> TestResult<StorageHandle> {
+    fn open(&self, max_page_count: u32) -> TestResult<StorageHandle> {
         let timing = WriterTiming {
             batch: Duration::from_millis(5),
             recovery: Duration::from_millis(100),
         };
         let location = StorageLocation::File(self.path());
-        Ok(StorageHandle::spawn(&location, 65_536, timing, 4_096)?)
+        Ok(StorageHandle::spawn(
+            &location,
+            max_page_count,
+            timing,
+            4_096,
+        )?)
     }
 }
 
@@ -46,11 +52,13 @@ impl Drop for Database {
     }
 }
 
-fn player(seed: u8) -> PlayerUpsert {
+fn player(seed: u16) -> PlayerUpsert {
     let alg = SignatureAlgorithm::Ed25519;
+    let mut public_key = [7u8; 32];
+    public_key[..2].copy_from_slice(&seed.to_le_bytes());
     PlayerUpsert {
-        key_id: KeyId::derive(alg, &[seed; 32]),
-        public_key: [seed; 32],
+        key_id: KeyId::derive(alg, &public_key),
+        public_key,
         alg,
         nickname: format!("P{seed}"),
         seen_at_s: 100,
@@ -72,7 +80,7 @@ fn play(store: &StorageHandle, match_id: u64) -> TestResult<oneshot::Receiver<Ra
 }
 
 async fn with_two_players(database: &Database) -> TestResult<StorageHandle> {
-    let store = database.open()?;
+    let store = database.open(65_536)?;
     for seed in [1, 2] {
         store.try_upsert_player(player(seed))?;
     }
@@ -145,6 +153,36 @@ async fn the_journal_shrinks_after_a_long_reader() -> TestResult {
         play(&store, match_id)?.await?;
     }
     assert!(wal_bytes(&database.path())? <= LIMIT);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pruning_spares_connected_players() -> TestResult {
+    let database = Database::new("purge")?;
+    let store = database.open(64)?;
+    let online = ConnectionLimiter::new(8, 8, 1);
+    store.protect_connected(online.clone());
+    let leases = [1, 2].map(|seed| online.try_acquire_key(player(seed).key_id));
+    assert!(leases.iter().all(Option::is_some));
+    for seed in 1..=1_200 {
+        store.try_upsert_player(player(seed))?;
+        if seed % 100 == 0 {
+            store.flush().await?;
+        }
+    }
+    let external = rusqlite::Connection::open(database.path())?;
+    let stored = |seed: u16| {
+        external.query_row(
+            "SELECT EXISTS(SELECT 1 FROM players WHERE key_id = ?1)",
+            [player(seed).key_id.as_bytes().as_slice()],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(stored(1)? && stored(2)?);
+    assert!(!stored(3)?);
+    assert_eq!(play(&store, 1)?.await?.p0_delta, 16);
+    drop(leases);
     store.shutdown().await?;
     Ok(())
 }

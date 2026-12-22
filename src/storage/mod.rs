@@ -1,7 +1,9 @@
 mod batch;
 mod inbox;
+mod prune;
 mod publisher;
 mod results;
+mod retention;
 pub mod schema;
 mod snapshots;
 pub mod writer;
@@ -16,8 +18,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::StorageLocation;
 use crate::error::ServerError;
+use crate::net::limits::ConnectionLimiter;
 use crate::pvp::rating::RatingOutcome;
 use results::RecordedMatch;
+use retention::{Hold, Retention};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaderboardEntry {
@@ -84,6 +88,7 @@ pub(crate) enum StorageCommand {
         record: MatchRecord,
         reply: oneshot::Sender<RatingOutcome>,
         confirmed: Option<RecordedMatch>,
+        _hold: Hold,
     },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
@@ -95,6 +100,7 @@ pub struct StorageHandle {
     pub(crate) snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
     pub(crate) generations: watch::Receiver<u64>,
     health: Arc<Health>,
+    retention: Arc<Retention>,
     pub(crate) initial_next_match_id: u64,
     pub(crate) join_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
@@ -113,6 +119,10 @@ impl StorageHandle {
         self.initial_next_match_id
     }
 
+    pub fn protect_connected(&self, online: ConnectionLimiter) {
+        self.retention.track(online);
+    }
+
     pub fn try_upsert_player(&self, record: PlayerUpsert) -> Result<(), ServerError> {
         self.tx
             .try_send(StorageCommand::UpsertPlayer(record))
@@ -123,12 +133,14 @@ impl StorageHandle {
         &self,
         record: MatchRecord,
     ) -> Result<oneshot::Receiver<RatingOutcome>, ServerError> {
+        let hold = self.retention.hold([record.p0_key_id, record.p1_key_id])?;
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send(StorageCommand::RecordMatch {
                 record,
                 reply: tx,
                 confirmed: None,
+                _hold: hold,
             })
             .map_err(|e| self.health.send_error(&e))?;
         Ok(rx)
