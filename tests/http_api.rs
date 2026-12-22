@@ -249,11 +249,17 @@ async fn verify_websocket_pairs(addr: SocketAddr) -> TestResult {
         req.headers_mut().insert("x-real-ip", ip.parse()?);
         Ok(req)
     };
-    let (a, _) = connect_async(ws_request("192.0.2.1")?).await?;
-    let duplicate = connect_async(ws_request("192.0.2.1")?).await;
-    assert!(matches!(duplicate,Err(Error::Http(res)) if res.status()==429));
-    let (b, _) = connect_async(ws_request("192.0.2.2")?).await?;
-    drop((a, b));
+    let mut open = Vec::new();
+    for (first, same_client) in [
+        ("192.0.2.1", "192.0.2.1"),
+        ("192.0.2.2", "::ffff:192.0.2.2"),
+        ("2001:db8:0:1::1", "2001:db8:0:1:ffff::2"),
+        ("2001:db8:0:2::1", "2001:db8:0:2::2"),
+    ] {
+        open.push(connect_async(ws_request(first)?).await?);
+        let duplicate = connect_async(ws_request(same_client)?).await;
+        assert!(matches!(duplicate, Err(Error::Http(res)) if res.status() == 429));
+    }
     Ok(())
 }
 

@@ -5,6 +5,8 @@ use std::time::Instant;
 
 use playdqmj1_core::proto::KeyId;
 
+use crate::net::peer::quota_key;
+
 #[derive(Debug)]
 struct LimiterInner {
     total: usize,
@@ -35,6 +37,7 @@ impl ConnectionLimiter {
     }
 
     pub fn try_acquire_ip(&self, ip: IpAddr) -> Option<IpLease> {
+        let ip = quota_key(ip);
         let mut guard = self.inner.lock().ok()?;
         let current_ip = guard.per_ip.get(&ip).copied().unwrap_or(0);
         if guard.total >= guard.max_total || current_ip >= guard.max_per_ip {

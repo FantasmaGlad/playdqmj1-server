@@ -1,6 +1,8 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use axum::http::HeaderMap;
+
+const CLIENT_PREFIX: u128 = u128::MAX << 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidClientIp;
@@ -8,6 +10,13 @@ pub struct InvalidClientIp;
 pub(crate) fn is_unicast(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     !ip.is_unspecified() && !ip.is_multicast() && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+}
+
+pub fn quota_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & CLIENT_PREFIX)),
+        v4 @ IpAddr::V4(_) => v4,
+    }
 }
 
 pub fn client_ip(
@@ -98,6 +107,16 @@ mod tests {
             client_ip(LOCAL, Some(mapped), &headers),
             Ok("2001:db8::1".parse()?)
         );
+        Ok(())
+    }
+    #[test]
+    fn ipv6_clients_are_identified_by_their_64_bit_prefix() -> Result<(), std::net::AddrParseError>
+    {
+        let key = |raw: &str| raw.parse().map(quota_key);
+        assert_eq!(key("2001:db8:0:1::1")?, key("2001:db8:0:1:ffff::2")?);
+        assert_ne!(key("2001:db8:0:1::1")?, key("2001:db8:0:2::1")?);
+        assert_eq!(key("::ffff:192.0.2.1")?, REMOTE);
+        assert_ne!(key("192.0.2.1")?, key("192.0.2.2")?);
         Ok(())
     }
 }

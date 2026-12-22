@@ -7,6 +7,8 @@ use axum::http::header::{InvalidHeaderValue, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
+use crate::net::peer::quota_key;
+
 const LIMIT: u16 = 120;
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_ADDRESSES: usize = 65_536;
@@ -63,7 +65,7 @@ impl HttpQuota {
             })?;
         let mut windows = self.windows.lock().map_err(|_| QuotaError::Unavailable)?;
         let (remaining, window_secs) =
-            windows.charge(ip.to_canonical(), Instant::now(), MAX_ADDRESSES)?;
+            windows.charge(quota_key(ip), Instant::now(), MAX_ADDRESSES)?;
         Ok(Permit {
             _slot: slot,
             remaining,
@@ -250,6 +252,22 @@ mod tests {
             ));
         }
         assert!(quota.acquire(B).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn one_ipv6_prefix_spends_one_budget_and_one_table_entry() -> Result<(), QuotaError> {
+        let quota = HttpQuota::default();
+        let host = |suffix: u16| IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, suffix]);
+        for suffix in 0..LIMIT {
+            quota.acquire(host(suffix))?;
+        }
+        assert!(matches!(
+            quota.acquire(host(LIMIT)),
+            Err(QuotaError::Limited { .. })
+        ));
+        let windows = quota.windows.lock().map_err(|_| QuotaError::Unavailable)?;
+        assert_eq!(windows.counters.len(), 1);
         Ok(())
     }
 
