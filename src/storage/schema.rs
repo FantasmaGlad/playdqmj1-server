@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
 use crate::error::ServerError;
 
@@ -24,7 +24,19 @@ pub fn configure_and_migrate(conn: &Connection, max_page_count: u32) -> Result<(
         }
     }
     tx.commit()?;
-    Ok(())
+    create_player_index(conn)
+}
+
+fn create_player_index(conn: &Connection) -> Result<(), ServerError> {
+    let created = conn
+        .execute_batch("CREATE INDEX IF NOT EXISTS idx_ratings_player ON league_ratings (key_id);");
+    match created {
+        Err(err) if err.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
+            tracing::warn!(error = %err, "no room for the player rating index");
+            Ok(())
+        }
+        other => Ok(other?),
+    }
 }
 
 fn add_public_ratings(conn: &Connection) -> Result<(), ServerError> {
@@ -179,6 +191,56 @@ mod tests {
             )?,
             0
         );
+        Ok(())
+    }
+
+    fn schema_objects(conn: &Connection) -> Result<Vec<(String, Option<String>)>, ServerError> {
+        Ok(conn
+            .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    #[test]
+    fn player_index_is_additive_and_keeps_the_schema_version() -> Result<(), ServerError> {
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, 4096)?;
+        conn.execute_batch("DROP INDEX idx_ratings_player")?;
+        let previous = schema_objects(&conn)?;
+        for _ in 0..2 {
+            configure_and_migrate(&conn, 4096)?;
+            let mut current = schema_objects(&conn)?;
+            current.retain(|(name, _)| name != "idx_ratings_player");
+            assert_eq!(current, previous);
+        }
+        let versions: (i64, i64) = conn.query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version), MAX(version) FROM schema_meta",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(versions, (0, 2));
+        let plan: String = conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM league_ratings WHERE key_id = x'00'",
+            [],
+            |row| row.get(3),
+        )?;
+        assert!(plan.contains("idx_ratings_player"), "{plan}");
+        Ok(())
+    }
+
+    #[test]
+    fn full_database_opens_without_the_player_index() -> Result<(), ServerError> {
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, 4096)?;
+        conn.execute_batch("DROP INDEX idx_ratings_player; VACUUM;")?;
+        let pages: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        configure_and_migrate(&conn, pages)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_ratings_player'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 0);
         Ok(())
     }
 }
