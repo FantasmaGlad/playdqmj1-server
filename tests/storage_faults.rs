@@ -351,27 +351,138 @@ async fn throwaway_players_never_fill_the_database() -> TestResult {
     Ok(())
 }
 
+async fn two_players_in_a_database_without_room(
+    folder: &Folder,
+) -> TestResult<(StorageHandle, rusqlite::Connection)> {
+    const PAGES: u32 = 256;
+    let store = open(folder, PAGES)?;
+    store.protect_connected(ConnectionLimiter::new(8, 8, 1));
+    let drawn = MatchRecord {
+        winner_side: 2,
+        ..result(1, [1, 2], 200)
+    };
+    store.try_record_match(drawn)?.await?;
+    store.flush().await?;
+    let standings = store.snapshots();
+    let totals = (
+        standings.vanilla.ranked_players,
+        standings.vanilla.ranked_matches,
+    );
+    assert_eq!(totals, (2, 1));
+    let external = rusqlite::Connection::open(folder.database())?;
+    external.execute_batch("CREATE TABLE padding (bytes BLOB)")?;
+    while external.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))?
+        < PAGES * 97 / 100
+    {
+        external.execute("INSERT INTO padding VALUES (zeroblob(4000))", [])?;
+    }
+    Ok((store, external))
+}
+
+async fn expect_empty_standings(store: &StorageHandle) -> TestResult {
+    wait_until(|| store.snapshots().vanilla.entries.is_empty()).await?;
+    let standings = store.snapshots();
+    let totals = (
+        standings.vanilla.ranked_players,
+        standings.vanilla.ranked_matches,
+    );
+    assert_eq!(totals, (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn players_removed_by_a_login_leave_the_published_standings() -> TestResult {
+    let folder = Folder::new()?;
+    let (store, _external) = two_players_in_a_database_without_room(&folder).await?;
+    store.try_upsert_player(player(3))?;
+    expect_empty_standings(&store).await?;
+    assert_eq!(store.error_count(), 0);
+    store.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn players_removed_before_a_refused_batch_leave_the_published_standings() -> TestResult {
     let folder = Folder::new()?;
-    let store = open(&folder, 64)?;
-    store.protect_connected(ConnectionLimiter::new(8, 8, 1));
-    play(&store, 1)?.await?;
-    store.flush().await?;
-    assert_eq!(store.snapshots().vanilla.ranked_players, 2);
-    let external = rusqlite::Connection::open(folder.database())?;
+    let (store, external) = two_players_in_a_database_without_room(&folder).await?;
     external.execute_batch(
-        "CREATE TABLE padding (bytes BLOB);
-         INSERT INTO padding VALUES (zeroblob(160 * 1024));
-         CREATE TRIGGER fill AFTER INSERT ON players
+        "CREATE TRIGGER fill AFTER INSERT ON players
          BEGIN INSERT INTO padding VALUES (zeroblob(4 * 1024 * 1024)); END;",
     )?;
     store.try_upsert_player(player(3))?;
     wait_until(|| store.error_count() > 0).await?;
     external.execute_batch("DROP TRIGGER fill")?;
-    wait_until(|| store.snapshots().vanilla.entries.is_empty()).await?;
-    assert_eq!(store.snapshots().vanilla.ranked_players, 0);
+    expect_empty_standings(&store).await?;
     assert!(first_seen(&external, 3)?.is_some());
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn matches_alone_never_remove_a_ranked_player() -> TestResult {
+    const MATCHES: u32 = 12_000;
+    let two_hours_ago = playdqmj1_server::auth::unix_timestamp_secs() - 7_200;
+    let folder = Folder::new()?;
+    let store = open(&folder, 128)?;
+    let online = ConnectionLimiter::new(8, 8, 1);
+    store.protect_connected(online.clone());
+    let leases = [10, 11].map(|seed| online.try_acquire_key(player(seed).key_id));
+    assert!(leases.iter().all(Option::is_some));
+    drop(store.try_record_match(result(1, [1, 2], two_hours_ago))?);
+    for match_id in 2..=u64::from(MATCHES) {
+        drop(store.try_record_match(result(match_id, [10, 11], two_hours_ago))?);
+        if match_id % 1_000 == 0 {
+            store.flush().await?;
+        }
+    }
+    store.flush().await?;
+    assert_eq!(store.error_count(), 0);
+    let external = rusqlite::Connection::open(folder.database())?;
+    let kept: u32 = external.query_row("SELECT COUNT(*) FROM matches", [], |row| row.get(0))?;
+    assert!(kept < MATCHES, "the matches never reached the limit");
+    for seed in [1, 2] {
+        assert!(first_seen(&external, seed)?.is_some());
+    }
+    assert_eq!(store.snapshots().vanilla.ranked_players, 4);
+    drop(leases);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_players_stop_leaving_once_there_is_room() -> TestResult {
+    const PAIRS: u16 = 7_000;
+    let folder = Folder::new()?;
+    let store = open(&folder, 1_024)?;
+    let online = ConnectionLimiter::new(8, 8, 1);
+    store.protect_connected(online.clone());
+    let leases = [1, 2].map(|seed| online.try_acquire_key(player(seed).key_id));
+    assert!(leases.iter().all(Option::is_some));
+    for pair in 0..PAIRS {
+        let absent = [2 * pair + 3, 2 * pair + 4];
+        drop(store.try_record_match(result(u64::from(pair) + 1, absent, 200))?);
+        if pair % 100 == 0 {
+            store.flush().await?;
+        }
+    }
+    let mut next_match = u64::from(PAIRS) + 1;
+    let mut ranked = Vec::new();
+    for matches in [1_000, 5_000] {
+        for _ in 0..matches {
+            drop(play(&store, next_match)?);
+            next_match += 1;
+            if next_match % 1_000 == 0 {
+                store.flush().await?;
+            }
+        }
+        store.flush().await?;
+        ranked.push(store.snapshots().vanilla.ranked_players);
+    }
+    assert!(ranked[0] < u64::from(2 * PAIRS), "{ranked:?}");
+    assert!(ranked[0] > u64::from(PAIRS), "{ranked:?}");
+    assert_eq!(ranked[0], ranked[1]);
+    assert_eq!(store.error_count(), 0);
+    drop(leases);
     store.shutdown().await?;
     Ok(())
 }
