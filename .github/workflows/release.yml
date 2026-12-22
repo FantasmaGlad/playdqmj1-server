@@ -131,10 +131,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/verify-release.sh dist "$GITHUB_REF_NAME" "$GITHUB_SHA"
-      - name: Run the archived binary
-        env:
-          ARCHIVE: dist/playdqmj1-server-linux-${{ matrix.arch }}.tar.gz
-        run: .github/scripts/run-archive.sh "$ARCHIVE" "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.arch == 'x86_64'
         with:
@@ -142,6 +138,10 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 1
+      - name: Run the archived binary
+        env:
+          ARCHIVE: dist/playdqmj1-server-linux-${{ matrix.arch }}.tar.gz
+        run: .github/scripts/run-archive.sh "$ARCHIVE" "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"
 
   draft:
     name: draft

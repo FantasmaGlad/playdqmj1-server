@@ -102,13 +102,13 @@ check_draft() {
   : > "$work/releases"
   check "a first draft" "draft created" "${run[@]}"
   check "the release is only a draft" accepted grep -E '^release create v1\.0\.0 .*--draft --verify-tag ' "$work/calls"
-  check "nothing publishes the release" "" test -z "$(grep -E 'release edit|--draft=false|PATCH' "$work/calls" || true)"
+  check "nothing publishes the release" accepted test -z "$(grep -E 'release edit|--draft=false|PATCH' "$work/calls" || true)"
   echo "41 true" > "$work/releases"
   check "a former draft is replaced" "removed the former draft 41" "${run[@]}"
   echo "42 false" > "$work/releases"
   : > "$work/calls"
   check "a published release" "already published" "${run[@]}"
-  check "a published release is left alone" "" test -z "$(grep -E 'DELETE|release create' "$work/calls" || true)"
+  check "a published release is left alone" accepted test -z "$(grep -E 'DELETE|release create' "$work/calls" || true)"
   echo altered >> "$work/dist/playdqmj1-server-linux-x86_64.tar.gz"
   check "a file altered after verification" "the files changed after verification" "${run[@]}"
 }
@@ -179,10 +179,15 @@ package() {
 }
 
 check_rebuild() {
+  local archive="$work/rebuilt/playdqmj1-server-linux-x86_64.tar.gz"
   local run=("$scripts/compare-release.sh" "$work/published" "$work/rebuilt" x86_64)
   package "$work/published" "cc 13.3.0" binary
   package "$work/rebuilt" "cc 13.3.0" binary
   check "the same files" "are rebuilt byte for byte" "${run[@]}"
+  gzip --decompress --stdout "$archive" | gzip -1 -n > "$work/fast" && mv "$work/fast" "$archive"
+  check "the same files compressed otherwise" "accepted ::warning title=Compressed otherwise::" "${run[@]}"
+  echo "not compressed" > "$archive"
+  check "a file that is not an archive" "not in gzip format" "${run[@]}"
   package "$work/rebuilt" "cc 13.3.0" other
   check "another binary from the same compilers" "differs from the published one, with the same compilers" "${run[@]}"
   package "$work/rebuilt" "cc 13.3.1" other
