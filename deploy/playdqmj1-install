@@ -578,7 +578,11 @@ start() {
 revert() {
   activating=no
   if [ "$component" = server ] && ! return_database; then
-    complain "$component $refused was refused and the return to ${former:-no version} is not finished: correct the cause, then $(choices)"
+    if [ "$blocked" = yes ]; then
+      complain "$component $refused was refused and its return waits for a choice: $(choices)"
+    else
+      complain "$component $refused was refused and the return to ${former:-no version} is not finished: correct the cause above, the next installation, rollback or start tries this return again first"
+    fi
     return 1
   fi
   if ! point "$ROOT/current/$component" "$former" || ! point "$ROOT/previous/$component" "$former_previous"; then
@@ -817,7 +821,7 @@ print_status() {
     if [ -e "$PENDING/$component" ]; then
       read_marker || fail "$PENDING/$component does not describe an activation"
       if [ "$blocked" != yes ]; then
-        echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first"
+        echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first; what stopped a return is in journalctl --identifier playdqmj1-install"
       elif [ "$(id -u)" -eq 0 ]; then
         echo "$component: the activation of $refused is not finished and waits for a choice: $(choices)"
       else

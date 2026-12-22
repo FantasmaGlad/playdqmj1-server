@@ -109,6 +109,7 @@ check_usable_copy() {
 }
 
 check_unblocked() {
+  local command
   restore_world
   cut_during_health_check server 2.0.0
   run --status
@@ -117,7 +118,17 @@ check_unblocked() {
   restore_world
   cut_during_health_check server 2.0.0
   find "$work/backups" -type f -delete
-  refuses "a newer version does not replace it before the choice is known" "to replace it by a newer version" server 3.0.0
+  refuses "a newer version does not replace it before the choice is known" "its return waits for a choice" server 3.0.0
+  for command in no-stop no-move; do
+    restore_world
+    cut_during_health_check server 2.0.0
+    echo playdqmj1-refused- > "$work/state/$command"
+    run web 1.0.0
+    holds "a return stopped by $command names no choice" \
+      test "$status $(grep -c 'tries this return again first' <<< "$output") $(grep -c -- '--accept\|<version>' <<< "$output")" = "1 1 0"
+    rm "$work/state/$command"
+    accepts "the next command finishes it once the cause is gone ($command)" "server 1.0.0 none" web 1.0.0
+  done
 }
 
 check_choice

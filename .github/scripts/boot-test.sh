@@ -21,7 +21,7 @@ begin_activation() {
   for ((attempt = 0; attempt < 100; attempt++)); do
     if [ -e /srv/playdqmj1/pending/server ] && active playdqmj1-server.service && schema_is 99; then
       check "an activation is in progress" status_is \
-        "server: active $next, previous $version"$'\n'"server: the activation of $next is not finished: unless a run is in progress, the next one returns to $version first"
+        "server: active $next, previous $version"$'\n'"server: the activation of $next is not finished: unless a run is in progress, the next one returns to $version first; what stopped a return is in journalctl --identifier playdqmj1-install"
       return
     fi
     sleep 0.1
