@@ -24,7 +24,7 @@ fn init_logging() {
 }
 
 async fn run() -> Result<(), ServerError> {
-    let config = ServerConfig::from_env_and_args(std::env::args().skip(1))?;
+    let config = ServerConfig::from_env_and_args(std::env::args_os().skip(1))?;
     let rules = match &config.data_dir {
         Some(dir) => LoadedRules::from_dir(dir)?,
         None => {

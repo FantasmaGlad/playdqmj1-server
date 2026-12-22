@@ -1,3 +1,6 @@
+mod settings;
+
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
@@ -28,6 +31,7 @@ pub const DEFAULT_DB_BATCH_MS: u64 = 50;
 pub const DEFAULT_DB_RECOVERY_MS: u64 = 1_000;
 pub const DEFAULT_DB_QUEUE_CAPACITY: usize = 4_096;
 pub const DEFAULT_OUTBOUND_QUEUE: usize = 64;
+const PROCESS_DESCRIPTORS: u64 = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageLocation {
@@ -102,31 +106,10 @@ impl Default for ServerConfig {
 impl ServerConfig {
     pub fn validate(&self) -> Result<(), ServerError> {
         self.validate_addresses()?;
-        if self.max_connections == 0
-            || self.max_per_ip == 0
-            || self.max_per_key == 0
-            || self.max_rooms == 0
-            || self.max_queue_size == 0
-        {
-            return Err(ServerError::Config(
-                "connection and room limits must be positive".to_string(),
-            ));
-        }
+        self.validate_bounds()?;
         if usize::try_from(self.max_tcp_connections).is_ok_and(|tcp| tcp < self.max_connections) {
             return Err(ServerError::Config(
                 "max_tcp_connections must cover max_connections".to_string(),
-            ));
-        }
-        if self.auth_timeout_secs == 0
-            || self.turn_timeout_secs == 0
-            || self.send_timeout_secs == 0
-            || self.header_timeout_secs == 0
-            || self.shutdown_timeout_secs == 0
-            || self.db_batch_ms == 0
-            || self.db_recovery_ms == 0
-        {
-            return Err(ServerError::Config(
-                "timeout and batch intervals must be positive".to_string(),
             ));
         }
         if self.max_frames_per_sec == 0 || self.frame_burst == 0 {
@@ -153,6 +136,40 @@ impl ServerConfig {
         Ok(())
     }
 
+    fn validate_bounds(&self) -> Result<(), ServerError> {
+        let tcp = u64::from(self.max_tcp_connections);
+        for (name, value, max) in [
+            (
+                "max_connections",
+                self.max_connections as u64,
+                PROCESS_DESCRIPTORS,
+            ),
+            ("max_tcp_connections", tcp, PROCESS_DESCRIPTORS),
+            ("max_per_ip", self.max_per_ip as u64, PROCESS_DESCRIPTORS),
+            ("max_per_key", self.max_per_key as u64, PROCESS_DESCRIPTORS),
+            ("max_rooms", self.max_rooms as u64, PROCESS_DESCRIPTORS),
+            (
+                "max_queue_size",
+                self.max_queue_size as u64,
+                PROCESS_DESCRIPTORS,
+            ),
+            ("auth_timeout_secs", self.auth_timeout_secs, 300),
+            ("turn_timeout_secs", self.turn_timeout_secs, 3_600),
+            ("send_timeout_secs", self.send_timeout_secs, 300),
+            ("header_timeout_secs", self.header_timeout_secs, 60),
+            ("shutdown_timeout_secs", self.shutdown_timeout_secs, 60),
+            ("db_batch_ms", self.db_batch_ms, 10_000),
+            ("db_recovery_ms", self.db_recovery_ms, 3_600_000),
+        ] {
+            if !(1..=max).contains(&value) {
+                return Err(ServerError::Config(format!(
+                    "{name} must be between 1 and {max}, got {value}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_addresses(&self) -> Result<(), ServerError> {
         if !self.admin_bind_addr.ip().is_loopback() {
             return Err(ServerError::Config(
@@ -169,102 +186,13 @@ impl ServerConfig {
 
     pub fn from_env_and_args<I>(args: I) -> Result<Self, ServerError>
     where
-        I: IntoIterator<Item = String>,
+        I: IntoIterator<Item = OsString>,
     {
         let mut cfg = Self::default();
-        apply_env(&mut cfg)?;
-        apply_args(&mut cfg, args)?;
+        settings::apply_env(&mut cfg, |name| std::env::var_os(name))?;
+        settings::apply_args(&mut cfg, args)?;
         cfg.validate()?;
         Ok(cfg)
-    }
-}
-
-fn parse_address<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, ServerError> {
-    value
-        .parse()
-        .map_err(|_| ServerError::Config(format!("invalid {key} address")))
-}
-
-fn env_address<T: std::str::FromStr>(key: &str) -> Result<Option<T>, ServerError> {
-    match std::env::var(key) {
-        Ok(value) => parse_address(key, &value).map(Some),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(ServerError::Config(format!("invalid {key} encoding")))
-        }
-    }
-}
-
-fn apply_env(cfg: &mut ServerConfig) -> Result<(), ServerError> {
-    if let Some(addr) = env_address("PLAYDQMJ1_BIND")? {
-        cfg.bind_addr = addr;
-    }
-    if let Some(addr) = env_address("PLAYDQMJ1_ADMIN_BIND")? {
-        cfg.admin_bind_addr = addr;
-    }
-    if let Some(addr) = env_address("PLAYDQMJ1_TRUSTED_PROXY")? {
-        cfg.trusted_proxy = Some(addr);
-    }
-    if let Ok(val) = std::env::var("PLAYDQMJ1_DB_PATH") {
-        cfg.storage = parse_storage_location(&val);
-    }
-    if let Ok(val) = std::env::var("PLAYDQMJ1_DATA_DIR") {
-        cfg.data_dir = Some(PathBuf::from(val));
-    }
-    if let Ok(val) = std::env::var("PLAYDQMJ1_POW_DIFFICULTY") {
-        cfg.pow_difficulty = val
-            .parse()
-            .map_err(|_| ServerError::Config(format!("invalid PLAYDQMJ1_POW_DIFFICULTY: {val}")))?;
-    }
-    Ok(())
-}
-
-fn apply_args<I>(cfg: &mut ServerConfig, args: I) -> Result<(), ServerError>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut iter = args.into_iter();
-    while let Some(flag) = iter.next() {
-        let next_val = |name: &str, it: &mut I::IntoIter| -> Result<String, ServerError> {
-            it.next()
-                .ok_or_else(|| ServerError::Config(format!("missing value for {name}")))
-        };
-        match flag.as_str() {
-            "--bind" => {
-                cfg.bind_addr = parse_address(&flag, &next_val(&flag, &mut iter)?)?;
-            }
-            "--admin-bind" => {
-                cfg.admin_bind_addr = parse_address(&flag, &next_val(&flag, &mut iter)?)?;
-            }
-            "--trusted-proxy" => {
-                cfg.trusted_proxy = Some(parse_address(&flag, &next_val(&flag, &mut iter)?)?);
-            }
-            "--db" => {
-                let raw = next_val("--db", &mut iter)?;
-                cfg.storage = parse_storage_location(&raw);
-            }
-            "--data-dir" => {
-                cfg.data_dir = Some(PathBuf::from(next_val("--data-dir", &mut iter)?));
-            }
-            "--pow-difficulty" => {
-                let raw = next_val("--pow-difficulty", &mut iter)?;
-                cfg.pow_difficulty = raw
-                    .parse()
-                    .map_err(|_| ServerError::Config(format!("invalid --pow-difficulty: {raw}")))?;
-            }
-            other => {
-                return Err(ServerError::Config(format!("unknown argument: {other}")));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn parse_storage_location(raw: &str) -> StorageLocation {
-    if raw == ":memory:" {
-        StorageLocation::InMemory
-    } else {
-        StorageLocation::File(PathBuf::from(raw))
     }
 }
 
@@ -274,7 +202,7 @@ mod tests {
 
     fn configured(args: &[&str]) -> Result<ServerConfig, ServerError> {
         let mut cfg = ServerConfig::default();
-        apply_args(&mut cfg, args.iter().map(ToString::to_string))?;
+        settings::apply_args(&mut cfg, args.iter().map(OsString::from))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -317,5 +245,64 @@ mod tests {
         }
         assert!(configured(&["--trusted-proxy"]).is_err());
         assert!(configured(&["--admin-bind"]).is_err());
+    }
+
+    #[test]
+    fn limits_and_timeouts_are_adjustable_within_bounds() -> Result<(), ServerError> {
+        let cfg = configured(&[
+            "--max-connections",
+            "20000",
+            "--max-tcp-connections",
+            "20500",
+            "--max-rooms",
+            "1000",
+            "--turn-timeout",
+            "60",
+            "--header-timeout",
+            "5",
+            "--shutdown-timeout",
+            "20",
+        ])?;
+        assert_eq!(
+            (cfg.max_connections, cfg.max_tcp_connections),
+            (20_000, 20_500)
+        );
+        assert_eq!((cfg.max_rooms, cfg.turn_timeout_secs), (1_000, 60));
+        assert_eq!(
+            (cfg.header_timeout_secs, cfg.shutdown_timeout_secs),
+            (5, 20)
+        );
+        for (flag, value) in [
+            ("--max-connections", "0"),
+            ("--max-connections", "30001"),
+            ("--max-tcp-connections", "1048577"),
+            ("--max-rooms", "-1"),
+            ("--turn-timeout", "3601"),
+            ("--header-timeout", "61"),
+            ("--shutdown-timeout", "0"),
+            ("--pow-difficulty", "x"),
+            ("--db", ""),
+        ] {
+            assert!(configured(&[flag, value]).is_err(), "{flag} {value}");
+        }
+        assert!(configured(&["--unknown", "1"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn environment_values_are_read_and_checked() -> Result<(), ServerError> {
+        let mut cfg = ServerConfig::default();
+        settings::apply_env(&mut cfg, |name| {
+            (name == "PLAYDQMJ1_MAX_ROOMS").then(|| OsString::from("77"))
+        })?;
+        assert_eq!(cfg.max_rooms, 77);
+        let refused = settings::apply_env(&mut cfg, |name| {
+            (name == "PLAYDQMJ1_MAX_ROOMS").then(|| OsString::from("many"))
+        });
+        assert_eq!(
+            refused.map_err(|err| err.to_string()),
+            Err("configuration error: invalid value for PLAYDQMJ1_MAX_ROOMS".to_owned())
+        );
+        Ok(())
     }
 }
