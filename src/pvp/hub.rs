@@ -2,11 +2,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::{
-    ClientMessage, KeyId, League, MatchEndReason, Nickname, ProtocolErrorFrame, ServerMessage,
-    SubmitTurnOrders,
+    ClientMessage, League, MatchEndReason, ProtocolErrorFrame, ServerMessage, SubmitTurnOrders,
 };
 
-use crate::auth::random_u32;
+use crate::auth::{Player, random_u32};
 use crate::error::ServerError;
 use crate::pvp::match_state::{ActiveMatch, PlayerSeat};
 use crate::pvp::room::leave_waiting_room;
@@ -18,8 +17,7 @@ pub type SessionId = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionIdentity {
     pub session_id: SessionId,
-    pub key_id: KeyId,
-    pub nickname: Nickname,
+    pub player: Player,
 }
 
 pub use settlement::Delivery;
@@ -96,27 +94,15 @@ impl PvpHub {
         lock(&self.lobby).map_or(0, |lobby| lobby.locations.len())
     }
 
-    pub async fn handle_client_message(
-        &self,
-        ident: SessionIdentity,
-        msg: &ClientMessage,
-    ) -> Vec<Delivery> {
-        self.confirm(self.process_message(ident, msg)).await
-    }
-
-    pub async fn handle_disconnect(&self, session_id: SessionId) -> Vec<Delivery> {
-        self.confirm(self.remove_session(session_id)).await
-    }
-
     pub async fn wait_for_turn_deadline(&self) {
         self.deadlines.wait().await;
     }
 
-    pub async fn expire_timed_out_turns(&self, now: Instant) -> Vec<Delivery> {
-        self.confirm(self.expire_matches(now)).await
-    }
-
-    fn process_message(&self, ident: SessionIdentity, msg: &ClientMessage) -> Vec<Delivery> {
+    pub fn handle_client_message(
+        &self,
+        ident: SessionIdentity,
+        msg: &ClientMessage,
+    ) -> Vec<Delivery> {
         let outcome = match *msg {
             ClientMessage::Ping { seq } => {
                 return vec![Delivery::single(
@@ -144,7 +130,7 @@ impl PvpHub {
         })
     }
 
-    fn remove_session(&self, session_id: SessionId) -> Vec<Delivery> {
+    pub fn handle_disconnect(&self, session_id: SessionId) -> Vec<Delivery> {
         let Ok(mut lobby) = lock(&self.lobby) else {
             return Vec::new();
         };
@@ -168,7 +154,7 @@ impl PvpHub {
         }
     }
 
-    fn expire_matches(&self, now: Instant) -> Vec<Delivery> {
+    pub fn expire_timed_out_turns(&self, now: Instant) -> Vec<Delivery> {
         let Ok(due) = self.deadlines.take_due(now) else {
             return Vec::new();
         };
@@ -298,8 +284,7 @@ pub(super) fn stop_spectating(lobby: &Lobby, match_id: u64, session_id: SessionI
 pub(super) fn seat_of(ident: SessionIdentity) -> PlayerSeat {
     PlayerSeat {
         session_id: ident.session_id,
-        key_id: ident.key_id,
-        nickname: ident.nickname,
+        player: ident.player,
     }
 }
 

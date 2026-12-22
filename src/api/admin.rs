@@ -1,11 +1,12 @@
 use super::Api;
+use crate::config::{REVISION, VERSION};
+use crate::metrics::Exposition;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 impl Api {
     pub(super) fn ready(&self) -> bool {
@@ -19,6 +20,60 @@ impl Api {
             .route("/metrics", get(metrics))
             .with_state(self.clone())
     }
+
+    fn exposition(&self) -> Result<String, std::fmt::Error> {
+        let mut page = Exposition::default();
+        page.build(VERSION, REVISION)?;
+        page.gauge("playdqmj1_ready", u8::from(self.ready()))?;
+        page.gauge("playdqmj1_tcp_connections", self.sockets.open())?;
+        page.gauge(
+            "playdqmj1_websocket_connections",
+            self.limiter.active_connections(),
+        )?;
+        page.gauge(
+            "playdqmj1_authenticated_sessions",
+            self.hub.active_location_count(),
+        )?;
+        page.gauge("playdqmj1_players_online", self.limiter.active_players())?;
+        page.gauge("playdqmj1_active_matches", self.hub.active_match_count())?;
+        page.gauge("playdqmj1_storage_queue_depth", self.storage.queue_depth())?;
+        page.counter("playdqmj1_storage_errors", self.storage.error_count())?;
+        page.counter("playdqmj1_api_requests", self.requests.value())?;
+        page.counter("playdqmj1_api_limited", self.limited.value())?;
+        page.counter("playdqmj1_api_failures", self.failures.value())?;
+        page.counter("playdqmj1_websocket_evictions", self.registry.evictions())?;
+        page.causes("playdqmj1_rejections", &self.rejections())?;
+        self.durations(&mut page)?;
+        Ok(page.finish())
+    }
+
+    fn rejections(&self) -> [(&'static str, u64); 9] {
+        let websocket = self.limiter.refusals();
+        [
+            ("tcp_capacity", self.sockets.refused()),
+            ("websocket_capacity", websocket.capacity.value()),
+            ("websocket_client", websocket.client.value()),
+            ("websocket_player", websocket.player.value()),
+            ("websocket_invalid_address", websocket.address.value()),
+            ("http_client", self.limited.value()),
+            ("http_capacity", self.saturated.value()),
+            ("http_invalid_address", self.unidentified.value()),
+            ("storage_queue", self.storage.refused_count()),
+        ]
+    }
+
+    fn durations(&self, page: &mut Exposition) -> std::fmt::Result {
+        let storage = self.storage.durations();
+        page.histogram("playdqmj1_storage_commit_duration_seconds", &storage.commit)?;
+        page.histogram(
+            "playdqmj1_storage_publish_duration_seconds",
+            &storage.publish,
+        )?;
+        page.histogram(
+            "playdqmj1_leaderboard_edition_duration_seconds",
+            self.boards.build_durations(),
+        )
+    }
 }
 
 async fn ready(State(api): State<Arc<Api>>) -> StatusCode {
@@ -29,40 +84,22 @@ async fn ready(State(api): State<Arc<Api>>) -> StatusCode {
     }
 }
 
-async fn metrics(State(api): State<Arc<Api>>) -> impl IntoResponse {
-    let body = format!(
-        concat!(
-            "# TYPE playdqmj1_ready gauge\nplaydqmj1_ready {}\n",
-            "# TYPE playdqmj1_websocket_connections gauge\nplaydqmj1_websocket_connections {}\n",
-            "# TYPE playdqmj1_authenticated_sessions gauge\nplaydqmj1_authenticated_sessions {}\n",
-            "# TYPE playdqmj1_players_online gauge\nplaydqmj1_players_online {}\n",
-            "# TYPE playdqmj1_active_matches gauge\nplaydqmj1_active_matches {}\n",
-            "# TYPE playdqmj1_storage_queue_depth gauge\nplaydqmj1_storage_queue_depth {}\n",
-            "# TYPE playdqmj1_storage_errors counter\nplaydqmj1_storage_errors_total {}\n",
-            "# TYPE playdqmj1_api_requests counter\nplaydqmj1_api_requests_total {}\n",
-            "# TYPE playdqmj1_api_limited counter\nplaydqmj1_api_limited_total {}\n",
-            "# TYPE playdqmj1_api_failures counter\nplaydqmj1_api_failures_total {}\n",
-            "# EOF\n"
-        ),
-        u8::from(api.ready()),
-        api.limiter.active_connections(),
-        api.hub.active_location_count(),
-        api.limiter.active_players(),
-        api.hub.active_match_count(),
-        api.storage.queue_depth(),
-        api.storage.error_count(),
-        api.requests.load(Ordering::Relaxed),
-        api.limited.load(Ordering::Relaxed),
-        api.failures.load(Ordering::Relaxed)
-    );
-    (
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/openmetrics-text; version=1.0.0; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        body,
-    )
+async fn metrics(State(api): State<Arc<Api>>) -> Response {
+    match api.exposition() {
+        Ok(body) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                ),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to format metrics");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }

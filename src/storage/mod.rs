@@ -1,10 +1,14 @@
-mod idle;
+mod batch;
+mod inbox;
+mod players;
+mod prune;
+mod publisher;
 mod results;
+mod retention;
 pub mod schema;
 mod snapshots;
 pub mod writer;
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,9 +17,14 @@ use arc_swap::ArcSwap;
 use playdqmj1_core::proto::{KeyId, League, MatchEndReason, PUBLIC_KEY_LEN, SignatureAlgorithm};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::auth::Player;
 use crate::config::StorageLocation;
 use crate::error::ServerError;
-use crate::pvp::rating::{INITIAL_RATING, RatingOutcome};
+use crate::metrics::{Counter, Histogram};
+use crate::net::limits::ConnectionLimiter;
+use crate::pvp::rating::RatingOutcome;
+use results::RecordedMatch;
+use retention::{Hold, Retention};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaderboardEntry {
@@ -53,7 +62,7 @@ impl LeaderboardSnapshots {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PlayerUpsert {
     pub key_id: KeyId,
     pub public_key: [u8; PUBLIC_KEY_LEN],
@@ -62,12 +71,23 @@ pub struct PlayerUpsert {
     pub seen_at_s: u64,
 }
 
-#[derive(Debug)]
+impl PlayerUpsert {
+    pub fn new(player: &Player, seen_at_s: u64) -> Self {
+        Self {
+            key_id: player.key_id,
+            public_key: player.public_key,
+            alg: player.alg,
+            nickname: player.nickname.as_str().to_owned(),
+            seen_at_s,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct MatchRecord {
     pub match_id: u64,
     pub league: League,
-    pub p0_key_id: KeyId,
-    pub p1_key_id: KeyId,
+    pub players: [PlayerUpsert; 2],
     pub winner_side: u8,
     pub end_reason: MatchEndReason,
     pub turns: u16,
@@ -76,26 +96,25 @@ pub struct MatchRecord {
 }
 
 #[derive(Debug)]
-pub enum StorageCommand {
+pub(crate) enum StorageCommand {
     UpsertPlayer(PlayerUpsert),
     RecordMatch {
-        record: MatchRecord,
+        record: Box<MatchRecord>,
         reply: oneshot::Sender<RatingOutcome>,
-        confirmed: Option<RatingOutcome>,
+        confirmed: Option<RecordedMatch>,
+        _hold: Hold,
     },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
-
-type Ratings = Arc<Mutex<BTreeMap<(u8, KeyId), i32>>>;
 
 #[derive(Debug, Clone)]
 pub struct StorageHandle {
     pub(crate) tx: mpsc::Sender<StorageCommand>,
     pub(crate) snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
     pub(crate) generations: watch::Receiver<u64>,
-    pub(crate) ratings: Ratings,
     health: Arc<Health>,
+    retention: Arc<Retention>,
     pub(crate) initial_next_match_id: u64,
     pub(crate) join_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
@@ -114,6 +133,10 @@ impl StorageHandle {
         self.initial_next_match_id
     }
 
+    pub fn protect_connected(&self, online: ConnectionLimiter) {
+        self.retention.track(online);
+    }
+
     pub fn try_upsert_player(&self, record: PlayerUpsert) -> Result<(), ServerError> {
         self.tx
             .try_send(StorageCommand::UpsertPlayer(record))
@@ -124,12 +147,15 @@ impl StorageHandle {
         &self,
         record: MatchRecord,
     ) -> Result<oneshot::Receiver<RatingOutcome>, ServerError> {
+        let [p0, p1] = &record.players;
+        let hold = self.retention.hold([p0.key_id, p1.key_id])?;
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send(StorageCommand::RecordMatch {
-                record,
+                record: Box::new(record),
                 reply: tx,
                 confirmed: None,
+                _hold: hold,
             })
             .map_err(|e| self.health.send_error(&e))?;
         Ok(rx)
@@ -177,6 +203,14 @@ impl StorageHandle {
         self.health.error_count()
     }
 
+    pub(crate) fn refused_count(&self) -> u64 {
+        self.health.refused.value()
+    }
+
+    pub(crate) fn durations(&self) -> &Durations {
+        &self.health.durations
+    }
+
     pub fn snapshots(&self) -> Arc<LeaderboardSnapshots> {
         self.snapshots.load_full()
     }
@@ -184,20 +218,20 @@ impl StorageHandle {
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.generations.clone()
     }
-
-    pub fn rating_for(&self, league: League, key_id: KeyId) -> i32 {
-        self.ratings
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(league.as_u8(), key_id)).copied())
-            .unwrap_or(INITIAL_RATING)
-    }
 }
 
 #[derive(Default, Debug)]
 struct Health {
     errors: AtomicU64,
     recovered: AtomicU64,
+    refused: Counter,
+    durations: Durations,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Durations {
+    pub(crate) commit: Histogram,
+    pub(crate) publish: Histogram,
 }
 
 impl Health {
@@ -219,10 +253,50 @@ impl Health {
 
     fn send_error(&self, err: &mpsc::error::TrySendError<StorageCommand>) -> ServerError {
         self.fail();
+        self.refused.increment();
         match err {
             mpsc::error::TrySendError::Full(_) => ServerError::StorageQueueFull,
             mpsc::error::TrySendError::Closed(_) => ServerError::StorageClosed,
         }
+    }
+}
+
+#[cfg(test)]
+impl MatchRecord {
+    fn sample(match_id: u64, finished_at_s: u64) -> Self {
+        Self {
+            match_id,
+            league: League::Vanilla,
+            players: [1, 2].map(|seed| PlayerUpsert {
+                key_id: KeyId([seed; 16]),
+                public_key: [seed; PUBLIC_KEY_LEN],
+                alg: SignatureAlgorithm::Ed25519,
+                nickname: format!("P{seed}"),
+                seen_at_s: 10,
+            }),
+            winner_side: 0,
+            end_reason: MatchEndReason::Knockout,
+            turns: 3,
+            winning_species: [Some(1), None, None],
+            finished_at_s,
+        }
+    }
+}
+
+#[cfg(test)]
+impl StorageHandle {
+    pub(crate) fn unserved(capacity: usize) -> (Self, mpsc::Receiver<StorageCommand>) {
+        let (tx, commands) = mpsc::channel(capacity);
+        let handle = Self {
+            tx,
+            snapshots: Arc::default(),
+            generations: watch::channel(0).1,
+            health: Arc::default(),
+            retention: Arc::default(),
+            initial_next_match_id: 1,
+            join_handle: Arc::default(),
+        };
+        (handle, commands)
     }
 }
 

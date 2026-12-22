@@ -1,34 +1,45 @@
+mod listener;
+pub mod notify;
+mod socket;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::routing::get;
+use futures_util::FutureExt;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::net::limits::ConnectionLimiter;
-use crate::net::ws::{SessionRegistry, WsState, ws_upgrade};
+use crate::net::registry::SessionRegistry;
+use crate::net::ws::{WsState, ws_upgrade};
 use crate::pvp::PvpHub;
 use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
 use crate::storage::writer::WriterTiming;
+use listener::{HttpTiming, spawn_http_server};
+pub(crate) use socket::TcpSlots;
+
+const ADMIN_TCP_CONNECTIONS: u32 = 64;
 
 #[derive(Debug)]
 pub struct ServerInstance {
     local_addr: SocketAddr,
     admin_addr: SocketAddr,
     publish_task: JoinHandle<()>,
-    admin_task: JoinHandle<Result<(), std::io::Error>>,
+    admin_task: JoinHandle<()>,
     storage: StorageHandle,
     hub: PvpHub,
     limiter: ConnectionLimiter,
     shutdown_tx: watch::Sender<bool>,
     sweep_task: JoinHandle<()>,
-    task: JoinHandle<Result<(), std::io::Error>>,
+    task: JoinHandle<()>,
+    sockets: Arc<TcpSlots>,
 }
 
 impl ServerInstance {
@@ -54,7 +65,9 @@ impl ServerInstance {
         let storage = ws_state.storage.clone();
         let hub = ws_state.hub.clone();
         let limiter = ws_state.limiter.clone();
-        let api = crate::api::Api::new(&ws_state)?;
+        let stall_limit = Duration::from_secs(config.send_timeout_secs);
+        let sockets = Arc::new(TcpSlots::new(config.max_tcp_connections, stall_limit));
+        let api = crate::api::Api::new(&ws_state, Arc::clone(&sockets))?;
         let sweep_task =
             spawn_turn_deadlines(hub.clone(), ws_state.registry.clone(), shutdown_rx.clone());
         let publish_task = api.publish(shutdown_rx.clone());
@@ -62,8 +75,19 @@ impl ServerInstance {
             .route("/ws", get(ws_upgrade))
             .with_state(ws_state)
             .merge(api.public());
-        let admin_task = spawn_http_server(internal, api.internal(), shutdown_rx.clone());
-        let task = spawn_http_server(public, app, shutdown_rx);
+        let timing = HttpTiming {
+            header_read: Duration::from_secs(config.header_timeout_secs),
+            shutdown: Duration::from_secs(config.shutdown_timeout_secs),
+        };
+        let admin_sockets = Arc::new(TcpSlots::new(ADMIN_TCP_CONNECTIONS, stall_limit));
+        let admin_task = spawn_http_server(
+            internal,
+            api.internal(),
+            admin_sockets,
+            timing,
+            shutdown_rx.clone(),
+        );
+        let task = spawn_http_server(public, app, Arc::clone(&sockets), timing, shutdown_rx);
         Ok(Self {
             local_addr,
             admin_addr,
@@ -75,6 +99,7 @@ impl ServerInstance {
             shutdown_tx,
             sweep_task,
             task,
+            sockets,
         })
     }
 
@@ -98,6 +123,10 @@ impl ServerInstance {
         &self.limiter
     }
 
+    pub fn open_sockets(&self) -> usize {
+        self.sockets.open()
+    }
+
     pub async fn shutdown(self) -> Result<(), ServerError> {
         let _ = self.shutdown_tx.send(true);
         let (sweep, publish, public, admin) = tokio::join!(
@@ -109,27 +138,10 @@ impl ServerInstance {
         let result = self.storage.shutdown().await;
         sweep.map_err(std::io::Error::other)?;
         publish.map_err(std::io::Error::other)?;
-        public.map_err(std::io::Error::other)??;
-        admin.map_err(std::io::Error::other)??;
+        public.map_err(std::io::Error::other)?;
+        admin.map_err(std::io::Error::other)?;
         result
     }
-}
-
-fn spawn_http_server(
-    listener: TcpListener,
-    app: Router,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<Result<(), std::io::Error>> {
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
-        })
-        .await
-    })
 }
 
 fn spawn_turn_deadlines(
@@ -138,19 +150,35 @@ fn spawn_turn_deadlines(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut settling = JoinSet::new();
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => break,
                 () = hub.wait_for_turn_deadline() => {
-                    let deliveries = hub.expire_timed_out_turns(Instant::now()).await;
-                    if !deliveries.is_empty() {
-                        registry.dispatch(&deliveries);
+                    let mut expiry = Box::pin(expire_turns(hub.clone(), registry.clone()));
+                    if expiry.as_mut().now_or_never().is_none() {
+                        settling.spawn(expiry);
                     }
                 }
+                Some(settled) = settling.join_next() => report_settlement(settled),
             }
         }
+        while let Some(settled) = settling.join_next().await {
+            report_settlement(settled);
+        }
     })
+}
+
+async fn expire_turns(hub: PvpHub, registry: SessionRegistry) {
+    let expired = hub.expire_timed_out_turns(Instant::now());
+    registry.deliver(&hub, expired).await;
+}
+
+fn report_settlement(settled: Result<(), JoinError>) {
+    if let Err(err) = settled {
+        tracing::error!(error = %err, "expired turn settlement failed");
+    }
 }
 
 fn build_state(
@@ -181,6 +209,7 @@ fn build_state(
         config.max_per_ip,
         config.max_per_key,
     );
+    storage.protect_connected(limiter.clone());
     let registry = SessionRegistry::new();
 
     Ok(WsState {
@@ -192,10 +221,95 @@ fn build_state(
         registry,
         pow_difficulty: config.pow_difficulty,
         auth_timeout: Duration::from_secs(config.auth_timeout_secs),
-        send_timeout: Duration::from_secs(config.send_timeout_secs),
         max_frames_per_sec: config.max_frames_per_sec,
         frame_burst: config.frame_burst,
         outbound_queue_capacity: config.outbound_queue_capacity,
         shutdown_rx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Bytes;
+    use playdqmj1_core::proto::{
+        BattleTeamSnapshot, ClientMessage, KeyId, League, Nickname, QueueJoin, ServerMessage,
+        SignatureAlgorithm, TeamMonster, decode_server_frame,
+    };
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+    use crate::auth::Player;
+    use crate::pvp::{RatingOutcome, SessionIdentity};
+    use crate::storage::StorageCommand;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn queue_player(
+        hub: &PvpHub,
+        registry: &SessionRegistry,
+        seed: u8,
+    ) -> TestResult<mpsc::Receiver<Bytes>> {
+        let session_id = hub.allocate_session_id()?;
+        hub.register_session(session_id)?;
+        let (frames, received) = mpsc::channel(4);
+        registry.insert(session_id, frames, Arc::new(Notify::new()));
+        let player = Player {
+            key_id: KeyId([seed; 16]),
+            public_key: [seed; 32],
+            alg: SignatureAlgorithm::Ed25519,
+            nickname: Nickname::from_str_checked("Player")?,
+        };
+        let identity = SessionIdentity { session_id, player };
+        let monster = TeamMonster {
+            species_id: 1,
+            level: 20,
+            max_hp: 200,
+            max_mp: 30,
+            attack: 50,
+            defense: 50,
+            agility: 50,
+            wisdom: 50,
+            resistances: [1; 20],
+            evasion_tier: 0,
+            crit_denom: 32,
+        };
+        let join = ClientMessage::QueueJoin(QueueJoin {
+            league: League::Vanilla,
+            team: BattleTeamSnapshot::new(&[monster])?,
+        });
+        assert!(!hub.handle_client_message(identity, &join).is_empty());
+        Ok(received)
+    }
+
+    #[tokio::test]
+    async fn the_deadline_task_settles_expired_results_before_it_ends() -> TestResult {
+        let (storage, mut commands) = StorageHandle::unserved(4);
+        let rules = Arc::new(LoadedRules::synthetic()?);
+        let hub = PvpHub::new(rules, storage, 8, 8, 4, Duration::ZERO);
+        let registry = SessionRegistry::new();
+        let mut player = queue_player(&hub, &registry, 1)?;
+        let _opponent = queue_player(&hub, &registry, 2)?;
+        let (stop, stopped) = watch::channel(false);
+        let task = spawn_turn_deadlines(hub, registry, stopped);
+        let Some(StorageCommand::RecordMatch { reply, .. }) = commands.recv().await else {
+            return Err("expected a ranked result".into());
+        };
+        stop.send(true)?;
+        sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+        let outcome = RatingOutcome {
+            p0_new: 1_007,
+            p1_new: 993,
+            p0_delta: 7,
+            p1_delta: -7,
+        };
+        reply.send(outcome).map_err(|_| "result abandoned")?;
+        timeout(Duration::from_secs(5), task).await??;
+        let ServerMessage::MatchEnded(end) = decode_server_frame(&player.try_recv()?)? else {
+            return Err("expected MatchEnded".into());
+        };
+        assert_eq!((end.rating_delta_p0, end.rating_delta_p1), (7, -7));
+        Ok(())
+    }
 }

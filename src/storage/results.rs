@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Savepoint, params};
 use crate::error::ServerError;
 use crate::pvp::{INITIAL_RATING, RatingOutcome, compute_elo_update};
 use crate::storage::MatchRecord;
+use crate::storage::players::register_missing;
 
 pub(super) fn sql_integer(value: u64) -> Result<i64, ServerError> {
     i64::try_from(value)
@@ -26,11 +27,17 @@ pub(super) fn next_match_id(conn: &Connection) -> Result<u64, ServerError> {
     Ok(max_id.saturating_add(1))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecordedMatch {
+    pub(super) elo: RatingOutcome,
+    pub(super) new_players: u64,
+}
+
 pub(super) fn record_match(
     sp: &Savepoint<'_>,
     m: &MatchRecord,
-) -> Result<RatingOutcome, ServerError> {
-    let rating = |key: KeyId| -> Result<i32, ServerError> {
+) -> Result<RecordedMatch, ServerError> {
+    let rating = |key: KeyId| -> Result<Option<i32>, ServerError> {
         let mut stmt = sp.prepare_cached(
             "SELECT rating FROM league_ratings WHERE league = ?1 AND key_id = ?2",
         )?;
@@ -39,10 +46,16 @@ pub(super) fn record_match(
                 params![m.league.as_u8(), key.as_bytes().as_slice()],
                 |row| row.get(0),
             )
-            .optional()?
-            .unwrap_or(INITIAL_RATING))
+            .optional()?)
     };
-    let elo = compute_elo_update(rating(m.p0_key_id)?, rating(m.p1_key_id)?, m.winner_side);
+    let [p0_key, p1_key] = m.players.each_ref().map(|player| player.key_id);
+    for player in &m.players {
+        register_missing(sp, player)?;
+    }
+    let ratings = [rating(p0_key)?, rating(p1_key)?];
+    let new_players = ratings.iter().filter(|known| known.is_none()).count() as u64;
+    let [p0, p1] = ratings.map(|known| known.unwrap_or(INITIAL_RATING));
+    let elo = compute_elo_update(p0, p1, m.winner_side);
     let ts = sql_integer(m.finished_at_s)?;
     let league = i64::from(m.league.as_u8());
     let match_id = sql_integer(m.match_id)?;
@@ -53,8 +66,8 @@ pub(super) fn record_match(
         params![
             match_id,
             league,
-            m.p0_key_id.as_bytes().as_slice(),
-            m.p1_key_id.as_bytes().as_slice(),
+            p0_key.as_bytes().as_slice(),
+            p1_key.as_bytes().as_slice(),
             i64::from(m.winner_side),
             i64::from(m.end_reason.as_u8()),
             i64::from(m.turns),
@@ -66,7 +79,7 @@ pub(super) fn record_match(
     let (d0, d1) = build_rating_updates(m, league, ts, elo);
     upsert_rating(sp, &d0)?;
     upsert_rating(sp, &d1)?;
-    Ok(elo)
+    Ok(RecordedMatch { elo, new_players })
 }
 
 fn build_rating_updates(
@@ -83,7 +96,7 @@ fn build_rating_updates(
     (
         RatingUpdate {
             league,
-            key_id: m.p0_key_id,
+            key_id: m.players[0].key_id,
             rating: elo.p0_new,
             species: if w0 == 1 {
                 m.winning_species
@@ -97,7 +110,7 @@ fn build_rating_updates(
         },
         RatingUpdate {
             league,
-            key_id: m.p1_key_id,
+            key_id: m.players[1].key_id,
             rating: elo.p1_new,
             species: if w1 == 1 {
                 m.winning_species
@@ -151,46 +164,29 @@ fn upsert_rating(sp: &Savepoint<'_>, u: &RatingUpdate) -> Result<(), ServerError
 
 #[cfg(test)]
 mod tests {
-    use playdqmj1_core::proto::{League, MatchEndReason};
-
     use super::*;
     use crate::storage::schema::configure_and_migrate;
 
     fn database() -> Result<Connection, ServerError> {
         let conn = Connection::open_in_memory()?;
         configure_and_migrate(&conn, 4096)?;
-        conn.execute_batch(
-            "INSERT INTO players VALUES
-                 (x'01010101010101010101010101010101', x'01', 1, 'A', 1, 1),
-                 (x'02020202020202020202020202020202', x'02', 1, 'B', 1, 1);",
-        )?;
         Ok(conn)
-    }
-
-    fn record(match_id: u64, finished_at_s: u64) -> MatchRecord {
-        MatchRecord {
-            match_id,
-            league: League::Vanilla,
-            p0_key_id: KeyId([1; 16]),
-            p1_key_id: KeyId([2; 16]),
-            winner_side: 0,
-            end_reason: MatchEndReason::Knockout,
-            turns: 3,
-            winning_species: [Some(1), None, None],
-            finished_at_s,
-        }
     }
 
     #[test]
     fn out_of_range_identifiers_are_rejected_instead_of_clamped() -> Result<(), ServerError> {
         let mut conn = database()?;
         let mut tx = conn.transaction()?;
-        for bad in [record(u64::MAX, 10), record(7, u64::MAX)] {
+        let overflowing = [
+            MatchRecord::sample(u64::MAX, 10),
+            MatchRecord::sample(7, u64::MAX),
+        ];
+        for bad in overflowing {
             let sp = tx.savepoint()?;
             assert!(record_match(&sp, &bad).is_err());
         }
         let sp = tx.savepoint()?;
-        record_match(&sp, &record(7, 10))?;
+        record_match(&sp, &MatchRecord::sample(7, 10))?;
         sp.commit()?;
         tx.commit()?;
         assert_eq!(next_match_id(&conn)?, 8);

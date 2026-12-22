@@ -18,3 +18,31 @@ path = "fuzz_targets/server_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "leaderboard_query"
+path = "fuzz_targets/leaderboard_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "entity_tag"
+path = "fuzz_targets/entity_tag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_address"
+path = "fuzz_targets/client_address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules_tables"
+path = "fuzz_targets/rules_tables.rs"
+test = false
+doc = false
+bench = false

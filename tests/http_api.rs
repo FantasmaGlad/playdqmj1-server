@@ -104,6 +104,11 @@ async fn spec(addr: SocketAddr) -> TestResult<Value> {
     let schema = res.json()?;
     assert_eq!(schema["openapi"], "3.1.0");
     res.validate(&schema, path)?;
+    for name in ["Leaderboard", "Statistics", "Status"] {
+        let updated = &schema["components"]["schemas"][name]["properties"]["updatedAt"];
+        let meaning = updated["description"].as_str().unwrap_or_default();
+        assert!(meaning.starts_with("Time of the last change "), "{name}");
+    }
     Ok(schema)
 }
 
@@ -113,6 +118,7 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
     let addr = server.local_addr();
     let admin = server.admin_addr();
     let schema = spec(addr).await?;
+    let mut validators = Vec::new();
     for path in [
         "/api/v1/",
         "/api/v1/openapi.json",
@@ -133,25 +139,22 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
         assert!(res.header("ratelimit-policy").is_some());
         assert_cross_origin(&res);
         let etag = res.header("etag").ok_or("missing ETag")?;
-        if !path.ends_with("/status") {
-            let conditional = request(
-                addr,
-                "GET",
-                path,
-                &format!("If-None-Match: \"old\", W/{etag}\r\n"),
-            )
-            .await?;
-            assert_eq!(conditional.status, 304);
-            assert_eq!(conditional.header("etag"), Some(etag));
-            assert_eq!(conditional.body, "");
-            assert_cross_origin(&conditional);
-        }
+        validators.push((path, etag.to_owned()));
         let head = request(addr, "HEAD", path, "").await?;
         assert_eq!(head.status, 200);
         assert_eq!(head.body, "");
         let internal = get(admin, path).await?;
         assert_eq!(internal.status, 404);
         assert!(internal.header("access-control-allow-origin").is_none());
+    }
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    for (path, etag) in validators {
+        let known = format!("If-None-Match: \"old\", W/{etag}\r\n");
+        let conditional = request(addr, "GET", path, &known).await?;
+        assert_eq!(conditional.status, 304, "{path}");
+        assert_eq!(conditional.header("etag"), Some(etag.as_str()));
+        assert_eq!(conditional.body, "");
+        assert_cross_origin(&conditional);
     }
     for path in ["/healthz", "/readyz", "/metrics"] {
         assert_eq!(get(addr, path).await?.status, 404);
@@ -166,7 +169,38 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
             .header("content-type")
             .is_some_and(|v| v.starts_with("application/openmetrics-text"))
     );
-    assert!(metrics.body.contains("playdqmj1_api_requests_total "));
+    for name in [
+        "playdqmj1_api_requests_total ",
+        "playdqmj1_tcp_connections ",
+        "playdqmj1_rejections_total{cause=\"tcp_capacity\"} 0",
+        "playdqmj1_storage_commit_duration_seconds_count ",
+        "playdqmj1_storage_publish_duration_seconds_bucket{le=\"+Inf\"} ",
+    ] {
+        assert!(metrics.body.contains(name), "{name}");
+    }
+    let build = concat!(
+        "playdqmj1_build_info{version=\"",
+        env!("CARGO_PKG_VERSION"),
+        "\",revision=\""
+    );
+    assert!(metrics.body.contains(build));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_follows_online_players_and_validates_only_real_changes() -> TestResult {
+    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let quiet = get(addr, "/api/v1/status").await?;
+    assert_eq!(quiet.json()?["playersOnline"], 0);
+    let player = KeyId::derive(SignatureAlgorithm::Ed25519, &[1; 32]);
+    let lease = server.limiter().try_acquire_key(player);
+    assert!(lease.is_some());
+    let busy = wait_for_status(addr, "playersOnline", 1.into()).await?;
+    assert_ne!(busy.header("etag"), quiet.header("etag"));
+    drop(lease);
+    wait_for_status(addr, "playersOnline", 0.into()).await?;
     server.shutdown().await?;
     Ok(())
 }
@@ -235,6 +269,17 @@ async fn trusted_proxy_separates_http_and_ws_quotas() -> TestResult {
         .json()?;
     limited.validate(&spec, path)?;
     verify_websocket_pairs(addr).await?;
+    let metrics = get(server.admin_addr(), "/metrics").await?;
+    for rejection in [
+        "{cause=\"websocket_client\"} 4",
+        "{cause=\"websocket_capacity\"} 0",
+        "{cause=\"websocket_invalid_address\"} 1",
+        "{cause=\"http_client\"} 1",
+        "{cause=\"http_invalid_address\"} 1",
+    ] {
+        let line = format!("playdqmj1_rejections_total{rejection}");
+        assert!(metrics.body.contains(&line), "{line}");
+    }
     server.shutdown().await?;
     Ok(())
 }
@@ -249,44 +294,64 @@ async fn verify_websocket_pairs(addr: SocketAddr) -> TestResult {
         req.headers_mut().insert("x-real-ip", ip.parse()?);
         Ok(req)
     };
-    let (a, _) = connect_async(ws_request("192.0.2.1")?).await?;
-    let duplicate = connect_async(ws_request("192.0.2.1")?).await;
-    assert!(matches!(duplicate,Err(Error::Http(res)) if res.status()==429));
-    let (b, _) = connect_async(ws_request("192.0.2.2")?).await?;
-    drop((a, b));
+    let unidentified = connect_async(format!("ws://{addr}/ws")).await;
+    assert!(matches!(unidentified, Err(Error::Http(res)) if res.status() == 400));
+    let mut open = Vec::new();
+    for (first, same_client) in [
+        ("192.0.2.1", "192.0.2.1"),
+        ("192.0.2.2", "::ffff:192.0.2.2"),
+        ("2001:db8:0:1::1", "2001:db8:0:1:ffff::2"),
+        ("2001:db8:0:2::1", "2001:db8:0:2::2"),
+    ] {
+        open.push(connect_async(ws_request(first)?).await?);
+        let duplicate = connect_async(ws_request(same_client)?).await;
+        assert!(matches!(duplicate, Err(Error::Http(res)) if res.status() == 429));
+    }
     Ok(())
 }
 
 async fn seed(server: &ServerInstance) -> TestResult<MatchRecord> {
     let storage = server.storage();
-    let key = |i| KeyId::derive(SignatureAlgorithm::Ed25519, &[i; 32]);
+    let player = |i| PlayerUpsert {
+        key_id: KeyId::derive(SignatureAlgorithm::Ed25519, &[i; 32]),
+        public_key: [i; 32],
+        alg: SignatureAlgorithm::Ed25519,
+        nickname: format!("P{i}"),
+        seen_at_s: 1_750_000_000,
+    };
     for i in 1..=52 {
-        storage.try_upsert_player(PlayerUpsert {
-            key_id: key(i),
-            public_key: [i; 32],
-            alg: SignatureAlgorithm::Ed25519,
-            nickname: format!("P{i}"),
-            seen_at_s: 1_750_000_000,
-        })?;
+        storage.try_upsert_player(player(i))?;
     }
     let mut last = None;
     for i in 1..=51 {
         let record = MatchRecord {
             match_id: u64::from(i),
             league: League::Vanilla,
-            p0_key_id: key(i),
-            p1_key_id: key(52),
+            players: [player(i), player(52)],
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 4,
             finished_at_s: 1_750_000_001,
             winning_species: [Some(12), Some(7), None],
         };
-        drop(storage.try_record_match(MatchRecord { ..record })?);
+        drop(storage.try_record_match(record.clone())?);
         last = Some(record);
     }
     storage.flush().await?;
     last.ok_or_else(|| "no match".into())
+}
+
+async fn wait_for_status(addr: SocketAddr, field: &str, expected: Value) -> TestResult<Reply> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = get(addr, "/api/v1/status").await?;
+            if reply.json()?[field] == expected {
+                return Ok(reply);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
 }
 
 async fn wait_for_matches(addr: SocketAddr, expected: u64) -> TestResult<Reply> {
@@ -296,7 +361,7 @@ async fn wait_for_matches(addr: SocketAddr, expected: u64) -> TestResult<Reply> 
             if stats["vanilla"]["rankedMatches"] == expected {
                 return get(addr, "/api/v1/leaderboards?league=vanilla").await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await?
@@ -329,10 +394,7 @@ async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
         409
     );
     record.match_id += 1;
-    server
-        .storage()
-        .try_record_match(MatchRecord { ..record })?
-        .await?;
+    server.storage().try_record_match(record.clone())?.await?;
     let second = wait_for_matches(addr, 52).await?;
     assert_ne!(second.header("etag"), first.header("etag"));
     assert_eq!(get(addr, &next).await?.body, original.body);
@@ -348,6 +410,8 @@ async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
     assert_eq!(stale.validate(&schema, path)?["stale"], true);
     assert_eq!(stale.header("cache-control"), Some("private, no-store"));
     assert_eq!(get(server.admin_addr(), "/readyz").await?.status, 503);
+    let degraded = wait_for_status(addr, "status", "degraded".into()).await?;
+    assert_eq!(degraded.header("cache-control"), Some("private, no-store"));
     assert_eq!(get(server.admin_addr(), "/healthz").await?.status, 200);
     server.shutdown().await?;
     Ok(())
@@ -375,6 +439,53 @@ async fn failed_storage_command_recovers_readiness_while_idle() -> TestResult {
             .header("cache-control")
             .is_some_and(|h| h.starts_with("public"))
     );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn returning_players_keep_the_edition_and_renames_keep_cursors() -> TestResult {
+    let mut cfg = config();
+    cfg.db_batch_ms = 1;
+    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let ranked = |nickname: String| PlayerUpsert {
+        key_id: KeyId::derive(SignatureAlgorithm::Ed25519, &[1; 32]),
+        public_key: [1; 32],
+        alg: SignatureAlgorithm::Ed25519,
+        nickname,
+        seen_at_s: 1_750_000_100,
+    };
+    seed(&server).await?;
+    let first = wait_for_matches(addr, 51).await?;
+    let edition = server.storage().snapshots().generation;
+    for _ in 0..40 {
+        server.storage().try_upsert_player(ranked("P1".into()))?;
+        server.storage().flush().await?;
+    }
+    assert_eq!(server.storage().snapshots().generation, edition);
+    let board = "/api/v1/leaderboards?league=vanilla";
+    assert_eq!(get(addr, board).await?.header("etag"), first.header("etag"));
+    let cursor = first.json()?["nextCursor"]
+        .as_str()
+        .ok_or("cursor")?
+        .to_owned();
+    for n in 0..60 {
+        server
+            .storage()
+            .try_upsert_player(ranked(format!("N{n}")))?;
+        server.storage().flush().await?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let next = get(addr, &format!("{board}&cursor={cursor}")).await?;
+    assert_eq!(next.status, 200);
+    timeout(Duration::from_secs(8), async {
+        while !get(addr, board).await?.body.contains("\"N59\"") {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
     server.shutdown().await?;
     Ok(())
 }

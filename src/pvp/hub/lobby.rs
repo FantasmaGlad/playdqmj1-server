@@ -146,8 +146,8 @@ impl Lobby {
     ) -> Vec<Delivery> {
         let started = |side, opponent: Nickname| match_started_frame(active, side, opponent);
         let mut deliveries = vec![
-            Delivery::single(p0.session_id, started(0, p1.nickname)),
-            Delivery::single(p1.session_id, started(1, p0.nickname)),
+            Delivery::single(p0.session_id, started(0, p1.player.nickname)),
+            Delivery::single(p1.session_id, started(1, p0.player.nickname)),
         ];
         if !active.spectators.is_empty() {
             for &spectator in &active.spectators {
@@ -156,7 +156,7 @@ impl Lobby {
             }
             deliveries.push(Delivery::broadcast(
                 active.spectators.clone(),
-                started(2, p0.nickname),
+                started(2, p0.player.nickname),
             ));
         }
         for seat in [p0, p1] {

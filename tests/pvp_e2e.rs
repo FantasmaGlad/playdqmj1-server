@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use common::{
-    TestWs, connect_and_auth, monster, recv_server, send_client, single_order, test_config,
+    TestWs, connect_and_auth, metric, monster, recv_server, send_client, single_order, test_config,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::SinkExt;
@@ -463,6 +463,8 @@ async fn slow_consumer_eviction_releases_leases_and_hub_location()
     }
     assert_eq!(server.limiter().active_for_key(key_slow), 0);
     assert_eq!(server.hub().active_location_count(), 0);
+    let evictions = "playdqmj1_websocket_evictions_total";
+    assert_eq!(metric(server.admin_addr(), evictions).await?, 1);
     drop(slow_ws);
     server.shutdown().await?;
     Ok(())

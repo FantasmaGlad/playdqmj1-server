@@ -1,12 +1,27 @@
+use std::ffi::OsString;
+use std::io::Write;
 use std::process::ExitCode;
 
+use playdqmj1_server::config::{REVISION, VERSION, information};
+use playdqmj1_server::server::notify::Notifier;
 use playdqmj1_server::{LoadedRules, ServerConfig, ServerError, ServerInstance};
 use tracing_subscriber::EnvFilter;
 
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match information(&args) {
+        Some(text) => match writeln!(std::io::stdout(), "{text}") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+        None => serve(args),
+    }
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn serve(args: Vec<OsString>) -> ExitCode {
     init_logging();
-    match run().await {
+    match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(error = %err, "server exited with error");
@@ -23,8 +38,8 @@ fn init_logging() {
         .try_init();
 }
 
-async fn run() -> Result<(), ServerError> {
-    let config = ServerConfig::from_env_and_args(std::env::args().skip(1))?;
+async fn run(args: Vec<OsString>) -> Result<(), ServerError> {
+    let config = ServerConfig::from_env_and_args(args)?;
     let rules = match &config.data_dir {
         Some(dir) => LoadedRules::from_dir(dir)?,
         None => {
@@ -37,15 +52,20 @@ async fn run() -> Result<(), ServerError> {
     let trusted_proxy = config.trusted_proxy;
     let instance = ServerInstance::start(config, rules).await?;
     tracing::info!(
+        version = VERSION,
+        revision = REVISION,
         addr = %instance.local_addr(),
         configured = %bind,
         admin_addr = %instance.admin_addr(),
         trusted_proxy = trusted_proxy.map(tracing::field::display),
         "playdqmj1-server listening"
     );
-    wait_shutdown_signal().await;
+    let manager = Notifier::from_env();
+    manager.ready();
+    manager.supervise(wait_shutdown_signal()).await;
     tracing::info!("shutdown signal received");
-    instance.shutdown().await
+    manager.stopping();
+    manager.supervise(instance.shutdown()).await
 }
 
 #[cfg(unix)]

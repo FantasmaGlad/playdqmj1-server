@@ -24,10 +24,16 @@ impl PvpHub {
         lobby.ensure_idle(ident.session_id)?;
         let rooms_full = lobby.rooms_in_use() >= lobby.max_rooms;
         let queue = lobby.queue_mut(req.league);
-        if queue.iter().any(|e| e.seat.key_id == ident.key_id) {
+        if queue
+            .iter()
+            .any(|e| e.seat.player.key_id == ident.player.key_id)
+        {
             return Err(ServerError::SelfMatchForbidden);
         }
-        let Some(pos) = queue.iter().position(|e| e.seat.key_id != ident.key_id) else {
+        let Some(pos) = queue
+            .iter()
+            .position(|e| e.seat.player.key_id != ident.player.key_id)
+        else {
             return lobby.enqueue(req.league, seat_of(ident), req.team);
         };
         if rooms_full {
@@ -103,7 +109,7 @@ impl PvpHub {
         if req.role == RoomRole::Spectator {
             return join_waiting_room_spectator(&mut lobby, req.code, ident.session_id);
         }
-        if room.host.key_id == ident.key_id {
+        if room.host.player.key_id == ident.player.key_id {
             return Err(ServerError::SelfMatchForbidden);
         }
         let Some(team) = req.team else {

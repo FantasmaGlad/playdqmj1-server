@@ -7,7 +7,7 @@ use super::{Lobby, PvpHub, SessionId, lock};
 use crate::auth::unix_timestamp_secs;
 use crate::pvp::RatingOutcome;
 use crate::pvp::match_state::ActiveMatch;
-use crate::storage::MatchRecord;
+use crate::storage::{MatchRecord, PlayerUpsert};
 
 #[derive(Debug)]
 pub struct Delivery {
@@ -27,6 +27,10 @@ impl Delivery {
             message,
             rating: None,
         }
+    }
+
+    pub(crate) const fn awaits_rating(&self) -> bool {
+        self.rating.is_some()
     }
 
     fn failed_rating(&self) -> Self {
@@ -85,16 +89,17 @@ impl PvpHub {
         winner_side: u8,
         reason: MatchEndReason,
     ) -> Vec<Delivery> {
+        let finished_at_s = unix_timestamp_secs();
+        let players = active.players;
         let result = self.storage.try_record_match(MatchRecord {
             match_id: active.match_id,
             league: active.league,
-            p0_key_id: active.players[0].key_id,
-            p1_key_id: active.players[1].key_id,
+            players: players.map(|seat| PlayerUpsert::new(&seat.player, finished_at_s)),
             winner_side,
             end_reason: reason,
             turns: active.state.turn,
             winning_species: active.winning_species(winner_side),
-            finished_at_s: unix_timestamp_secs(),
+            finished_at_s,
         });
         match result {
             Ok(rx) => {
@@ -110,27 +115,24 @@ impl PvpHub {
         }
     }
 
-    pub(super) async fn confirm(&self, mut deliveries: Vec<Delivery>) -> Vec<Delivery> {
-        let mut errors = Vec::new();
-        for delivery in &mut deliveries {
-            let Some(rx) = delivery.rating.take() else {
-                continue;
-            };
-            let result = rx.await;
-            if let Ok(mut lobby) = lock(&self.lobby) {
-                lobby.release(&delivery.recipients);
-            }
-            if let ServerMessage::MatchEnded(ref mut end) = delivery.message {
-                if let Ok(elo) = result {
-                    end.rating_delta_p0 = elo.p0_delta;
-                    end.rating_delta_p1 = elo.p1_delta;
-                } else {
-                    tracing::error!(match_id = end.match_id, "ranked match commit unconfirmed");
-                    errors.push(delivery.failed_rating());
-                }
-            }
+    pub(crate) async fn confirm(&self, mut delivery: Delivery) -> Vec<Delivery> {
+        let Some(rating) = delivery.rating.take() else {
+            return vec![delivery];
+        };
+        let outcome = rating.await;
+        if let Ok(mut lobby) = lock(&self.lobby) {
+            lobby.release(&delivery.recipients);
         }
-        deliveries.extend(errors);
-        deliveries
+        let ServerMessage::MatchEnded(ref mut end) = delivery.message else {
+            return vec![delivery];
+        };
+        if let Ok(elo) = outcome {
+            end.rating_delta_p0 = elo.p0_delta;
+            end.rating_delta_p1 = elo.p1_delta;
+            return vec![delivery];
+        }
+        tracing::error!(match_id = end.match_id, "ranked match commit unconfirmed");
+        let error = delivery.failed_rating();
+        vec![delivery, error]
     }
 }

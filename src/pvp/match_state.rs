@@ -1,14 +1,15 @@
 use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, KeyId, League, MAX_TEAM_SIZE, MatchEndReason, Nickname, RoomCode,
-    SubmitTurnOrders, TurnResolved,
+    BattleTeamSnapshot, League, MAX_TEAM_SIZE, MatchEndReason, RoomCode, SubmitTurnOrders,
+    TurnResolved,
 };
 use playdqmj1_core::sim::{
     ActionKind, BattleMode, BattlePrng, BattleRules, BattleState, Combatant, EventBuffer,
     MAX_SLOTS, PrngState, SlotAction, resolve_ordered_turn,
 };
 
+use crate::auth::Player;
 use crate::error::ServerError;
 use crate::pvp::hub::SessionId;
 use crate::rules::LoadedRules;
@@ -18,8 +19,7 @@ pub const MAX_MATCH_TURNS: u16 = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerSeat {
     pub session_id: SessionId,
-    pub key_id: KeyId,
-    pub nickname: Nickname,
+    pub player: Player,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

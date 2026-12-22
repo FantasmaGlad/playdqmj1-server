@@ -7,6 +7,7 @@ use playdqmj1_core::proto::{
     TeamMonster, build_auth_transcript, solve_pow,
 };
 use playdqmj1_server::auth::AuthChallenge;
+use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::INITIAL_RATING;
 use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
@@ -54,6 +55,25 @@ fn key_for(seed: u32) -> (KeyId, [u8; 32]) {
     (KeyId::derive(SignatureAlgorithm::Ed25519, &raw), raw)
 }
 
+fn player(seed: u32, nickname: &str, seen_at_s: u64) -> PlayerUpsert {
+    let (key_id, public_key) = key_for(seed);
+    PlayerUpsert {
+        key_id,
+        public_key,
+        alg: SignatureAlgorithm::Ed25519,
+        nickname: nickname.to_owned(),
+        seen_at_s,
+    }
+}
+
+fn stored_rating(conn: &rusqlite::Connection, key: KeyId) -> Result<i32, rusqlite::Error> {
+    conn.query_row(
+        "SELECT rating FROM league_ratings WHERE league = ?1 AND key_id = ?2",
+        rusqlite::params![League::Vanilla.as_u8(), key.as_bytes().as_slice()],
+        |row| row.get(0),
+    )
+}
+
 #[test]
 fn vanilla_species_validation_and_from_dir_require_enmy_kind_table()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -96,24 +116,15 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     let db = StorageLocation::File(dir.join("board.sqlite3"));
     let storage = StorageHandle::spawn(&db, 4_096, timing(10), 4_096)?;
 
+    let ranked = |i: u32| player(i, &format!("P{i}"), 1_750_000_000);
     for i in 1u32..=510 {
-        let (key_id, pubkey) = key_for(i);
-        storage.try_upsert_player(PlayerUpsert {
-            key_id,
-            public_key: pubkey,
-            alg: SignatureAlgorithm::Ed25519,
-            nickname: format!("P{i}"),
-            seen_at_s: 1_750_000_000,
-        })?;
+        storage.try_upsert_player(ranked(i))?;
     }
     for (mid, i) in (1u64..).zip(1u32..=505) {
-        let (k0, _) = key_for(i);
-        let (k1, _) = key_for(510);
         let receipt = storage.try_record_match(MatchRecord {
             match_id: mid,
             league: League::Vanilla,
-            p0_key_id: k0,
-            p1_key_id: k1,
+            players: [ranked(i), ranked(510)],
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 2,
@@ -129,15 +140,14 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     assert_eq!(snaps.vanilla.ranked_matches, 505);
 
     let (k510, _) = key_for(510);
-    let rating_510 = storage.rating_for(League::Vanilla, k510);
+    let stored = rusqlite::Connection::open(dir.join("board.sqlite3"))?;
+    let rating_510 = stored_rating(&stored, k510)?;
     assert!(rating_510 < INITIAL_RATING);
-    let (k1, _) = key_for(1);
     let record = |match_id| {
         storage.try_record_match(MatchRecord {
             match_id,
             league: League::Vanilla,
-            p0_key_id: k510,
-            p1_key_id: k1,
+            players: [ranked(510), ranked(1)],
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 2,
@@ -152,7 +162,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     assert!(duplicate.await.is_err());
     let elo_b = b.await?;
     assert_eq!(elo_b.p0_new, elo_a.p0_new + i32::from(elo_b.p0_delta));
-    assert_eq!(storage.rating_for(League::Vanilla, k510), elo_b.p0_new);
+    assert_eq!(stored_rating(&stored, k510)?, elo_b.p0_new);
     assert!(elo_a.p0_new > rating_510);
     assert!(elo_b.p0_new > elo_a.p0_new);
 
@@ -166,52 +176,29 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = temp_dir_path("restart");
     let db = StorageLocation::File(dir.join("state.sqlite3"));
-    let (k0, pk0) = key_for(1);
-    let (k1, pk1) = key_for(2);
-    let (k_bad, _) = key_for(999);
-    let (k_good, pk_good) = key_for(3);
+    let first = player(1, "A", 100);
+    let second = player(2, "B", 100);
+    let k0 = first.key_id;
 
     {
         let storage = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
         assert_eq!(storage.initial_next_match_id(), 1);
-        for (key_id, public_key, nick) in [(k0, pk0, "A"), (k1, pk1, "B")] {
-            storage.try_upsert_player(PlayerUpsert {
-                key_id,
-                public_key,
-                alg: SignatureAlgorithm::Ed25519,
-                nickname: nick.to_string(),
-                seen_at_s: 100,
-            })?;
+        for login in [&first, &second] {
+            storage.try_upsert_player(login.clone())?;
         }
-        let accepted = storage.try_record_match(MatchRecord {
+        let record = |finished_at_s| MatchRecord {
             match_id: 1,
             league: League::Vanilla,
-            p0_key_id: k0,
-            p1_key_id: k1,
+            players: [first.clone(), second.clone()],
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
             winning_species: [Some(1), None, None],
-            finished_at_s: 101,
-        })?;
-        let receipt = storage.try_record_match(MatchRecord {
-            match_id: 2,
-            league: League::Vanilla,
-            p0_key_id: k_bad,
-            p1_key_id: k1,
-            winner_side: 0,
-            end_reason: MatchEndReason::Knockout,
-            turns: 1,
-            winning_species: [Some(1), None, None],
-            finished_at_s: 102,
-        })?;
-        storage.try_upsert_player(PlayerUpsert {
-            key_id: k_good,
-            public_key: pk_good,
-            alg: SignatureAlgorithm::Ed25519,
-            nickname: "Survivor".to_string(),
-            seen_at_s: 103,
-        })?;
+            finished_at_s,
+        };
+        let accepted = storage.try_record_match(record(101))?;
+        let receipt = storage.try_record_match(record(102))?;
+        storage.try_upsert_player(player(3, "Survivor", 103))?;
         storage.flush().await?;
         assert_eq!(accepted.await?.p0_delta, 16);
         assert!(receipt.await.is_err());
@@ -220,10 +207,10 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
 
     let reopened = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
     assert_eq!(reopened.initial_next_match_id(), 2);
-    assert!(reopened.rating_for(League::Vanilla, k0) > INITIAL_RATING);
     reopened.shutdown().await?;
 
     let conn = rusqlite::Connection::open(dir.join("state.sqlite3"))?;
+    assert!(stored_rating(&conn, k0)? > INITIAL_RATING);
     let survivors: i64 = conn.query_row(
         "SELECT COUNT(*) FROM players WHERE nickname = 'Survivor'",
         [],
@@ -240,42 +227,26 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
     let dir = temp_dir_path("prune");
     let path = dir.join("bounded.sqlite3");
     let storage = StorageHandle::spawn(&StorageLocation::File(path.clone()), 64, timing(5), 4_096)?;
+    storage.protect_connected(ConnectionLimiter::new(1, 1, 1));
     for i in 1u32..=1_200 {
-        let (key_id, public_key) = key_for(i);
-        storage.try_upsert_player(PlayerUpsert {
-            key_id,
-            public_key,
-            alg: SignatureAlgorithm::Ed25519,
-            nickname: format!("Ghost{i:04}"),
-            seen_at_s: u64::from(i),
-        })?;
+        storage.try_upsert_player(player(i, &format!("Ghost{i:04}"), u64::from(i)))?;
         if i % 100 == 0 {
             storage.flush().await?;
         }
     }
-    let (first_id, first_pub) = key_for(9_001);
-    let (second_id, second_pub) = key_for(9_002);
     let now_s = playdqmj1_server::auth::unix_timestamp_secs();
-    storage.try_upsert_player(PlayerUpsert {
-        key_id: first_id,
-        public_key: first_pub,
-        alg: SignatureAlgorithm::Ed25519,
-        nickname: "FreshA".to_string(),
-        seen_at_s: now_s,
-    })?;
-    storage.try_upsert_player(PlayerUpsert {
-        key_id: second_id,
-        public_key: second_pub,
-        alg: SignatureAlgorithm::Ed25519,
-        nickname: "FreshB".to_string(),
-        seen_at_s: now_s,
-    })?;
+    let players = [
+        player(9_001, "FreshA", now_s),
+        player(9_002, "FreshB", now_s),
+    ];
+    for login in &players {
+        storage.try_upsert_player(login.clone())?;
+    }
     storage.flush().await?;
     let receipt = storage.try_record_match(MatchRecord {
         match_id: 1,
         league: League::Vanilla,
-        p0_key_id: first_id,
-        p1_key_id: second_id,
+        players,
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
@@ -359,24 +330,15 @@ async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
     let location = StorageLocation::File(path.clone());
     let open = || StorageHandle::spawn(&location, 4096, timing(5), 64);
     let store = open()?;
-    for i in [1, 2] {
-        let (key_id, public_key) = key_for(i);
-        store.try_upsert_player(PlayerUpsert {
-            key_id,
-            public_key,
-            alg: SignatureAlgorithm::Ed25519,
-            nickname: "Same".into(),
-            seen_at_s: 100,
-        })?;
+    let players = [player(1, "Same", 100), player(2, "Same", 100)];
+    for login in &players {
+        store.try_upsert_player(login.clone())?;
     }
-    let first = key_for(1).0;
-    let second = key_for(2).0;
     let record = |id, league, winner_side, winning_species| {
         store.try_record_match(MatchRecord {
             match_id: id,
             league,
-            p0_key_id: first,
-            p1_key_id: second,
+            players: players.clone(),
             winner_side,
             winning_species,
             end_reason: MatchEndReason::Knockout,
@@ -386,6 +348,7 @@ async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
     };
     let full = [Some(2), Some(9), Some(9)];
     record(1, League::Vanilla, 0, full)?.await?;
+    store.flush().await?;
     let initial = store.snapshots();
     let public_id = initial.vanilla.entries[0].public_id;
     assert_eq!(initial.vanilla.entries[0].winning_species, [2, 9, 9]);
@@ -393,6 +356,7 @@ async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
     record(3, League::Vanilla, 1, full)?.await?;
     record(4, League::Vanilla, 2, [None; 3])?.await?;
     record(5, League::Untested, 0, [Some(0), Some(65535), None])?.await?;
+    store.flush().await?;
     let current = store.snapshots();
     let v = &current.vanilla;
     assert_eq!((v.ranked_players, v.ranked_matches), (2, 4));
