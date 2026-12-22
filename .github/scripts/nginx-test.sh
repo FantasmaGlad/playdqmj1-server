@@ -8,6 +8,8 @@ current=/srv/playdqmj1/current/web
 previous=/srv/playdqmj1/releases/web/0.9.0
 work=$(mktemp -d)
 failures=0
+api_headers=("cross-origin-resource-policy: cross-origin" "x-content-type-options: nosniff" "referrer-policy: no-referrer"
+  "content-security-policy: default-src 'none'; frame-ancestors 'none'")
 trap 'nginx -s quit; rm -rf "$work"' EXIT
 
 compressed() {
@@ -130,7 +132,11 @@ check_proxy() {
   expect "interface, address header of an unknown proxy ignored" "http/2 200 " "seen: client=127.0.0.1 upgrade= connection= host=play.example.org" \
     "cache-control: public, max-age=2" "cross-origin-resource-policy: cross-origin" "content-security-policy: default-src 'none'; frame-ancestors 'none'"
   request play.example.org /ws --http1.1 -H "Upgrade: websocket" -H "Connection: Upgrade"
-  expect "WebSocket upgrade" "seen: client=127.0.0.1 upgrade=websocket connection=upgrade host=play.example.org" "cache-control: no-store"
+  expect "WebSocket upgrade" "seen: client=127.0.0.1 upgrade=websocket connection=upgrade host=play.example.org" "cache-control: no-store" \
+    "${api_headers[@]}"
+  head -c 300000 /dev/zero > "$work/large"
+  request play.example.org /api/v1/status --data-binary "@$work/large"
+  expect "request body above the limit" "http/2 413 " "${api_headers[@]}"
   echo "set_real_ip_from 127.0.0.1;" >> /etc/nginx/snippets/playdqmj1-cloudflare.conf
   nginx -s reload
   sleep 1
@@ -173,6 +179,31 @@ check_loopback() {
   expect_text "loopback server, same root" "current site" "$work/body"
 }
 
+check_stopped_server() {
+  local path
+  rm /etc/nginx/conf.d/upstream.conf
+  nginx -s reload
+  sleep 1
+  for path in /ws /api/v1/status; do
+    request play.example.org "$path"
+    expect "headers of $path while the server is stopped" "http/2 502 " "${api_headers[@]}"
+  done
+  request play.example.org /ws
+  expect "answer of /ws while the server is stopped, never stored" "cache-control: no-store"
+}
+
+check_addresses() {
+  ip address replace 192.0.2.10/32 dev lo
+  request play.example.org / --connect-to play.example.org:443:192.0.2.10:443
+  expect "public server on every address" "http/2 200 "
+  if curl --silent --max-time 5 --output /dev/null http://192.0.2.10:8088/; then
+    echo "ERROR the loopback server answers on another address"
+    failures=$((failures + 1))
+  else
+    echo "OK the loopback server answers on the loopback interface only"
+  fi
+}
+
 create_site
 create_upstream
 nginx -t -q
@@ -183,4 +214,6 @@ check_proxy
 check_apex
 check_refusals
 check_loopback
+check_addresses
+check_stopped_server
 [ "$failures" -eq 0 ]

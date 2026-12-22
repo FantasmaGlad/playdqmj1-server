@@ -102,8 +102,8 @@ jobs:
         run: |
           set -eu
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends brotli ca-certificates curl gcc git gpg gpg-agent jq \
-            libc6-dev libnginx-mod-http-brotli-static nftables nginx openssl shellcheck sqlite3 systemd zstd
+          apt-get install -y -qq --no-install-recommends brotli ca-certificates curl gcc git gpg gpg-agent \
+            iproute2 jq libc6-dev libnginx-mod-http-brotli-static nftables nginx openssl shellcheck sqlite3 systemd zstd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
