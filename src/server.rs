@@ -190,7 +190,7 @@ fn report_settlement(settled: Result<(), JoinError>) {
     }
 }
 
-fn build_state(
+pub(crate) fn build_state(
     config: &ServerConfig,
     rules: LoadedRules,
     shutdown_rx: watch::Receiver<bool>,

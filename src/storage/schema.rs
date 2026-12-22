@@ -196,6 +196,16 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_commit_survives_the_loss_of_the_process() -> Result<(), ServerError> {
+        const NORMAL: i64 = 1;
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, 4096)?;
+        let level: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        assert_eq!(level, NORMAL);
+        Ok(())
+    }
+
     fn schema_objects(conn: &Connection) -> Result<Vec<(String, Option<String>)>, ServerError> {
         Ok(conn
             .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")?

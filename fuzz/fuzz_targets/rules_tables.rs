@@ -2,9 +2,20 @@
 
 mod duel;
 
+use std::sync::Once;
+
 use libfuzzer_sys::fuzz_target;
 use playdqmj1_server::proto::League;
 use playdqmj1_server::rules::LoadedRules;
+
+static CHECKED: Once = Once::new();
+
+fn check_that_turns_are_played() {
+    CHECKED.call_once(|| {
+        let rules = LoadedRules::synthetic();
+        assert!(rules.is_ok_and(|rules| duel::resolves_a_turn(&rules)));
+    });
+}
 
 fn records(data: &[u8], count: usize, stride: usize) -> Vec<u8> {
     data.iter().copied().cycle().take(count * stride).collect()
@@ -18,6 +29,7 @@ fn catalog(magic: &[u8; 4], data: &[u8], count: u8, stride: usize) -> Vec<u8> {
 }
 
 fuzz_target!(|data: &[u8]| {
+    check_that_turns_are_played();
     let Some((&[presence, skills, items, species], bytes)) = data.split_first_chunk() else {
         return;
     };

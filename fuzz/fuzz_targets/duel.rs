@@ -1,11 +1,12 @@
 use playdqmj1_server::auth::Player;
 use playdqmj1_server::proto::{
-    BattleTeamSnapshot, ClientMessage, KeyId, League, MAX_FRAME_LEN, Nickname, ServerMessage,
-    SignatureAlgorithm, SubmitTurnOrders, TeamMonster, decode_client_frame, decode_server_frame,
-    encode_server_frame,
+    BattleTeamSnapshot, ClientAction, ClientMessage, KeyId, League, MAX_FRAME_LEN, MAX_TEAM_SIZE,
+    Nickname, ServerMessage, SignatureAlgorithm, SubmitTurnOrders, TeamMonster,
+    decode_client_frame, decode_server_frame, encode_client_frame, encode_server_frame,
 };
 use playdqmj1_server::pvp::{ActiveMatch, PlayerSeat, SessionId};
 use playdqmj1_server::rules::LoadedRules;
+use playdqmj1_server::sim::ActionKind;
 
 const SESSIONS: [SessionId; 2] = [1, 2];
 
@@ -49,31 +50,65 @@ fn start() -> Option<ActiveMatch> {
     ))
 }
 
+fn sent(active: &ActiveMatch, chosen: &[ClientAction]) -> SubmitTurnOrders {
+    let mut actions = [ClientAction::default(); MAX_TEAM_SIZE];
+    actions[..chosen.len()].copy_from_slice(chosen);
+    let orders = SubmitTurnOrders {
+        match_id: active.match_id,
+        turn: active.state.turn,
+        count: chosen.len() as u8,
+        actions,
+    };
+    let message = ClientMessage::SubmitTurnOrders(orders);
+    let mut frame = [0u8; MAX_FRAME_LEN];
+    let Ok(length) = encode_client_frame(&message, &mut frame) else {
+        panic!("orders of the protocol must be encoded: {orders:?}");
+    };
+    assert_eq!(decode_client_frame(&frame[..length]), Ok(message));
+    orders
+}
+
 fn orders(
     active: &ActiveMatch,
     side: usize,
     bytes: &mut impl Iterator<Item = u8>,
 ) -> Option<SubmitTurnOrders> {
-    let slots = 4 * side..4 * side + 3;
-    let actions: Vec<[u8; 4]> = slots
+    let slots = 4 * side..4 * side + MAX_TEAM_SIZE;
+    let chosen: Vec<ClientAction> = slots
         .filter(|&slot| active.state.combatants[slot].is_alive())
         .map_while(|slot| {
-            let kind = bytes.next()? % 5;
-            let argument = if kind < 3 { 0 } else { bytes.next()? };
-            Some([u8::try_from(slot).ok()?, bytes.next()? % 8, kind, argument])
+            let kind = match bytes.next()? % 5 {
+                0 => ActionKind::Attack,
+                1 => ActionKind::Defend,
+                2 => ActionKind::PsycheUp,
+                3 => ActionKind::Skill(bytes.next()?),
+                _ => ActionKind::Item(bytes.next()?),
+            };
+            let target = bytes.next()? % 8;
+            Some(ClientAction {
+                actor: slot as u8,
+                target,
+                kind,
+            })
         })
         .collect();
-    let mut body = active.match_id.to_le_bytes().to_vec();
-    body.extend(active.state.turn.to_le_bytes());
-    body.push(u8::try_from(actions.len()).ok()?);
-    body.extend(actions.concat());
-    let mut frame = b"DQMP\x01\x07".to_vec();
-    frame.extend(u16::try_from(body.len()).ok()?.to_le_bytes());
-    frame.extend(body);
-    match decode_client_frame(&frame) {
-        Ok(ClientMessage::SubmitTurnOrders(orders)) => Some(orders),
-        _ => None,
+    (!chosen.is_empty()).then(|| sent(active, &chosen))
+}
+
+pub fn resolves_a_turn(rules: &LoadedRules) -> bool {
+    let (Some(mut active), Ok(battle)) = (start(), rules.battle_rules()) else {
+        return false;
+    };
+    for (side, session) in SESSIONS.into_iter().enumerate() {
+        let mut attacks = [0, 4 * (1 - side as u8)].into_iter().cycle();
+        let Some(orders) = orders(&active, side, &mut attacks) else {
+            return false;
+        };
+        if active.submit_orders(session, orders, rules).is_err() {
+            return false;
+        }
     }
+    matches!(active.resolve_ready_turn(&battle), Ok(Some(_)))
 }
 
 fn encoded(message: &ServerMessage) -> Vec<u8> {

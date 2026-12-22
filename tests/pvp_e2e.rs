@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use common::{
-    TestWs, close_frame, connect_and_auth, metric, monster, recv_server, send_client, single_order,
-    test_config,
+    Folder, TestWs, close_frame, connect_and_auth, metric, monster, recv_server, send_client,
+    single_order, test_config,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::SinkExt;
@@ -15,7 +15,7 @@ use playdqmj1_core::proto::{
     SignatureAlgorithm, build_auth_transcript, solve_pow,
 };
 use playdqmj1_core::sim::ActionKind;
-use playdqmj1_server::{LoadedRules, ServerConfig, ServerInstance, StorageLocation};
+use playdqmj1_server::{LoadedRules, ServerInstance};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -522,21 +522,13 @@ async fn malformed_frame_delivers_error_and_max_rooms_caps_queue_matches()
 #[tokio::test]
 async fn failed_sqlite_match_never_announces_uncommitted_points()
 -> Result<(), Box<dyn std::error::Error>> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("match-reject-{nonce}.sqlite"));
-    assert!(!path.exists());
-    let cfg = ServerConfig {
-        storage: StorageLocation::File(path.clone()),
-        ..test_config()
-    };
-    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let folder = Folder::new()?;
+    let server = folder.serve(|_| {}).await?;
     let team = BattleTeamSnapshot::new(&[monster(200, 100, 100, 100)])?;
     let (mut a, mut b, id) =
         start_matched_pair(server.local_addr(), ([1; 32], [2; 32]), (team, team)).await?;
     server.storage().flush().await?;
-    let db = rusqlite::Connection::open(&path)?;
+    let db = rusqlite::Connection::open(folder.database())?;
     assert_eq!(server.hub().active_match_count(), 1);
     let before = server.storage().snapshots();
     db.execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON matches BEGIN SELECT RAISE(ABORT,'write rejected'); END;")?;
@@ -568,6 +560,5 @@ async fn failed_sqlite_match_never_announces_uncommitted_points()
     assert_eq!(server.storage().error_count(), 1);
     drop((a, b, db));
     server.shutdown().await?;
-    std::fs::remove_file(path)?;
     Ok(())
 }

@@ -11,6 +11,6 @@ pub mod storage;
 
 pub use config::{ServerConfig, StorageLocation};
 pub use error::ServerError;
-pub use playdqmj1_core::proto;
+pub use playdqmj1_core::{proto, sim};
 pub use rules::LoadedRules;
 pub use server::ServerInstance;

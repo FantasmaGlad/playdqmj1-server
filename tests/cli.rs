@@ -1,3 +1,5 @@
+mod common;
+
 use std::process::Command;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -60,10 +62,10 @@ mod service_manager {
     use std::net::TcpStream;
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixDatagram};
-    use std::path::PathBuf;
     use std::process::{Child, Stdio};
     use std::time::Duration;
 
+    use super::common::Folder;
     use super::*;
 
     const PERIODS_TO_STALL: usize = 10;
@@ -71,7 +73,7 @@ mod service_manager {
     struct Manager {
         socket: UnixDatagram,
         name: String,
-        tables: PathBuf,
+        folder: Folder,
     }
 
     impl Manager {
@@ -81,18 +83,12 @@ mod service_manager {
             let name = format!("playdqmj1-manager-{:016x}", u64::from_le_bytes(nonce));
             let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
             socket.set_read_timeout(Some(Duration::from_secs(20)))?;
-            let tables = std::env::temp_dir().join(&name);
-            std::fs::create_dir(&tables)?;
-            let mut species = vec![0u8; 8 + 136];
-            species[..4].copy_from_slice(b"EKT\0");
-            species[4] = 1;
-            std::fs::write(tables.join("DamageTbl.bin"), vec![0u8; 256 * 8])?;
-            std::fs::write(tables.join("TokugiDataTbl.bin"), vec![0u8; 256 * 40])?;
-            std::fs::write(tables.join("EnmyKindTbl.bin"), species)?;
+            let folder = Folder::new()?;
+            folder.write_tables()?;
             Ok(Self {
                 socket,
                 name,
-                tables,
+                folder,
             })
         }
 
@@ -100,7 +96,7 @@ mod service_manager {
             Ok(server()
                 .args(["--bind", "127.0.0.1:0", "--admin-bind", "127.0.0.1:0"])
                 .args(["--db", ":memory:", "--data-dir"])
-                .arg(&self.tables)
+                .arg(self.folder.path())
                 .env("NOTIFY_SOCKET", format!("@{}", self.name))
                 .env("WATCHDOG_USEC", "100000")
                 .stdout(Stdio::piped())
@@ -144,14 +140,6 @@ mod service_manager {
             }
         }
         Err("the server never listened".into())
-    }
-
-    impl Drop for Manager {
-        fn drop(&mut self) {
-            if let Err(err) = std::fs::remove_dir_all(&self.tables) {
-                eprintln!("temporary tables left behind: {err}");
-            }
-        }
     }
 
     #[test]

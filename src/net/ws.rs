@@ -122,7 +122,7 @@ async fn open_session(
 }
 
 async fn write_frames(
-    mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut ws_tx: impl Sink<Message, Error = axum::Error> + Unpin,
     mut out_rx: mpsc::Receiver<Bytes>,
     registry: SessionRegistry,
     session_id: SessionId,
@@ -330,6 +330,8 @@ async fn send_error(
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
 
     #[test]
@@ -340,6 +342,28 @@ mod tests {
         ] {
             let nested = axum::Error::new(axum::Error::new(io::Error::from(kind)));
             assert_eq!(is_stalled(&nested), stalled, "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_writes_fail_is_ended() {
+        for (kind, evictions) in [
+            (io::ErrorKind::TimedOut, 1),
+            (io::ErrorKind::ConnectionReset, 0),
+        ] {
+            let registry = SessionRegistry::new();
+            let (frames, queued) = mpsc::channel(1);
+            let ended = Arc::new(Notify::new());
+            registry.insert(7, frames, Arc::clone(&ended));
+            let broken = futures_util::sink::unfold((), move |(), _: Message| async move {
+                Err(axum::Error::new(io::Error::from(kind)))
+            });
+            let (_stop, stopped) = watch::channel(false);
+            let writer = write_frames(Box::pin(broken), queued, registry.clone(), 7, stopped);
+            registry.dispatch(&[Delivery::single(7, ServerMessage::Pong { seq: 1 })]);
+            writer.await;
+            assert!(ended.notified().now_or_never().is_some(), "{kind}");
+            assert_eq!(registry.evictions(), evictions, "{kind}");
         }
     }
 }

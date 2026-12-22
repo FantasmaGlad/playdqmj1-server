@@ -103,3 +103,35 @@ async fn metrics(State(api): State<Arc<Api>>) -> Response {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::{ServerConfig, StorageLocation};
+    use crate::rules::LoadedRules;
+    use crate::server::{TcpSlots, build_state};
+
+    #[tokio::test]
+    async fn readiness_needs_room_in_the_queue_and_a_built_leaderboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = ServerConfig {
+            storage: StorageLocation::InMemory,
+            db_queue_capacity: 4,
+            ..ServerConfig::default()
+        };
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let state = build_state(&config, LoadedRules::synthetic()?, stopped)?;
+        let api = Api::new(&state, Arc::new(TcpSlots::new(1, Duration::from_secs(1))))?;
+        assert!(api.ready());
+        let permits = state.storage.tx.try_reserve_many(4)?;
+        assert!(!api.ready());
+        drop(permits);
+        assert!(api.ready());
+        api.boards.fail();
+        assert!(!api.ready());
+        state.storage.shutdown().await?;
+        Ok(())
+    }
+}

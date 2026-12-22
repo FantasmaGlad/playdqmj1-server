@@ -315,6 +315,11 @@ impl Boards {
         self.failed.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
     pub fn respond(
         &self,
         query: Option<Query<'_>>,

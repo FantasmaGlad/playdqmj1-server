@@ -19,7 +19,7 @@ use crate::storage::snapshots::{LeagueTotals, load_snapshots};
 use crate::storage::{Health, StorageCommand, StorageHandle};
 
 const LOCK_WAIT: Duration = Duration::from_secs(1);
-const RETRY_BUDGET: Duration = Duration::from_secs(3);
+pub const RETRY_BUDGET: Duration = Duration::from_secs(3);
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy)]
