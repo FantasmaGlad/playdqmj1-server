@@ -878,6 +878,8 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.4",
+ "hyper",
+ "hyper-util",
  "jsonschema",
  "playdqmj1-core",
  "rusqlite",
@@ -887,6 +889,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]

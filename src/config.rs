@@ -9,6 +9,7 @@ use crate::net::peer::is_unicast;
 pub const DEFAULT_BIND_PORT: u16 = 8080;
 pub const DEFAULT_ADMIN_BIND_PORT: u16 = 9090;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 25_000;
+pub const DEFAULT_MAX_TCP_CONNECTIONS: u32 = 30_000;
 pub const DEFAULT_MAX_PER_IP: usize = 16;
 pub const DEFAULT_MAX_PER_KEY: usize = 4;
 pub const DEFAULT_MAX_ROOMS: usize = 8_192;
@@ -18,6 +19,8 @@ pub const DEFAULT_POW_DIFFICULTY: u8 = 12;
 pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 45;
 pub const DEFAULT_SEND_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_MAX_FRAMES_PER_SEC: u32 = 30;
 pub const DEFAULT_FRAME_BURST: u32 = 60;
 pub const DEFAULT_DB_MAX_PAGE_COUNT: u32 = 65_536;
@@ -40,6 +43,7 @@ pub struct ServerConfig {
     pub storage: StorageLocation,
     pub data_dir: Option<PathBuf>,
     pub max_connections: usize,
+    pub max_tcp_connections: u32,
     pub max_per_ip: usize,
     pub max_per_key: usize,
     pub max_rooms: usize,
@@ -49,6 +53,8 @@ pub struct ServerConfig {
     pub auth_timeout_secs: u64,
     pub turn_timeout_secs: u64,
     pub send_timeout_secs: u64,
+    pub header_timeout_secs: u64,
+    pub shutdown_timeout_secs: u64,
     pub max_frames_per_sec: u32,
     pub frame_burst: u32,
     pub db_max_page_count: u32,
@@ -70,6 +76,7 @@ impl Default for ServerConfig {
             storage: StorageLocation::File(PathBuf::from("playdqmj1.sqlite3")),
             data_dir: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
             max_per_ip: DEFAULT_MAX_PER_IP,
             max_per_key: DEFAULT_MAX_PER_KEY,
             max_rooms: DEFAULT_MAX_ROOMS,
@@ -79,6 +86,8 @@ impl Default for ServerConfig {
             auth_timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS,
             turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
             send_timeout_secs: DEFAULT_SEND_TIMEOUT_SECS,
+            header_timeout_secs: DEFAULT_HEADER_TIMEOUT_SECS,
+            shutdown_timeout_secs: DEFAULT_SHUTDOWN_TIMEOUT_SECS,
             max_frames_per_sec: DEFAULT_MAX_FRAMES_PER_SEC,
             frame_burst: DEFAULT_FRAME_BURST,
             db_max_page_count: DEFAULT_DB_MAX_PAGE_COUNT,
@@ -103,9 +112,16 @@ impl ServerConfig {
                 "connection and room limits must be positive".to_string(),
             ));
         }
+        if usize::try_from(self.max_tcp_connections).is_ok_and(|tcp| tcp < self.max_connections) {
+            return Err(ServerError::Config(
+                "max_tcp_connections must cover max_connections".to_string(),
+            ));
+        }
         if self.auth_timeout_secs == 0
             || self.turn_timeout_secs == 0
             || self.send_timeout_secs == 0
+            || self.header_timeout_secs == 0
+            || self.shutdown_timeout_secs == 0
             || self.db_batch_ms == 0
             || self.db_recovery_ms == 0
         {

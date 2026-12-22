@@ -636,6 +636,8 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.4",
+ "hyper",
+ "hyper-util",
  "playdqmj1-core",
  "rusqlite",
  "serde",
@@ -643,6 +645,7 @@ dependencies = [
  "sha2",
  "time",
  "tokio",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]

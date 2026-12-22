@@ -1,3 +1,5 @@
+mod listener;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,19 +18,23 @@ use crate::pvp::PvpHub;
 use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
 use crate::storage::writer::WriterTiming;
+use listener::{HttpTiming, TcpSlots, spawn_http_server};
+
+const ADMIN_TCP_CONNECTIONS: u32 = 64;
 
 #[derive(Debug)]
 pub struct ServerInstance {
     local_addr: SocketAddr,
     admin_addr: SocketAddr,
     publish_task: JoinHandle<()>,
-    admin_task: JoinHandle<Result<(), std::io::Error>>,
+    admin_task: JoinHandle<()>,
     storage: StorageHandle,
     hub: PvpHub,
     limiter: ConnectionLimiter,
     shutdown_tx: watch::Sender<bool>,
     sweep_task: JoinHandle<()>,
-    task: JoinHandle<Result<(), std::io::Error>>,
+    task: JoinHandle<()>,
+    sockets: Arc<TcpSlots>,
 }
 
 impl ServerInstance {
@@ -62,8 +68,20 @@ impl ServerInstance {
             .route("/ws", get(ws_upgrade))
             .with_state(ws_state)
             .merge(api.public());
-        let admin_task = spawn_http_server(internal, api.internal(), shutdown_rx.clone());
-        let task = spawn_http_server(public, app, shutdown_rx);
+        let timing = HttpTiming {
+            header_read: Duration::from_secs(config.header_timeout_secs),
+            shutdown: Duration::from_secs(config.shutdown_timeout_secs),
+        };
+        let admin_sockets = Arc::new(TcpSlots::new(ADMIN_TCP_CONNECTIONS));
+        let sockets = Arc::new(TcpSlots::new(config.max_tcp_connections));
+        let admin_task = spawn_http_server(
+            internal,
+            api.internal(),
+            admin_sockets,
+            timing,
+            shutdown_rx.clone(),
+        );
+        let task = spawn_http_server(public, app, Arc::clone(&sockets), timing, shutdown_rx);
         Ok(Self {
             local_addr,
             admin_addr,
@@ -75,6 +93,7 @@ impl ServerInstance {
             shutdown_tx,
             sweep_task,
             task,
+            sockets,
         })
     }
 
@@ -98,6 +117,10 @@ impl ServerInstance {
         &self.limiter
     }
 
+    pub fn open_sockets(&self) -> usize {
+        self.sockets.open()
+    }
+
     pub async fn shutdown(self) -> Result<(), ServerError> {
         let _ = self.shutdown_tx.send(true);
         let (sweep, publish, public, admin) = tokio::join!(
@@ -109,27 +132,10 @@ impl ServerInstance {
         let result = self.storage.shutdown().await;
         sweep.map_err(std::io::Error::other)?;
         publish.map_err(std::io::Error::other)?;
-        public.map_err(std::io::Error::other)??;
-        admin.map_err(std::io::Error::other)??;
+        public.map_err(std::io::Error::other)?;
+        admin.map_err(std::io::Error::other)?;
         result
     }
-}
-
-fn spawn_http_server(
-    listener: TcpListener,
-    app: Router,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<Result<(), std::io::Error>> {
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
-        })
-        .await
-    })
 }
 
 fn spawn_turn_deadlines(
