@@ -57,5 +57,6 @@ chmod 0640 "$partial/$name"
 sync "$partial/$name"
 mv --no-clobber --no-target-directory "$partial/$name" "$DIRECTORY/$name"
 [ ! -e "$partial/$name" ] || fail "$DIRECTORY/$name already exists"
+sync "$DIRECTORY"
 remove_old_copies
 echo "$DIRECTORY/$name"

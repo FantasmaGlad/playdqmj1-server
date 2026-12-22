@@ -238,17 +238,19 @@ fetch_release() {
   check_description "$staging/tree" "$version"
   sync --file-system "$staging/tree"
   mv --no-target-directory "$staging/tree" "$ROOT/releases/$component/$version"
+  sync "$ROOT/releases/$component"
   say "$component $version: signature, checksum and provenance verified"
 }
 
 point() {
   local link=$1 version=$2
   if [ -z "$version" ]; then
-    rm -f "$link"
+    rm -f "$link" || return 1
   else
     ln --symbolic --force --no-dereference "$ROOT/releases/$component/$version" "$link.new" || return 1
-    mv --no-target-directory "$link.new" "$link"
+    mv --no-target-directory "$link.new" "$link" || return 1
   fi
+  sync "$(dirname "$link")"
 }
 
 query() {
@@ -291,8 +293,7 @@ write_marker() {
 }
 
 clear_marker() {
-  sync "$ROOT/current" "$ROOT/previous" \
-    && rm -f "${PENDING:?}/${component:?}" "${PENDING:?}/${component:?}.new" \
+  rm -f "${PENDING:?}/${component:?}" "${PENDING:?}/${component:?}.new" \
     && sync "$PENDING"
 }
 
@@ -423,7 +424,8 @@ check_copy() {
   seen=$(sqlite3 -readonly "file:$restored?immutable=1" 'PRAGMA integrity_check') || return 1
   [ "$seen" = ok ] || return 1
   chown --reference="$directory" "$restored" && chmod 0600 "$restored" \
-    && sync "$restored"
+    && sync "$restored" \
+    && sync "$(dirname "$restored")"
 }
 
 put_back_copy() {
@@ -431,7 +433,8 @@ put_back_copy() {
   parent=$(dirname "$(dirname "$file")") || return 1
   [ -n "$prepared" ] || prepare_copy "$file" || return 1
   kept="$parent/playdqmj1-refused-$(date --utc +%Y%m%dT%H%M%S.%3NZ)"
-  if ! mv --no-target-directory "$prepared" "$kept"; then
+  if ! mv --no-target-directory "$prepared" "$kept" \
+    || ! sync "$parent"; then
     complain "$kept could not be created, the database is left as it is"
     return 1
   fi
@@ -458,7 +461,7 @@ swap_database() {
 begin_move() {
   local former_moving=$moving
   moving=$1
-  if ! write_marker || ! point "$ROOT/current/$component" '' || ! sync "$ROOT/current"; then
+  if ! write_marker || ! point "$ROOT/current/$component" ''; then
     moving=$former_moving
     write_marker || :
     return 1
@@ -469,11 +472,15 @@ move_database() {
   local file=$1 kept=$2 suffix
   for suffix in -journal -wal -shm ''; do
     if [ -e "$file$suffix" ] || [ -L "$file$suffix" ]; then
+      if [ -f "$file$suffix" ] && [ ! -L "$file$suffix" ]; then
+        sync "$file$suffix" || return 1
+      fi
       mv --no-target-directory "$file$suffix" "$kept/$(basename "$file")$suffix" || return 1
     fi
   done
-  mv --no-target-directory "$kept/restored" "$file" \
-    && sync "$kept" "$(dirname "$file")" "$(dirname "$kept")"
+  sync "$kept" "$(dirname "$file")" \
+    && mv --no-target-directory "$kept/restored" "$file" \
+    && sync "$kept" "$(dirname "$file")"
 }
 
 server_healthy() {

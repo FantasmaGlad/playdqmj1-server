@@ -102,7 +102,9 @@ replace() {
     name=$(basename "$file")
     if [ -e "$origin/$name" ]; then
       install -m 0644 "$origin/$name" "$file.new" || return 1
+      sync "$file.new" || return 1
       mv --no-target-directory "$file.new" "$file" || return 1
+      sync "$(dirname "$file")" || return 1
     else
       rm -f "$file" || return 1
     fi
