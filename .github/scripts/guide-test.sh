@@ -23,10 +23,12 @@ arguments=("$@")
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output | -o) output=$2 && shift ;;
+    -*O) output= ;;
     https://*) address=$1 ;;
   esac
   shift
 done
+output=${output:-${address##*/}}
 case "$address" in
   https://github.com/*/releases/latest)
     component=${address%/releases/latest}
@@ -36,7 +38,7 @@ case "$address" in
     path=${address#*playdqmj1-}
     cp "/opt/guide/remote/${path%%/*}/${path#*/download/}" "$output"
     ;;
-  https://raw.githubusercontent.com/*) cp /opt/guide/remote/key.asc "$output" ;;
+  https://raw.githubusercontent.com/* | https://security.dqmj1.wiki/release.asc) cp /opt/guide/remote/key.asc "$output" ;;
   https://www.cloudflare.com/*) cp "/opt/guide/remote/${address##*/}" "$output" ;;
   *) exec /usr/bin/curl "${arguments[@]}" ;;
 esac
