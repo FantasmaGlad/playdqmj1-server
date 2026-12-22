@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use playdqmj1_server::{LoadedRules, ServerConfig, ServerInstance, StorageLocation};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 
@@ -62,6 +62,24 @@ async fn shutdown_ends_with_an_unfinished_request_header_open() -> TestResult {
     timeout(PATIENCE, server.shutdown()).await??;
     let mut reply = Vec::new();
     timeout(PATIENCE, tcp.read_to_end(&mut reply)).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_response_that_stops_progressing_is_cut() -> TestResult {
+    let server = start(|config| {
+        config.send_timeout_secs = 1;
+        config.header_timeout_secs = 60;
+    })
+    .await?;
+    let socket = TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(4_096)?;
+    let mut tcp = socket.connect(server.local_addr()).await?;
+    let request = "GET /api/v1/openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    tcp.write_all(request.repeat(100).as_bytes()).await?;
+    wait_for_sockets(&server, 1).await?;
+    wait_for_sockets(&server, 0).await?;
+    server.shutdown().await?;
     Ok(())
 }
 

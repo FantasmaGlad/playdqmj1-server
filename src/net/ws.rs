@@ -110,7 +110,6 @@ pub struct WsState {
     pub registry: SessionRegistry,
     pub pow_difficulty: u8,
     pub auth_timeout: Duration,
-    pub send_timeout: Duration,
     pub max_frames_per_sec: u32,
     pub frame_burst: u32,
     pub outbound_queue_capacity: usize,
@@ -156,7 +155,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
         .insert(ident.session_id, out_tx, Arc::clone(&evict));
 
     let (ws_tx, mut ws_rx) = socket.split();
-    let mut writer_task = spawn_writer(ws_tx, out_rx, state.send_timeout, Arc::clone(&evict));
+    let mut writer_task = spawn_writer(ws_tx, out_rx, Arc::clone(&evict));
 
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
@@ -189,18 +188,16 @@ async fn open_session(
 fn spawn_writer(
     mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
     mut out_rx: mpsc::Receiver<Bytes>,
-    send_timeout: Duration,
     evict: Arc<Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(payload) = out_rx.recv().await {
-            let send_res = timeout(send_timeout, ws_tx.send(Message::Binary(payload))).await;
-            if !matches!(send_res, Ok(Ok(()))) {
+            if ws_tx.send(Message::Binary(payload)).await.is_err() {
                 evict.notify_one();
                 return;
             }
         }
-        let _ = timeout(send_timeout, ws_tx.close()).await;
+        let _ = ws_tx.close().await;
     })
 }
 

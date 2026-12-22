@@ -1,5 +1,6 @@
 mod listener;
 pub mod notify;
+mod socket;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use crate::pvp::PvpHub;
 use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
 use crate::storage::writer::WriterTiming;
-pub(crate) use listener::TcpSlots;
 use listener::{HttpTiming, spawn_http_server};
+pub(crate) use socket::TcpSlots;
 
 const ADMIN_TCP_CONNECTIONS: u32 = 64;
 
@@ -63,7 +64,8 @@ impl ServerInstance {
         let storage = ws_state.storage.clone();
         let hub = ws_state.hub.clone();
         let limiter = ws_state.limiter.clone();
-        let sockets = Arc::new(TcpSlots::new(config.max_tcp_connections));
+        let stall_limit = Duration::from_secs(config.send_timeout_secs);
+        let sockets = Arc::new(TcpSlots::new(config.max_tcp_connections, stall_limit));
         let api = crate::api::Api::new(&ws_state, Arc::clone(&sockets))?;
         let sweep_task =
             spawn_turn_deadlines(hub.clone(), ws_state.registry.clone(), shutdown_rx.clone());
@@ -76,7 +78,7 @@ impl ServerInstance {
             header_read: Duration::from_secs(config.header_timeout_secs),
             shutdown: Duration::from_secs(config.shutdown_timeout_secs),
         };
-        let admin_sockets = Arc::new(TcpSlots::new(ADMIN_TCP_CONNECTIONS));
+        let admin_sockets = Arc::new(TcpSlots::new(ADMIN_TCP_CONNECTIONS, stall_limit));
         let admin_task = spawn_http_server(
             internal,
             api.internal(),
@@ -218,7 +220,6 @@ fn build_state(
         registry,
         pow_difficulty: config.pow_difficulty,
         auth_timeout: Duration::from_secs(config.auth_timeout_secs),
-        send_timeout: Duration::from_secs(config.send_timeout_secs),
         max_frames_per_sec: config.max_frames_per_sec,
         frame_burst: config.frame_burst,
         outbound_queue_capacity: config.outbound_queue_capacity,

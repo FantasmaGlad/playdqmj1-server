@@ -109,7 +109,7 @@ const SETTINGS: [Setting; 16] = [
         flag: "--send-timeout",
         variable: "PLAYDQMJ1_SEND_TIMEOUT_SECS",
         value: "<secs>",
-        role: "Delay to deliver one frame",
+        role: "Delay without progress before a response or a frame is cut",
         set: |config, raw| parse(&mut config.send_timeout_secs, raw),
     },
     Setting {

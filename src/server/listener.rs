@@ -1,8 +1,7 @@
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -12,116 +11,17 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tower_service::Service;
 
-use crate::metrics::Counter;
+use super::socket::{Socket, TcpSlots};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_DRAIN: Duration = Duration::from_secs(1);
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-
-#[derive(Debug)]
-pub(crate) struct TcpSlots {
-    slots: Arc<Semaphore>,
-    capacity: u32,
-    refused: Counter,
-}
-
-impl TcpSlots {
-    pub(super) fn new(capacity: u32) -> Self {
-        Self {
-            slots: Arc::new(Semaphore::new(capacity as usize)),
-            capacity,
-            refused: Counter::default(),
-        }
-    }
-
-    pub(crate) fn open(&self) -> usize {
-        (self.capacity as usize).saturating_sub(self.slots.available_permits())
-    }
-
-    pub(crate) fn refused(&self) -> u64 {
-        self.refused.value()
-    }
-
-    fn admit(&self, stream: TcpStream) -> Option<Socket> {
-        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
-            self.refused.increment();
-            tracing::debug!(capacity = self.capacity, "tcp connection limit reached");
-            return None;
-        };
-        if let Err(err) = stream.set_nodelay(true) {
-            tracing::warn!(error = %err, "failed to disable delayed segments");
-        }
-        Some(Socket {
-            stream,
-            _slot: slot,
-        })
-    }
-
-    async fn drained(&self, limit: Duration) {
-        if timeout(limit, self.slots.acquire_many(self.capacity))
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                open = self.open(),
-                "connections outlived the shutdown limit"
-            );
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Socket {
-    stream: TcpStream,
-    _slot: OwnedSemaphorePermit,
-}
-
-impl AsyncRead for Socket {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Socket {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct HttpTiming {
@@ -201,32 +101,5 @@ async fn serve(
     };
     if let Ok(Err(err)) = served {
         tracing::debug!(%peer, error = %err, "http connection closed");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn admitted_sockets_send_segments_at_once_and_free_their_slot()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let slots = TcpSlots::new(1);
-        let mut clients = Vec::new();
-        let mut accepted = Vec::new();
-        for _ in 0..2 {
-            clients.push(TcpStream::connect(listener.local_addr()?).await?);
-            accepted.push(listener.accept().await?.0);
-        }
-        let (second, first) = (accepted.pop().ok_or("second")?, accepted.pop());
-        assert!(!second.nodelay()?);
-        let socket = slots.admit(first.ok_or("first")?).ok_or("free slot")?;
-        assert!(socket.stream.nodelay()?);
-        assert!(slots.admit(second).is_none());
-        assert_eq!((slots.open(), slots.refused()), (1, 1));
-        drop(socket);
-        assert_eq!(slots.open(), 0);
-        Ok(())
     }
 }
