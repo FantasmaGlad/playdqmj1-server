@@ -4,7 +4,6 @@ pub mod schema;
 mod snapshots;
 pub mod writer;
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,7 +14,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::StorageLocation;
 use crate::error::ServerError;
-use crate::pvp::rating::{INITIAL_RATING, RatingOutcome};
+use crate::pvp::rating::RatingOutcome;
+use results::RecordedMatch;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaderboardEntry {
@@ -76,25 +76,22 @@ pub struct MatchRecord {
 }
 
 #[derive(Debug)]
-pub enum StorageCommand {
+pub(crate) enum StorageCommand {
     UpsertPlayer(PlayerUpsert),
     RecordMatch {
         record: MatchRecord,
         reply: oneshot::Sender<RatingOutcome>,
-        confirmed: Option<RatingOutcome>,
+        confirmed: Option<RecordedMatch>,
     },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
-
-type Ratings = Arc<Mutex<BTreeMap<(u8, KeyId), i32>>>;
 
 #[derive(Debug, Clone)]
 pub struct StorageHandle {
     pub(crate) tx: mpsc::Sender<StorageCommand>,
     pub(crate) snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
     pub(crate) generations: watch::Receiver<u64>,
-    pub(crate) ratings: Ratings,
     health: Arc<Health>,
     pub(crate) initial_next_match_id: u64,
     pub(crate) join_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
@@ -183,14 +180,6 @@ impl StorageHandle {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.generations.clone()
-    }
-
-    pub fn rating_for(&self, league: League, key_id: KeyId) -> i32 {
-        self.ratings
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(league.as_u8(), key_id)).copied())
-            .unwrap_or(INITIAL_RATING)
     }
 }
 

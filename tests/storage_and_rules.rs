@@ -54,6 +54,14 @@ fn key_for(seed: u32) -> (KeyId, [u8; 32]) {
     (KeyId::derive(SignatureAlgorithm::Ed25519, &raw), raw)
 }
 
+fn stored_rating(conn: &rusqlite::Connection, key: KeyId) -> Result<i32, rusqlite::Error> {
+    conn.query_row(
+        "SELECT rating FROM league_ratings WHERE league = ?1 AND key_id = ?2",
+        rusqlite::params![League::Vanilla.as_u8(), key.as_bytes().as_slice()],
+        |row| row.get(0),
+    )
+}
+
 #[test]
 fn vanilla_species_validation_and_from_dir_require_enmy_kind_table()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -129,7 +137,8 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     assert_eq!(snaps.vanilla.ranked_matches, 505);
 
     let (k510, _) = key_for(510);
-    let rating_510 = storage.rating_for(League::Vanilla, k510);
+    let stored = rusqlite::Connection::open(dir.join("board.sqlite3"))?;
+    let rating_510 = stored_rating(&stored, k510)?;
     assert!(rating_510 < INITIAL_RATING);
     let (k1, _) = key_for(1);
     let record = |match_id| {
@@ -152,7 +161,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     assert!(duplicate.await.is_err());
     let elo_b = b.await?;
     assert_eq!(elo_b.p0_new, elo_a.p0_new + i32::from(elo_b.p0_delta));
-    assert_eq!(storage.rating_for(League::Vanilla, k510), elo_b.p0_new);
+    assert_eq!(stored_rating(&stored, k510)?, elo_b.p0_new);
     assert!(elo_a.p0_new > rating_510);
     assert!(elo_b.p0_new > elo_a.p0_new);
 
@@ -220,10 +229,10 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
 
     let reopened = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
     assert_eq!(reopened.initial_next_match_id(), 2);
-    assert!(reopened.rating_for(League::Vanilla, k0) > INITIAL_RATING);
     reopened.shutdown().await?;
 
     let conn = rusqlite::Connection::open(dir.join("state.sqlite3"))?;
+    assert!(stored_rating(&conn, k0)? > INITIAL_RATING);
     let survivors: i64 = conn.query_row(
         "SELECT COUNT(*) FROM players WHERE nickname = 'Survivor'",
         [],

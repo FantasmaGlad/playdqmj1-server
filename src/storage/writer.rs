@@ -1,10 +1,8 @@
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use playdqmj1_core::proto::{KEY_ID_LEN, KeyId, League};
 use rusqlite::{Connection, Savepoint, TransactionBehavior, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -15,7 +13,7 @@ use crate::storage::idle::Idle;
 use crate::storage::results::{next_match_id, record_match, sql_integer};
 use crate::storage::schema::configure_and_migrate;
 use crate::storage::snapshots::{LeagueTotals, load_snapshots};
-use crate::storage::{LeaderboardSnapshots, PlayerUpsert, Ratings, StorageCommand, StorageHandle};
+use crate::storage::{LeaderboardSnapshots, PlayerUpsert, StorageCommand, StorageHandle};
 
 const PRUNE_BATCH_SIZE: i64 = 256;
 const VACUUM_STEP_PAGES: i64 = 64;
@@ -30,21 +28,18 @@ pub fn spawn_writer(
     let conn = open_connection(location)?;
     configure_and_migrate(&conn, max_page_count)?;
     let initial_next_match_id = next_match_id(&conn)?;
-    let all_ratings = load_all_ratings(&conn)?;
     let totals = LeagueTotals::load(&conn)?;
     let mut seed = [0u8; 8];
     crate::auth::fill_random_bytes(&mut seed)?;
     let initial = load_snapshots(&conn, u64::from_le_bytes(seed), &totals)?;
     let (generation, generations) = watch::channel(initial.generation);
     let snapshots = Arc::new(ArcSwap::from_pointee(initial));
-    let ratings = Arc::new(Mutex::new(all_ratings));
     let (tx, rx) = mpsc::channel(queue_capacity);
     let idle = Idle::new(timing.recovery)?;
 
     let health = Arc::new(Health::default());
     let publisher = Publisher {
         snapshots: Arc::clone(&snapshots),
-        ratings: Arc::clone(&ratings),
         health: Arc::clone(&health),
         totals,
         generation,
@@ -58,7 +53,6 @@ pub fn spawn_writer(
         health,
         snapshots,
         generations,
-        ratings,
         initial_next_match_id,
         join_handle: Arc::new(Mutex::new(Some(handle))),
     })
@@ -69,32 +63,6 @@ fn open_connection(location: &StorageLocation) -> Result<Connection, ServerError
         StorageLocation::File(path) => Ok(Connection::open(path)?),
         StorageLocation::InMemory => Ok(Connection::open_in_memory()?),
     }
-}
-
-fn load_all_ratings(conn: &Connection) -> Result<BTreeMap<(u8, KeyId), i32>, ServerError> {
-    let mut stmt = conn.prepare("SELECT league, key_id, rating FROM league_ratings")?;
-    let rows = stmt.query_map([], |row| {
-        let league_raw: i64 = row.get(0)?;
-        let raw_id: Vec<u8> = row.get(1)?;
-        let rating: i32 = row.get(2)?;
-        Ok((league_raw, raw_id, rating))
-    })?;
-    let mut map = BTreeMap::new();
-    for item in rows {
-        let (league_raw, raw_id, rating) = item?;
-        let Ok(byte) = u8::try_from(league_raw) else {
-            continue;
-        };
-        let Ok(league) = League::from_raw(byte) else {
-            continue;
-        };
-        if raw_id.len() == KEY_ID_LEN {
-            let mut arr = [0u8; KEY_ID_LEN];
-            arr.copy_from_slice(&raw_id);
-            map.insert((league.as_u8(), KeyId(arr)), rating);
-        }
-    }
-    Ok(map)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,10 +187,10 @@ fn commit_and_refresh(
     for entry in pending.drain(..) {
         if let StorageCommand::RecordMatch {
             reply,
-            confirmed: Some(elo),
+            confirmed: Some(recorded),
             ..
         } = entry
-            && reply.send(elo).is_err()
+            && reply.send(recorded.elo).is_err()
         {
             tracing::debug!("rating receiver dropped");
         }
@@ -231,7 +199,6 @@ fn commit_and_refresh(
 
 struct Publisher {
     snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
-    ratings: Ratings,
     health: Arc<Health>,
     totals: LeagueTotals,
     generation: watch::Sender<u64>,
@@ -244,22 +211,14 @@ impl Publisher {
         batch: &[StorageCommand],
         before: u64,
     ) -> Result<(), ServerError> {
-        {
-            let mut map = self.ratings.lock().map_err(|_| ServerError::LockPoisoned)?;
-            for entry in batch {
-                let StorageCommand::RecordMatch {
-                    record,
-                    confirmed: Some(elo),
-                    ..
-                } = entry
-                else {
-                    continue;
-                };
-                let lid = record.league.as_u8();
-                let new_p0 = map.insert((lid, record.p0_key_id), elo.p0_new).is_none();
-                let new_p1 = map.insert((lid, record.p1_key_id), elo.p1_new).is_none();
-                self.totals
-                    .record(record.league, u64::from(new_p0) + u64::from(new_p1));
+        for entry in batch {
+            if let StorageCommand::RecordMatch {
+                record,
+                confirmed: Some(recorded),
+                ..
+            } = entry
+            {
+                self.totals.record(record.league, recorded.new_players);
             }
         }
         let generation = self.snapshots.load().generation.wrapping_add(1);
@@ -302,8 +261,8 @@ fn apply_batch(
             StorageCommand::UpsertPlayer(p) => upsert_player(&sp, p),
             StorageCommand::RecordMatch {
                 record, confirmed, ..
-            } => record_match(&sp, record).map(|elo| {
-                *confirmed = Some(elo);
+            } => record_match(&sp, record).map(|recorded| {
+                *confirmed = Some(recorded);
                 true
             }),
             StorageCommand::Flush(_) | StorageCommand::Shutdown(_) => Ok(false),
