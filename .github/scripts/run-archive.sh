@@ -16,7 +16,8 @@ trap 'rm -rf "$work"' EXIT
 tar --extract --gzip --file "$archive" --directory "$work"
 target="$(uname -m)-unknown-linux-gnu"
 jq -e --arg version "$version" --arg revision "$commit" --arg target "$target" \
-  '. == {name: "playdqmj1-server", version: $version, revision: $revision, target: $target}' \
+  'del(.compilers) == {name: "playdqmj1-server", version: $version, revision: $revision, target: $target}
+    and (.compilers | keys == ["cc", "ld", "rustc"] and all(type == "string" and length > 0))' \
   "$work/version.json" > /dev/null \
   || { echo "ERROR: version.json does not describe $version at $commit for $target" >&2; exit 1; }
 for file in LICENSE licenses/crates.tsv licenses/sqlite/COPYRIGHT deploy/playdqmj1-install; do

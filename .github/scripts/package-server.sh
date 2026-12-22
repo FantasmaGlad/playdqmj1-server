@@ -23,8 +23,13 @@ install -m 0755 "$binary" "$stage/playdqmj1-server"
 install -m 0644 "$checkout/LICENSE" "$stage/LICENSE"
 git -C "$checkout" archive --format=tar HEAD deploy | tar -x -C "$stage"
 "$scripts/crate-licenses.sh" "$checkout" "$triple" "$stage/licenses"
+rustc=$(cd "$checkout" && rustc --version)
+cc=$(cc --version | sed -n 1p)
+ld=$(ld --version | sed -n 1p)
 jq -n --arg name playdqmj1-server --arg version "$version" --arg revision "$revision" --arg target "$triple" \
-  '{name: $name, version: $version, revision: $revision, target: $target}' > "$stage/version.json"
+  --arg rustc "$rustc" --arg cc "$cc" --arg ld "$ld" \
+  '{name: $name, version: $version, revision: $revision, target: $target, compilers: {rustc: $rustc, cc: $cc, ld: $ld}}' \
+  > "$stage/version.json"
 chmod -R u=rwX,go=rX "$stage"
 
 (cd "$stage" && find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z \

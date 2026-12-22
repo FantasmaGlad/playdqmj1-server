@@ -69,7 +69,6 @@ jobs:
           set -euo pipefail
           for file in "playdqmj1-server-linux-$ARCH.tar.gz" "playdqmj1-server-linux-$ARCH.cdx.json"; do
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir "$RUNNER_TEMP/published"
-            sha256sum "$RUNNER_TEMP/published/$file" "$RUNNER_TEMP/rebuilt/$file"
-            cmp "$RUNNER_TEMP/published/$file" "$RUNNER_TEMP/rebuilt/$file"
           done
-          echo "$TAG for $ARCH is rebuilt byte for byte." >> "$GITHUB_STEP_SUMMARY"
+          (cd "$RUNNER_TEMP" && sha256sum published/* rebuilt/*)
+          .github/scripts/compare-release.sh "$RUNNER_TEMP/published" "$RUNNER_TEMP/rebuilt" "$ARCH" | tee -a "$GITHUB_STEP_SUMMARY"

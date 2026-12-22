@@ -166,9 +166,45 @@ check_binaries() {
   check "a glibc above the ceiling" "the ceiling is 2.1" "$work/check-binary.sh" "$work/server" 1.0.0 "$commit"
 }
 
+package() {
+  local directory=$1 compiler=$2 binary=$3
+  rm -rf "$directory" "$work/tree"
+  mkdir -p "$directory" "$work/tree/deploy"
+  echo "$binary" > "$work/tree/playdqmj1-server"
+  echo "${4:-guide}" > "$work/tree/deploy/README.md"
+  jq -n --arg cc "$compiler" --arg revision "${5:-0123456}" \
+    '{version: "1.0.0", revision: $revision, compilers: {rustc: "rustc 1.0.0", cc: $cc, ld: "ld 2.0"}}' > "$work/tree/version.json"
+  tar --create --gzip --mtime=@0 --file "$directory/playdqmj1-server-linux-x86_64.tar.gz" -C "$work/tree" .
+  echo "${6:-materials}" > "$directory/playdqmj1-server-linux-x86_64.cdx.json"
+}
+
+check_rebuild() {
+  local run=("$scripts/compare-release.sh" "$work/published" "$work/rebuilt" x86_64)
+  package "$work/published" "cc 13.3.0" binary
+  package "$work/rebuilt" "cc 13.3.0" binary
+  check "the same files" "are rebuilt byte for byte" "${run[@]}"
+  package "$work/rebuilt" "cc 13.3.0" other
+  check "another binary from the same compilers" "differs from the published one, with the same compilers" "${run[@]}"
+  package "$work/rebuilt" "cc 13.3.1" other
+  check "another binary from another compiler" "accepted ::warning title=Not compared::The binary of" "${run[@]}"
+  check "the two compilers are named" "with rustc 1.0.0, cc 13.3.0, ld 2.0, this machine has rustc 1.0.0, cc 13.3.1, ld 2.0" "${run[@]}"
+  package "$work/rebuilt" "cc 13.3.1" other "another guide"
+  check "another file from another compiler" "files that no compiler produces differ" "${run[@]}"
+  package "$work/rebuilt" "cc 13.3.1" other guide 6543210
+  check "another description from another compiler" "version.json differs" "${run[@]}"
+  package "$work/rebuilt" "cc 13.3.1" other guide 0123456 "other materials"
+  check "other materials from another compiler" "cdx.json differs from the published one" "${run[@]}"
+  package "$work/published" "" binary
+  jq -n '{version: "1.0.0"}' > "$work/tree/version.json"
+  tar --create --gzip --file "$work/published/playdqmj1-server-linux-x86_64.tar.gz" -C "$work/tree" .
+  package "$work/rebuilt" "cc 13.3.1" other
+  check "a published archive that names no compiler" "does not name its compilers" "${run[@]}"
+}
+
 create_gh
 check_verification
 check_draft
+check_rebuild
 check_ci
 check_binaries
 [ "$failures" -eq 0 ]
