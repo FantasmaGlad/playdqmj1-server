@@ -118,21 +118,12 @@ impl Database {
         apply_batch(&mut self.conn, writes, health, last_try)
     }
 
-    fn recover(&mut self, publisher: &Publisher) {
-        if !publisher.health.is_stale() {
-            return;
-        }
-        let before = publisher.health.error_count();
-        let checked = self.prune().and_then(|()| {
-            self.conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?
-                .commit()?;
-            publisher.publish(&self.conn, before)
-        });
-        match checked {
-            Ok(()) => tracing::info!("sqlite storage recovered"),
-            Err(err) => tracing::warn!(error = %err, "sqlite recovery check failed"),
-        }
+    fn check(&mut self) -> Result<(), ServerError> {
+        self.prune()?;
+        self.conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?
+            .commit()?;
+        Ok(())
     }
 }
 
@@ -174,8 +165,26 @@ impl Writer {
             match self.inbox.receive_before(limit) {
                 Ok(command) => return command,
                 Err(_) if self.unpublished.is_some() => self.publish(),
-                Err(_) => self.database.recover(&self.publisher),
+                Err(_) => self.recover(),
             }
+        }
+    }
+
+    fn recover(&mut self) {
+        if !self.health.is_stale() {
+            return;
+        }
+        let before = self.health.error_count();
+        let checked = self
+            .database
+            .check()
+            .and_then(|()| self.publisher.publish(&self.database.conn, before));
+        match checked {
+            Ok(()) => {
+                self.refused_since = None;
+                tracing::info!("sqlite storage recovered");
+            }
+            Err(err) => tracing::warn!(error = %err, "sqlite recovery check failed"),
         }
     }
 

@@ -8,8 +8,12 @@ use playdqmj1_server::pvp::RatingOutcome;
 use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const PATIENCE: Duration = Duration::from_secs(10);
+const RETRY_BUDGET: Duration = Duration::from_secs(3);
 
 struct Database(PathBuf);
 
@@ -88,6 +92,29 @@ async fn with_two_players(database: &Database) -> TestResult<StorageHandle> {
     Ok(store)
 }
 
+async fn wait_until(reached: impl Fn() -> bool) -> TestResult {
+    timeout(PATIENCE, async {
+        while !reached() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn play_through_one_refusal(
+    store: &StorageHandle,
+    external: &rusqlite::Connection,
+    match_id: u64,
+) -> TestResult<RatingOutcome> {
+    external.execute_batch("BEGIN IMMEDIATE")?;
+    let refusals = store.error_count();
+    let receipt = play(store, match_id)?;
+    wait_until(|| store.error_count() > refusals).await?;
+    external.execute_batch("COMMIT")?;
+    Ok(receipt.await?)
+}
+
 fn wal_bytes(database: &Path) -> TestResult<u64> {
     let mut path = database.as_os_str().to_owned();
     path.push("-wal");
@@ -122,13 +149,45 @@ async fn a_lasting_lock_releases_waiters_and_storage_recovers() -> TestResult {
     assert!(play(&store, 1)?.await.is_err());
     assert!(refused.elapsed() < Duration::from_secs(10));
     let next = Instant::now();
+    let refusals = store.error_count();
     assert!(play(&store, 2)?.await.is_err());
+    assert_eq!(store.error_count(), refusals + 1);
     assert!(next.elapsed() < Duration::from_secs(5));
     external.execute_batch("COMMIT")?;
     assert_eq!(play(&store, 3)?.await?.p0_delta, 16);
     store.flush().await?;
     assert!(!store.is_stale());
     assert_eq!(store.snapshots().vanilla.ranked_matches, 1);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_short_lock_after_a_recovered_outage_keeps_the_result() -> TestResult {
+    let database = Database::new("relapse")?;
+    let store = with_two_players(&database).await?;
+    let external = rusqlite::Connection::open(database.path())?;
+    external.execute_batch("BEGIN IMMEDIATE")?;
+    assert!(play(&store, 1)?.await.is_err());
+    external.execute_batch("COMMIT")?;
+    wait_until(|| !store.is_stale()).await?;
+    let outcome = play_through_one_refusal(&store, &external, 2).await?;
+    assert_eq!(outcome.p0_delta, 16);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_outage_gets_the_whole_retry_budget() -> TestResult {
+    let database = Database::new("budget")?;
+    let store = with_two_players(&database).await?;
+    let external = rusqlite::Connection::open(database.path())?;
+    let outcome = play_through_one_refusal(&store, &external, 1).await?;
+    assert_eq!(outcome.p0_delta, 16);
+    tokio::time::sleep(RETRY_BUDGET).await;
+    play_through_one_refusal(&store, &external, 2).await?;
+    store.flush().await?;
+    assert_eq!(store.snapshots().vanilla.ranked_matches, 2);
     store.shutdown().await?;
     Ok(())
 }
