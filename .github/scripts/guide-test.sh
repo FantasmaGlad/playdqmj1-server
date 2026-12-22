@@ -229,6 +229,14 @@ check_rotation() {
   systemctl start nginx.service
 }
 
+check_order() {
+  local unit
+  for unit in playdqmj1-server playdqmj1-backup nginx; do
+    check "the return precedes $unit at start" \
+      grep -qw "$unit.service" <(systemctl show --property=Before --value playdqmj1-resume.service)
+  done
+}
+
 check_firewall_step() {
   follow Firewall
   check "the firewall is loaded" firewall_is_loaded
@@ -307,6 +315,7 @@ check_listeners
 check_watchdog
 check_public_access
 check_rotation
+check_order
 check_refused_versions
 check_restoration
 [ "$failures" -eq 0 ]

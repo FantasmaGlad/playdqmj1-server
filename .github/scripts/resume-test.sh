@@ -310,6 +310,11 @@ check_site_and_state() {
   holds "the site is cut after its switch" test "$(active web)" = "web 1.1.0 1.0.0"
   run --resume
   holds "a service that runs is never undone under its feet" test "$status $(active web)" = "1 web 1.1.0 1.0.0"
+  power_off
+  echo activating > "$work/state/unit-state"
+  run --resume
+  holds "a service that is starting is not undone either" test "$status $(active web)" = "1 web 1.1.0 1.0.0"
+  rm "$work/state/unit-state"
   power_on
   holds "the site returns before nginx starts" test "$status $(active web)" = "0 web 1.0.0 none"
   echo "former=../.." > "$work/root/pending/server"

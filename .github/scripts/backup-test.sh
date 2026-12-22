@@ -102,7 +102,11 @@ printf 'refused=2.0.0\nschema=2\ncopy=%s\nmoving=\n' "$backups/$in_use" > "$work
 "$script" > /dev/null
 check "the copy that an interrupted activation names is never removed" test -e "$backups/$in_use"
 check "a copy of the same age that nothing names is removed" test ! -e "$backups/${in_use/.000Z/.001Z}"
-rm "$work/pending/server"
+mv "$work/pending/server" "$work/marker"
+mkdir "$work/pending/server"
+check "an unreadable activation" refused "is unreadable, no copy is removed"
+check "no copy is removed while an activation is unreadable" test -e "$backups/$in_use"
+rmdir "$work/pending/server"
 "$script" > /dev/null
 check "the copy is removed once the activation is finished" test ! -e "$backups/$in_use"
 
