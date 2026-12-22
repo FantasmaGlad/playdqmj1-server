@@ -346,19 +346,26 @@ async fn pruning_spares_players_named_by_a_queued_result() -> TestResult {
 
 #[tokio::test]
 async fn throwaway_players_never_fill_the_database() -> TestResult {
-    const REGULAR_MATCHES: u32 = 10;
+    const DAY: u64 = 86_400;
     let just_now = playdqmj1_server::auth::unix_timestamp_secs() - 1;
     let database = Database::new("throwaway")?;
     let store = database.open(256)?;
     store.protect_connected(ConnectionLimiter::new(8, 8, 1));
-    for match_id in 1..=REGULAR_MATCHES.into() {
-        play(&store, match_id)?.await?;
+    for seen_at_s in [100, 100 + DAY] {
+        for seed in [1, 2] {
+            let login = player(seed);
+            store.try_upsert_player(PlayerUpsert { seen_at_s, ..login })?;
+        }
     }
-    for pair in 1..=8_000 {
+    play(&store, 1)?.await?;
+    let mut match_id = 1;
+    for pair in 1..=1_500 {
         let throwaways = [2 * pair + 1, 2 * pair + 2];
-        let match_id = u64::from(REGULAR_MATCHES) + u64::from(pair);
-        drop(store.try_record_match(result(match_id, throwaways, just_now))?);
-        if pair % 1_000 == 0 {
+        for _ in 0..10 {
+            match_id += 1;
+            drop(store.try_record_match(result(match_id, throwaways, just_now))?);
+        }
+        if pair % 100 == 0 {
             store.flush().await?;
         }
     }
@@ -369,7 +376,32 @@ async fn throwaway_players_never_fill_the_database() -> TestResult {
         [player(1).key_id.as_bytes().as_slice()],
         |row| row.get(0),
     )?;
-    assert_eq!(wins, REGULAR_MATCHES);
+    assert_eq!(wins, 1);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn players_removed_before_a_refused_batch_leave_the_published_standings() -> TestResult {
+    let database = Database::new("standings")?;
+    let store = database.open(64)?;
+    store.protect_connected(ConnectionLimiter::new(8, 8, 1));
+    play(&store, 1)?.await?;
+    store.flush().await?;
+    assert_eq!(store.snapshots().vanilla.ranked_players, 2);
+    let external = rusqlite::Connection::open(database.path())?;
+    external.execute_batch(
+        "CREATE TABLE padding (bytes BLOB);
+         INSERT INTO padding VALUES (zeroblob(160 * 1024));
+         CREATE TRIGGER fill AFTER INSERT ON players
+         BEGIN INSERT INTO padding VALUES (zeroblob(4 * 1024 * 1024)); END;",
+    )?;
+    store.try_upsert_player(player(3))?;
+    wait_until(|| store.error_count() > 0).await?;
+    external.execute_batch("DROP TRIGGER fill")?;
+    wait_until(|| store.snapshots().vanilla.entries.is_empty()).await?;
+    assert_eq!(store.snapshots().vanilla.ranked_players, 0);
+    assert!(first_seen(&external, 3)?.is_some());
     store.shutdown().await?;
     Ok(())
 }
