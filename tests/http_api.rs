@@ -302,7 +302,7 @@ async fn wait_for_matches(addr: SocketAddr, expected: u64) -> TestResult<Reply> 
             if stats["vanilla"]["rankedMatches"] == expected {
                 return get(addr, "/api/v1/leaderboards?league=vanilla").await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await?
@@ -381,6 +381,53 @@ async fn failed_storage_command_recovers_readiness_while_idle() -> TestResult {
             .header("cache-control")
             .is_some_and(|h| h.starts_with("public"))
     );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn returning_players_keep_the_edition_and_renames_keep_cursors() -> TestResult {
+    let mut cfg = config();
+    cfg.db_batch_ms = 1;
+    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let addr = server.local_addr();
+    let ranked = |nickname: String| PlayerUpsert {
+        key_id: KeyId::derive(SignatureAlgorithm::Ed25519, &[1; 32]),
+        public_key: [1; 32],
+        alg: SignatureAlgorithm::Ed25519,
+        nickname,
+        seen_at_s: 1_750_000_100,
+    };
+    seed(&server).await?;
+    let first = wait_for_matches(addr, 51).await?;
+    let edition = server.storage().snapshots().generation;
+    for _ in 0..40 {
+        server.storage().try_upsert_player(ranked("P1".into()))?;
+        server.storage().flush().await?;
+    }
+    assert_eq!(server.storage().snapshots().generation, edition);
+    let board = "/api/v1/leaderboards?league=vanilla";
+    assert_eq!(get(addr, board).await?.header("etag"), first.header("etag"));
+    let cursor = first.json()?["nextCursor"]
+        .as_str()
+        .ok_or("cursor")?
+        .to_owned();
+    for n in 0..60 {
+        server
+            .storage()
+            .try_upsert_player(ranked(format!("N{n}")))?;
+        server.storage().flush().await?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let next = get(addr, &format!("{board}&cursor={cursor}")).await?;
+    assert_eq!(next.status, 200);
+    timeout(Duration::from_secs(8), async {
+        while !get(addr, board).await?.body.contains("\"N59\"") {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
     server.shutdown().await?;
     Ok(())
 }

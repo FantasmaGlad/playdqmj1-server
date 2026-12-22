@@ -18,8 +18,10 @@ use crate::storage::{LeaderboardEntry, LeaderboardSnapshots, LeagueLeaderboard, 
 
 const PAGE_SIZE: usize = 50;
 const RETRY: Duration = Duration::from_secs(1);
-const RETENTION: Duration = Duration::from_secs(60);
-const MAX_EDITIONS: usize = 32;
+const RETENTION_SECS: u64 = 60;
+const RETENTION: Duration = Duration::from_secs(RETENTION_SECS);
+const MAX_PREVIOUS: usize = 30;
+const EDITION_INTERVAL: Duration = Duration::from_secs(RETENTION_SECS / MAX_PREVIOUS as u64);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Query<'a> {
@@ -158,14 +160,14 @@ fn pages(league: &'static str, board: &LeagueLeaderboard, updated_at: &str) -> R
 
 #[derive(Debug)]
 struct Edition {
-    generation: u64,
+    source: Arc<LeaderboardSnapshots>,
     vanilla: Vec<Page>,
     untested: Vec<Page>,
     stats: Published,
 }
 
 impl Edition {
-    fn build(source: &LeaderboardSnapshots) -> Result<Self> {
+    fn build(source: Arc<LeaderboardSnapshots>) -> Result<Self> {
         let stamp = utc(source.updated_at_s)?;
         let counts = |board: &LeagueLeaderboard| {
             serde_json::json!({
@@ -186,11 +188,15 @@ impl Edition {
             stale: summary(true)?,
         };
         Ok(Self {
-            generation: source.generation,
             stats,
             vanilla: pages("vanilla", &source.vanilla, &stamp)?,
             untested: pages("untested", &source.untested, &stamp)?,
+            source,
         })
+    }
+
+    fn shows(&self, source: &LeaderboardSnapshots) -> bool {
+        self.source.vanilla == source.vanilla && self.source.untested == source.untested
     }
 
     fn find(&self, query: Query<'_>) -> Option<&Published> {
@@ -214,12 +220,10 @@ struct History {
 impl History {
     fn replace(&mut self, edition: Edition, now: Instant) {
         let old = std::mem::replace(&mut self.current, Arc::new(edition));
-        {
-            self.previous.push_front((now, old));
-            self.previous.truncate(MAX_EDITIONS - 1);
-            self.previous
-                .retain(|(t, _)| now.duration_since(*t) < RETENTION);
-        }
+        self.previous.push_front((now, old));
+        self.previous.truncate(MAX_PREVIOUS);
+        self.previous
+            .retain(|(t, _)| now.duration_since(*t) < RETENTION);
     }
 
     fn lookup(&self, query: Query<'_>, now: Instant) -> Result<&Published> {
@@ -240,7 +244,7 @@ pub(super) struct Boards(Arc<ArcSwap<History>>, Arc<AtomicBool>);
 
 impl Boards {
     pub fn new(storage: &StorageHandle) -> Result<Self> {
-        let current = Arc::new(Edition::build(&storage.snapshots())?);
+        let current = Arc::new(Edition::build(storage.snapshots())?);
         Ok(Self(
             Arc::new(ArcSwap::from_pointee(History {
                 current,
@@ -250,15 +254,15 @@ impl Boards {
         ))
     }
 
-    fn refresh(&self, storage: &StorageHandle) -> Result<()> {
+    fn refresh(&self, storage: &StorageHandle) -> Result<bool> {
         let source = storage.snapshots();
-
         let mut history = self.0.load().as_ref().clone();
-        if source.generation != history.current.generation {
-            history.replace(Edition::build(&source)?, Instant::now());
-            self.0.store(Arc::new(history));
+        if history.current.shows(&source) {
+            return Ok(false);
         }
-        Ok(())
+        history.replace(Edition::build(source)?, Instant::now());
+        self.0.store(Arc::new(history));
+        Ok(true)
     }
 
     pub fn run(
@@ -281,20 +285,26 @@ impl Boards {
                     }
                     () = tokio::time::sleep(RETRY), if retry => {}
                 }
-                boards.update(&storage).await;
+                if boards.update(&storage).await {
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        () = tokio::time::sleep(EDITION_INTERVAL) => {}
+                    }
+                }
             }
         })
     }
 
-    async fn update(&self, storage: &StorageHandle) {
+    async fn update(&self, storage: &StorageHandle) -> bool {
         let source = storage.clone();
         let target = self.clone();
         let result = tokio::task::spawn_blocking(move || target.refresh(&source)).await;
-        let failed = !matches!(result, Ok(Ok(())));
+        let failed = !matches!(result, Ok(Ok(_)));
         if failed {
             tracing::error!(?result, "failed to refresh public rankings");
         }
         self.1.store(failed, Ordering::Release);
+        matches!(result, Ok(Ok(true)))
     }
 
     pub fn failed(&self) -> bool {
@@ -314,5 +324,60 @@ impl Boards {
             None => &history.current.stats,
         };
         Ok(doc.respond(headers, storage.is_stale() || self.failed()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use playdqmj1_core::proto::KeyId;
+
+    use super::*;
+
+    fn standings(rating: i32) -> Arc<LeaderboardSnapshots> {
+        let entry = |id| LeaderboardEntry {
+            key_id: KeyId([id; 16]),
+            nickname: "Player".to_owned(),
+            public_id: [id; 16],
+            winning_species: Vec::new(),
+            rating,
+            wins: 0,
+            losses: 0,
+            draws: 0,
+        };
+        Arc::new(LeaderboardSnapshots {
+            vanilla: LeagueLeaderboard {
+                entries: (0..=50).map(entry).collect(),
+                ranked_players: 51,
+                ranked_matches: 0,
+            },
+            ..LeaderboardSnapshots::default()
+        })
+    }
+
+    #[test]
+    fn a_cursor_outlives_its_edition_by_the_announced_minute() -> Result<()> {
+        let start = Instant::now();
+        let mut history = History {
+            current: Arc::new(Edition::build(standings(0))?),
+            previous: VecDeque::new(),
+        };
+        let token = history.current.vanilla[1].cursor.clone();
+        let query = Query {
+            league: League::Vanilla,
+            cursor: token.as_deref(),
+        };
+        let mut now = start;
+        for rating in 1..=60 {
+            history.replace(Edition::build(standings(rating))?, now);
+            let age = now.duration_since(start);
+            assert_eq!(
+                history.lookup(query, now).is_ok(),
+                age < RETENTION,
+                "{age:?}"
+            );
+            now += EDITION_INTERVAL;
+        }
+        assert_eq!(history.previous.len(), MAX_PREVIOUS);
+        Ok(())
     }
 }
