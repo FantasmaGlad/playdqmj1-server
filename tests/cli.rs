@@ -28,3 +28,29 @@ fn values_outside_utf8_are_refused_by_name() -> TestResult {
     assert!(log(&output).contains("--db is not valid UTF-8"));
     Ok(())
 }
+
+#[test]
+fn help_and_version_need_no_configuration() -> TestResult {
+    for flag in ["--version", "-V"] {
+        let output = server()
+            .env("PLAYDQMJ1_BIND", "invalid")
+            .arg(flag)
+            .output()?;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout)?;
+        let expected = concat!("playdqmj1-server ", env!("CARGO_PKG_VERSION"), "+");
+        let revision = text.trim().strip_prefix(expected).ok_or("version")?;
+        assert!(revision == "unknown" || revision.len() == 7, "{revision}");
+    }
+    for args in [vec!["--help"], vec!["--db", "file", "-h"]] {
+        let output = server().args(args).output()?;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout)?;
+        for option in ["--bind <addr>", "--max-rooms <count>", "PLAYDQMJ1_DB_PATH"] {
+            assert!(text.contains(option), "{option}");
+        }
+    }
+    let output = server().args(["--db", "--help"]).output()?;
+    assert!(!output.status.success());
+    Ok(())
+}

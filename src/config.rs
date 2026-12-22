@@ -31,6 +31,8 @@ pub const DEFAULT_DB_BATCH_MS: u64 = 50;
 pub const DEFAULT_DB_RECOVERY_MS: u64 = 1_000;
 pub const DEFAULT_DB_QUEUE_CAPACITY: usize = 4_096;
 pub const DEFAULT_OUTBOUND_QUEUE: usize = 64;
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const REVISION: &str = env!("PLAYDQMJ1_BUILD_REVISION");
 const PROCESS_DESCRIPTORS: u64 = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +196,18 @@ impl ServerConfig {
         cfg.validate()?;
         Ok(cfg)
     }
+}
+
+pub fn information(args: &[OsString]) -> Option<String> {
+    args.iter().step_by(2).find_map(|argument| {
+        if argument == "--help" || argument == "-h" {
+            Some(settings::usage())
+        } else if argument == "--version" || argument == "-V" {
+            Some(format!("playdqmj1-server {VERSION}+{REVISION}"))
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]

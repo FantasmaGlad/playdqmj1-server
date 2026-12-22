@@ -9,6 +9,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::response::{Document, PRIVATE, Result, SHARED, utc};
 use crate::auth::unix_timestamp_secs;
+use crate::config::VERSION;
 
 const REFRESH: Duration = Duration::from_secs(1);
 
@@ -34,7 +35,7 @@ impl Published {
             "status": if activity.ready { "ok" } else { "degraded" },
             "playersOnline": activity.players,
             "activeMatches": activity.matches,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": VERSION,
             "updatedAt": utc(unix_timestamp_secs())?,
         }))?;
         Ok(Self { activity, document })
