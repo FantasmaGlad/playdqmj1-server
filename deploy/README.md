@@ -2,6 +2,8 @@
 
 These files run `playdqmj1-server` and the site of `playdqmj1-web` on one Debian 13 host behind Cloudflare. The commands below are run by root, in this order, from the directory that holds this `deploy` directory.
 
+The notes of each release give the commands that verify its archive before it is extracted: signature, checksum, and provenance with `cosign`. On a new host, install the packages below first.
+
 ## Packages
 
 ```bash

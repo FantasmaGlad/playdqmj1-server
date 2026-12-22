@@ -25,15 +25,25 @@ Verify the archive as below, extract it, then follow `deploy/README.md`.
 
 The primary fingerprint of the release key is `7AF3AFFCF7102D5D244F1D6F73F4573A6E278260`.
 
+On Debian 13, the commands below need these packages:
+
+```bash
+apt-get install --no-install-recommends ca-certificates cosign curl gpg
+```
+
 ```bash
 base=https://github.com/@REPOSITORY@/releases/download/v@VERSION@
 archive=playdqmj1-server-linux-$(uname -m).tar.gz
-curl -fsSLO "$base/$archive" -O "$base/$archive.sigstore.json" -O "$base/SHA256SUMS" -O "$base/SHA256SUMS.asc"
+for file in "$archive" "$archive.sigstore.json" SHA256SUMS SHA256SUMS.asc; do
+  curl -fsSL "$base/$file" -o "$file"
+done
 curl -fsSL https://raw.githubusercontent.com/@REPOSITORY@/main/.github/release/playdqmj1-release-key.asc | gpg --import
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify "$archive" --bundle "$archive.sigstore.json" --repo @REPOSITORY@ \
-  --cert-identity "https://github.com/@REPOSITORY@/.github/workflows/release.yml@refs/tags/v@VERSION@"
+cosign verify-blob-attestation --new-bundle-format --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/@REPOSITORY@/.github/workflows/release.yml@refs/tags/v@VERSION@" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --type https://slsa.dev/provenance/v1 "$archive"
 ```
 
-`gpg --verify` must print `Good signature` and the fingerprint above.
+`gpg --verify` must print `Good signature` and the fingerprint above. `cosign` must print `Verified OK`.

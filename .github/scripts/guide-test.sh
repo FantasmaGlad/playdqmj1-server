@@ -140,6 +140,7 @@ publish_releases() {
   publish server 102.0.0 crashing_server_tree 102.0.0
   publish server 101.0.0 unhealthy_server_tree 101.0.0 "sqlite3 $database 'INSERT INTO schema_meta VALUES (99, 0)'; exit 1"
   publish server 100.0.0 unhealthy_server_tree 100.0.0 'exit 1'
+  publish_with_another_identity 105.0.0
   publish server "$version" server_tree "$version"
   publish web 1.0.0 site_tree
   apt-get purge gpg-agent > /dev/null
@@ -149,6 +150,29 @@ publish_releases() {
 
 firewall_is_loaded() {
   nft list table inet playdqmj1 > /dev/null
+}
+
+verify_with_notes() {
+  local notes="$WORK/notes.md"
+  sed -e "s|@VERSION@|$1|g" -e "s|@REPOSITORY@|FantasmaGlad/playdqmj1-server|g" "$scripts/../release/notes.md" > "$notes"
+  rm -rf "$WORK/download"
+  mkdir "$WORK/download"
+  (cd "$WORK/download" && bash -euo pipefail -c "$("$scripts/guide-commands.sh" Verification "$notes")")
+}
+
+publish_with_another_identity() {
+  local directory="$WORK/remote/server/v$1"
+  publish server "$1" server_tree "$1"
+  sed -i 's/release.yml/ci.yml/' "$directory"/*.sigstore.json
+  (cd "$directory" && sha256sum -- playdqmj1-* > SHA256SUMS)
+  sign server "$1" "$release"
+}
+
+check_notes() {
+  local outcome
+  check "the commands of the release notes accept a release" verify_with_notes "$version"
+  outcome=$(verify_with_notes 105.0.0 2>&1) && outcome=accepted
+  check "they refuse an attestation of another workflow" test "$(tail -n 1 <<< "$outcome")" = "Error: none of the expected identities matched"
 }
 
 check_firewall_step() {
@@ -219,6 +243,7 @@ WORK="$WORK" source "$scripts/fake-release.sh"
 follow Packages
 create_remote_commands
 publish_releases
+check_notes
 follow Files
 create_host_values
 create_network
