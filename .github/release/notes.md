@@ -39,10 +39,10 @@ for name in "$file" "$file.sigstore.json" SHA256SUMS SHA256SUMS.asc; do
   curl -fsSLO "$base/$name"
 done
 curl -fsSLO https://security.dqmj1.wiki/release.asc
-gpg --show-keys release.asc
+gpg --show-keys --with-fingerprint release.asc
 ```
 
-The last command must show the primary fingerprint of the release key, also given at [security.dqmj1.wiki](https://security.dqmj1.wiki): compare them.
+The last command must show the primary fingerprint of the release key, also given at [security.dqmj1.wiki](https://security.dqmj1.wiki): compare them. Stop if it says that the key is revoked or expired.
 
 `7AF3 AFFC F710 2D5D 244F  1D6F 73F4 573A 6E27 8260`
 

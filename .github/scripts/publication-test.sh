@@ -95,6 +95,13 @@ check_verification() {
   check "an attestation of another tag" "is not attested by $identity" "${run[@]}"
 }
 
+check_notes() {
+  local notes="$scripts/../release/notes.md" fingerprint
+  fingerprint=$(gpg --batch --quiet --show-keys --with-colons "$scripts/../release/playdqmj1-release-key.asc" | awk -F: '$1 == "fpr" {print $10; exit}')
+  check "the notes give the fingerprint of the release key" accepted grep -qxF "\`$fingerprint\`" <(tr -d ' ' < "$notes")
+  check "the notes accept a signature of this key only" accepted grep -qF 'gpgv --keyring ./release.gpg SHA256SUMS.asc SHA256SUMS &&' "$notes"
+}
+
 check_draft() {
   local run verified
   create_files
@@ -228,6 +235,7 @@ check_rebuild() {
 
 create_gh
 check_verification
+check_notes
 check_draft
 check_rebuild
 check_ci
