@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use axum::http::HeaderMap;
 
 const CLIENT_PREFIX: u128 = u128::MAX << 64;
+const MAX_ADDRESS_LEN: usize = 45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidClientIp;
@@ -30,19 +31,26 @@ pub fn client_ip(
     }
     let mut values = headers.get_all("x-real-ip").iter();
     let value = values.next().ok_or(InvalidClientIp)?;
-    if values.next().is_some() || value.as_bytes().len() > 45 {
+    if values.next().is_some() {
         return Err(InvalidClientIp);
     }
-    let ip: IpAddr = value
-        .to_str()
+    forwarded_ip(value.as_bytes())
+}
+
+pub fn forwarded_ip(value: &[u8]) -> Result<IpAddr, InvalidClientIp> {
+    if value.len() > MAX_ADDRESS_LEN {
+        return Err(InvalidClientIp);
+    }
+    let ip: IpAddr = std::str::from_utf8(value)
         .map_err(|_| InvalidClientIp)?
         .parse()
         .map_err(|_| InvalidClientIp)?;
     let ip = ip.to_canonical();
-    if !is_unicast(ip) {
-        return Err(InvalidClientIp);
+    if is_unicast(ip) {
+        Ok(ip)
+    } else {
+        Err(InvalidClientIp)
     }
-    Ok(ip)
 }
 
 #[cfg(test)]
