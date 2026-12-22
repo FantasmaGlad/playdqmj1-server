@@ -6,23 +6,24 @@ if [ ! -e /.dockerenv ] && [ ! -e /run/.containerenv ]; then
   exit 1
 fi
 
-deploy=$(realpath "$(dirname "$0")/../../deploy")
+scripts=$(dirname "$(realpath "$0")")
+deploy=$(realpath "$scripts/../../deploy")
 
 install_models() {
-  install -d /etc/nginx/certs /etc/nginx/snippets /etc/nftables.d /etc/sysusers.d /etc/tmpfiles.d
-  install -m 0755 "$deploy"/playdqmj1-* /usr/local/sbin/
-  install -m 0644 "$deploy"/systemd/* /etc/systemd/system/
-  install -m 0644 "$deploy/sysusers.d/playdqmj1.conf" /etc/sysusers.d/
-  install -m 0644 "$deploy/tmpfiles.d/playdqmj1.conf" /etc/tmpfiles.d/
-  install -m 0644 "$deploy/nginx/nginx.conf" /etc/nginx/nginx.conf
-  install -m 0644 "$deploy/nginx/playdqmj1.conf" /etc/nginx/sites-available/playdqmj1.conf
-  install -m 0644 "$deploy"/nginx/snippets/* /etc/nginx/snippets/
-  install -m 0644 "$deploy"/nftables/cloudflare-*.nft /etc/nftables.d/
-  install -m 0755 "$deploy/nftables/nftables.conf" /etc/nftables.conf
-  rm -f /etc/nginx/sites-enabled/default
-  ln -sf ../sites-available/playdqmj1.conf /etc/nginx/sites-enabled/playdqmj1.conf
-  systemd-sysusers playdqmj1.conf
-  systemd-tmpfiles --create playdqmj1.conf
+  local commands
+  commands=$("$scripts/guide-commands.sh" Files)
+  (cd "$deploy/.." && bash -euo pipefail -c "$commands")
+}
+
+check_exposure() {
+  local unit=$1 limit=$2 report
+  if report=$(systemd-analyze security --offline=true --no-pager --threshold="$limit" "/etc/systemd/system/$unit"); then
+    echo "OK exposure of $unit, limit $limit out of 100: $(grep -oE '[0-9]+\.[0-9]+ [A-Z]+' <<< "$report") out of 10"
+  else
+    echo "ERROR exposure of $unit, above the limit of $limit out of 100:"
+    echo "$report"
+    return 1
+  fi
 }
 
 create_certificates() {
@@ -53,4 +54,7 @@ create_release
 nginx -t
 nft --check --file /etc/nftables.conf
 systemd-analyze verify /etc/systemd/system/playdqmj1-*.service /etc/systemd/system/playdqmj1-*.timer
+check_exposure playdqmj1-server.service 9
+check_exposure playdqmj1-backup.service 15
+check_exposure playdqmj1-cloudflare.service 27
 echo "nginx, nftables and systemd accept the models"
