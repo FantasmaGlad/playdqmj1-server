@@ -166,6 +166,17 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn never_waits(socket: &Socket) -> Result<bool, Box<dyn std::error::Error>> {
+        use std::os::fd::AsRawFd;
+
+        const O_NONBLOCK: u32 = 0o4000;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", socket.as_raw_fd()))?;
+        let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+        let flags = u32::from_str_radix(flags.ok_or("flags")?.trim(), 8)?;
+        Ok(flags & O_NONBLOCK != 0)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_full_queue_delays_the_stop_state_and_never_loses_it()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -190,7 +201,7 @@ mod tests {
         });
         notifier.stopping();
         reader.join().map_err(|_| "reader")??;
-        assert!(send(socket, "WATCHDOG=1").is_err());
+        assert!(never_waits(socket)?);
         Ok(())
     }
 }
