@@ -1,0 +1,75 @@
+name: reproducible
+
+on:
+  schedule:
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: reproducible-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  latest:
+    name: latest release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Find the latest published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          tag=$(sort --version-sort <<< "$tags" | tail -n 1)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "${tag:-No release is published, there is nothing to rebuild.}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  rebuild:
+    name: rebuild (${{ matrix.arch }})
+    needs: latest
+    if: needs.latest.outputs.tag != ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      TAG: ${{ needs.latest.outputs.tag }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ needs.latest.outputs.tag }}
+      - name: Rebuild from the tag
+        run: |
+          set -euo pipefail
+          .github/scripts/install-cyclonedx.sh "$HOME/.cargo/bin"
+          .github/scripts/build-release.sh . "$RUNNER_TEMP/target" "$ARCH-unknown-linux-gnu" "$RUNNER_TEMP/rebuilt"
+      - name: Compare with the published files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for file in "playdqmj1-server-linux-$ARCH.tar.gz" "playdqmj1-server-linux-$ARCH.cdx.json"; do
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir "$RUNNER_TEMP/published"
+            sha256sum "$RUNNER_TEMP/published/$file" "$RUNNER_TEMP/rebuilt/$file"
+            cmp "$RUNNER_TEMP/published/$file" "$RUNNER_TEMP/rebuilt/$file"
+          done
+          echo "$TAG for $ARCH is rebuilt byte for byte." >> "$GITHUB_STEP_SUMMARY"
