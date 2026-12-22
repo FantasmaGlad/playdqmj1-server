@@ -8,7 +8,7 @@ if [ "$#" -eq 0 ]; then
   trap 'rm -rf "$logs"' EXIT
   failed=0
   pids=()
-  breakages=(kill power boot resume terminate interrupt hang-up terminal pipe logger)
+  breakages=(kill power boot resume replace terminate interrupt hang-up terminal pipe logger)
   for breakage in "${breakages[@]}"; do
     "$0" "$breakage" > "$logs/$breakage" 2>&1 &
     pids+=("$!")
@@ -51,7 +51,7 @@ create_breakage() {
   local action
   # shellcheck disable=SC2016
   case "$breakage" in
-    kill | power | boot | resume) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
+    kill | power | boot | resume | replace) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
     terminate) action='kill -TERM "$(cat "$WORK/state/pid")"' ;;
     interrupt) action='kill -INT -- "-$(cat "$WORK/state/pid")"' ;;
     hang-up) action='kill -HUP -- "-$(cat "$WORK/state/pid")"' ;;
@@ -143,8 +143,26 @@ activation_began() {
   [ "$(find "$work/backups" -type f | wc -l)" -gt "$(find "$work/saved/backups" -type f | wc -l)" ]
 }
 
+replacement_is_right() {
+  local expected="server 2.0.0 1.0.0 2.0.0"
+  start_host || return 1
+  if [ "$1" = accepted ] && [ -z "$(find "$work/root/pending" -type f)" ]; then
+    expected="server 3.0.0 2.0.0 3.0.0"
+  else
+    cmp "$work/saved/root/pending/server" "$work/root/pending/server" || return 1
+  fi
+  [ "$(active server) $(cat "$work/state/running")" = "$expected" ] \
+    && [ "$(rows schema_meta)" = "2 3" ] \
+    && [ -z "$(lost_writes)" ] \
+    && [ -z "$(find "$work" -maxdepth 4 \( -name '.staging.*' -o -name '.playdqmj1-restore.*' \) -not -path "$work/saved/*")" ]
+}
+
 outcome_is_right() {
   local version
+  if [ "$breakage" = replace ]; then
+    replacement_is_right "$1"
+    return
+  fi
   if [[ "$breakage" = kill || "$breakage" = power ]]; then
     if [ "$breakage" = power ]; then
       restart_after_power_cut
@@ -208,7 +226,24 @@ run server 2.0.0
 adapt "$work/playdqmj1-install" HEALTH_ATTEMPTS=1
 identifiers "$work/var/playdqmj1.sqlite" > "$work/state/writes"
 save_world
-if [ "$breakage" = resume ]; then
+wait_for_a_choice() {
+  cut_during_health_check
+  find "$work/backups" -type f -delete
+  run --resume
+  restart_after_power_cut
+  rm -r "$work/saved"
+  save_world
+  publish server 3.0.0
+  echo 3 > "$work/behaviour/3.0.0/schema"
+}
+
+if [ "$breakage" = replace ]; then
+  wait_for_a_choice
+  touch "$work/behaviour/3.0.0/unhealthy"
+  check_every_command refused "server 3.0.0"
+  rm "$work/behaviour/3.0.0/unhealthy"
+  check_every_command accepted "server 3.0.0"
+elif [ "$breakage" = resume ]; then
   cut_during_health_check
   check_every_command resumed --resume
 else

@@ -48,20 +48,81 @@ check_replacement() {
   refuses "a newer site does not replace it" "waits for a choice" web 3.0.0
   refuses "it is not replaced by a version that cannot be verified" "could not be downloaded" server 8.8.8
   holds "the activation still waits after these refusals" test "$(cat "$work/root/pending/server")" = "$marker"
+  : > "$work/state/journal"
   run --status
   holds "the status names the newer version" test "$(grep -c 'server <version> to replace it by a newer version' <<< "$output")" = 1
   accepts "it is replaced by a newer version" "server 3.0.0 2.0.0" server 3.0.0
   holds "the newer version runs on the database as it is" world_is "server 3.0.0 2.0.0, running 3.0.0, schema 2 3, log 1.0.0 2.0.0 player 2.0.0 3.0.0"
   holds "the replaced activation is forgotten" pending_is ""
   lose_every_way_back
+  marker=$(cat "$work/root/pending/server")
   touch "$work/behaviour/3.0.0/broken"
   run server 3.0.0
   holds "a newer version that is refused gives the place back" test "$status $(active server) $(rows log | grep -c player)" = "1 server 2.0.0 1.0.0 1"
+  holds "the choice waits again, as it was" test "$(cat "$work/root/pending/server")" = "$marker"
+  holds "the journal says so" says "server 3.0.0 was refused, the activation of 2.0.0 waits for the same choice as before"
   rm "$work/behaviour/3.0.0/broken"
   accepts "the next newer version is accepted" "server 3.0.0 2.0.0" server 3.0.0
   rm "$work/behaviour/2.0.0/unhealthy"
 }
 
+check_cut_replacement() {
+  local marker
+  lose_every_way_back
+  marker=$(cat "$work/root/pending/server")
+  echo 4 > "$work/behaviour/3.0.0/schema"
+  cut_during_health_check server 3.0.0
+  holds "a replacement that migrates is cut after its switch" test "$(active server) $(rows schema_meta)" = "server 3.0.0 2.0.0 2 3 4"
+  power_on
+  holds "its cut gives back the choice and the database of before" \
+    test "$(active server) $(rows schema_meta) $(cat "$work/root/pending/server")" = "server 2.0.0 1.0.0 2 3 $marker"
+  echo 3 > "$work/behaviour/3.0.0/schema"
+  cut_during_health_check server 3.0.0
+  holds "a replacement is cut after its switch" test "$(active server)" = "server 3.0.0 2.0.0"
+  power_on
+  holds "a replacement that is cut leaves the choice as it was" test "$status $(active server) $(cat "$work/root/pending/server")" = "0 server 2.0.0 1.0.0 $marker"
+  cut_during_health_check server 3.0.0
+  run --rollback server
+  holds "a rollback of a cut replacement goes no further" test "$status $(active server) $(cat "$work/root/pending/server")" = "0 server 2.0.0 1.0.0 $marker"
+  cut_during_health_check server 3.0.0
+  accepts "a cut replacement is resumed by its number" "server 3.0.0 2.0.0" server 3.0.0
+  rm "$work/behaviour/2.0.0/unhealthy"
+}
+
+check_usable_copy() {
+  local marker
+  wait_for_a_choice
+  marker=$(cat "$work/root/pending/server")
+  refuses "a version whose return is possible is not replaced" "whose return is not known to be impossible (copy sound)" server 3.0.0
+  holds "the refusal names the two ways out and no other" \
+    test "$(grep -c -- '--accept server to keep 2.0.0 if it answers, or --rollback server to return to 1.0.0$' <<< "$output") $(grep -c 'to replace it' <<< "$output")" = "1 0"
+  run --status
+  holds "the status offers no replacement either" test "$(grep -c 'waits for a choice' <<< "$output") $(grep -c 'to replace it' <<< "$output")" = "1 0"
+  holds "nothing is left of the check of the copy" test -z "$(find "$work" -maxdepth 1 -name '.playdqmj1-restore.*')"
+  holds "the activation is untouched" test "$(cat "$work/root/pending/server")" = "$marker"
+  damage_copy
+  run --status
+  holds "a damaged copy is seen when the command runs" test "$(grep -c 'server <version> to replace it by a newer version; --rollback server fails' <<< "$output")" = 1
+  accepts "a version whose copy is damaged is replaced" "server 3.0.0 2.0.0" server 3.0.0
+  wait_for_a_choice
+  accepts "the rollback that is offered works" "server 1.0.0 none" --rollback server
+}
+
+check_unblocked() {
+  restore_world
+  cut_during_health_check server 2.0.0
+  run --status
+  holds "an interrupted activation that waits for no choice offers none" test "$(grep -c -- '--accept\|--rollback\|<version>' <<< "$output")" = 0
+  accepts "it is undone before a newer version is installed" "server 3.0.0 1.0.0" server 3.0.0
+  restore_world
+  cut_during_health_check server 2.0.0
+  find "$work/backups" -type f -delete
+  refuses "a newer version does not replace it before the choice is known" "to replace it by a newer version" server 3.0.0
+}
+
 check_choice
 check_replacement
+check_cut_replacement
+check_usable_copy
+check_unblocked
 [ "$failures" -eq 0 ]

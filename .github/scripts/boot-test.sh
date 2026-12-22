@@ -70,7 +70,7 @@ after_unfinished_move() {
 
 after_missing_copy() {
   check "the server runs on the version whose return is impossible" status_is \
-    "server: active $next, previous $version"$'\n'"server: the activation of $next is not finished and waits for a choice: run playdqmj1-install --accept server to keep $next if it answers, --rollback server to return to $version, or server <version> to replace it by a newer version"
+    "server: active $next, previous $version"$'\n'"server: the activation of $next is not finished and waits for a choice: run playdqmj1-install --accept server to keep $next if it answers, or server <version> to replace it by a newer version; --rollback server fails, because $(sed -n 's/^copy=//p' /srv/playdqmj1/pending/server) is missing or damaged"
   check "this version runs on its own database" schema_is 99
   check "the return is not a failure" test "$(systemctl show --property=Result --value playdqmj1-resume.service)" = success
   check "the reason is in the journal" journal_says playdqmj1-resume.service "could not be prepared, the database is left as it is"

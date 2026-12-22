@@ -28,6 +28,7 @@ action=
 component=
 requested=
 requested_version=
+replaces=
 recovering=no
 staging=
 activating=no
@@ -40,6 +41,7 @@ copy=
 moving=
 blocked=
 began=
+replaced=
 prepared=
 
 usage() {
@@ -56,7 +58,8 @@ Installs the latest published release, or the given version, of a component.
 --resume undoes interrupted activations before the services start.
 --status prints the active and the previous version of each component.
 Any other command undoes an interrupted activation first. When the return
-needs a choice, a version newer than the refused one can also replace it.
+waits for a choice and its copy of the database is unusable, a version newer
+than the refused one can replace it.
 USAGE
 }
 
@@ -294,7 +297,7 @@ save_database() {
 write_marker() {
   local marker="$PENDING/$component"
   printf '%s=%s\n' refused "$refused" former "$former" former_previous "$former_previous" \
-    schema "$schema" copy "$copy" moving "$moving" blocked "$blocked" began "$began" > "$marker.new" \
+    schema "$schema" copy "$copy" moving "$moving" blocked "$blocked" began "$began" replaced "$replaced" > "$marker.new" \
     && sync "$marker.new" \
     && mv --no-target-directory "$marker.new" "$marker" \
     && sync "$PENDING"
@@ -306,17 +309,18 @@ clear_marker() {
 }
 
 read_marker() {
-  local name value path='^(/[A-Za-z0-9._/-]+)?$'
-  refused='' former='' former_previous='' schema='' copy='' moving='' blocked='' began=''
+  local name value path='^(/[A-Za-z0-9._/-]+)?$' number='((0|[1-9][0-9]{0,5})\.){2}(0|[1-9][0-9]{0,5})'
+  refused='' former='' former_previous='' schema='' copy='' moving='' blocked='' began='' replaced=''
   while IFS='=' read -r name value; do
     case "$name" in
-      refused | former | former_previous | schema | copy | moving | blocked | began) printf -v "$name" '%s' "$value" ;;
+      refused | former | former_previous | schema | copy | moving | blocked | began | replaced) printf -v "$name" '%s' "$value" ;;
       *) return 1 ;;
     esac
   done < "$PENDING/$component"
   is_version "$refused" || return 1
   [ -z "$former" ] || is_version "$former" || return 1
   [ -z "$former_previous" ] || is_version "$former_previous" || return 1
+  [[ "$replaced" =~ ^(($number)?,($number)?,[0-9]+,/[A-Za-z0-9._/-]+,[1-9][0-9]{0,11})?$ ]] || return 1
   [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]]
 }
 
@@ -432,11 +436,36 @@ prepare_copy() {
   fi
 }
 
+is_sound() {
+  local seen
+  seen=$(sqlite3 -readonly "file:$1?immutable=1" 'PRAGMA integrity_check') && [ "$seen" = ok ]
+}
+
+copy_state() {
+  local parent trial
+  if ! zstd --quiet --test "$copy" 2> /dev/null; then
+    echo unusable
+  elif ! parent=$(state_directory) || ! trial=$(mktemp -d "$(dirname "$parent")/.playdqmj1-restore.XXXXXX"); then
+    echo unchecked
+  else
+    try_copy "$trial/restored" 2> /dev/null
+    rm -rf "${trial:?}"
+  fi
+}
+
+try_copy() {
+  if ! zstd --quiet --decompress "$copy" -o "$1"; then
+    echo unchecked
+  elif is_sound "$1"; then
+    echo sound
+  else
+    echo unusable
+  fi
+}
+
 check_copy() {
-  local directory=$1 restored=$2 seen
-  zstd --quiet --decompress "$copy" -o "$restored" || return 1
-  seen=$(sqlite3 -readonly "file:$restored?immutable=1" 'PRAGMA integrity_check') || return 1
-  [ "$seen" = ok ] || return 1
+  local directory=$1 restored=$2
+  zstd --quiet --decompress "$copy" -o "$restored" && is_sound "$restored" || return 1
   chown --reference="$directory" "$restored" && chmod 0600 "$restored" \
     && sync "$restored" \
     && sync "$(dirname "$restored")"
@@ -559,18 +588,33 @@ revert() {
   answer_again
 }
 
+settle_marker() {
+  if [ -z "$replaced" ]; then
+    clear_marker
+  else
+    refused=$former
+    IFS=, read -r former former_previous schema copy began <<< "$replaced"
+    moving=
+    blocked=yes
+    replaced=
+    write_marker
+  fi
+}
+
 answer_again() {
-  local answers=no
+  local answers=no undone=$refused waited=$replaced
   if [ "$action" = resume ]; then
     answers=unknown
   elif [ -n "$former" ] && start && healthy; then
     answers=yes
   fi
-  if ! clear_marker; then
-    complain "$PENDING/$component could not be removed: the next run returns to ${former:-no version} again"
+  if ! settle_marker; then
+    complain "$PENDING/$component could not be changed: the next run returns from $undone again"
     return 1
   fi
-  if [ -z "$former" ]; then
+  if [ -n "$waited" ]; then
+    complain "$component $undone was refused, the activation of $refused waits for the same choice as before: $(choices)"
+  elif [ -z "$former" ]; then
     complain "$component $refused was refused, no version is active"
   elif [ "$answers" = yes ]; then
     complain "$component $refused was refused, $former is active again"
@@ -597,7 +641,19 @@ finish() {
 }
 
 choices() {
-  echo "run playdqmj1-install --accept $component to keep $refused if it answers, --rollback $component to return to ${former:-no version}, or $component <version> to replace it by a newer version"
+  local found=${1:-$(copy_state)} keep="run playdqmj1-install --accept $component to keep $refused if it answers"
+  case "$found" in
+    sound) echo "$keep, or --rollback $component to return to ${former:-no version}" ;;
+    unusable) echo "$keep, or $component <version> to replace it by a newer version; --rollback $component fails, because $copy is missing or damaged" ;;
+    *) echo "$keep, or --rollback $component to return to ${former:-no version}; $copy could not be checked" ;;
+  esac
+}
+
+require_unusable_copy() {
+  local found
+  found=$(copy_state)
+  [ "$found" = unusable ] \
+    || fail "$component $requested_version cannot replace $refused, whose return is not known to be impossible (copy $found): $(choices "$found")"
 }
 
 recover() {
@@ -606,23 +662,34 @@ recover() {
   recovering=yes
   trap '' INT TERM HUP PIPE
   for component in server web; do
-    if [ -e "$PENDING/$component" ]; then
-      read_interrupted
-      if [ "$blocked" = yes ] && replaces_refused; then
-        say "the activation of $component $refused is given up once $requested_version is ready to replace it"
-        continue
-      fi
-      if [ "$blocked" = yes ] && ! chosen; then
-        fail "the activation of $component $refused waits for a choice: $(choices)"
-      fi
-      say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
-      revert || exit 1
-      recovered+=" $component"
-    fi
+    recover_component
   done
   component=$requested
   recovering=no
   trap 'exit 1' INT TERM HUP PIPE
+}
+
+recover_component() {
+  local waited
+  while [ -e "$PENDING/$component" ]; do
+    read_interrupted
+    waited=$replaced
+    if [ "$blocked" = yes ] && replaces_refused; then
+      require_unusable_copy
+      say "the activation of $component $refused is given up if $requested_version answers"
+      replaces="$former,$former_previous,$schema,$copy,$began"
+      return
+    fi
+    if [ "$blocked" = yes ] && ! chosen; then
+      fail "the activation of $component $refused waits for a choice: $(choices)"
+    fi
+    say "the activation of $component $refused was interrupted, returning to ${former:-no version}"
+    revert || exit 1
+    recovered+=" $component"
+    if [ -n "$waited" ] && chosen; then
+      return
+    fi
+  done
 }
 
 read_interrupted() {
@@ -684,6 +751,7 @@ activate() {
   blocked=
   former=$(version_at "$ROOT/current/$component")
   former_previous=$(version_at "$ROOT/previous/$component")
+  replaced=$replaces
   if [ "$component" = server ]; then
     save_database
   fi
@@ -748,10 +816,12 @@ print_status() {
     echo "$component: active ${current:-none}, previous ${previous:-none}"
     if [ -e "$PENDING/$component" ]; then
       read_marker || fail "$PENDING/$component does not describe an activation"
-      if [ "$blocked" = yes ]; then
+      if [ "$blocked" != yes ]; then
+        echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first"
+      elif [ "$(id -u)" -eq 0 ]; then
         echo "$component: the activation of $refused is not finished and waits for a choice: $(choices)"
       else
-        echo "$component: the activation of $refused is not finished: unless a run is in progress, the next one returns to ${former:-no version} first"
+        echo "$component: the activation of $refused is not finished and waits for a choice: run playdqmj1-install --status as root to list what is possible"
       fi
     fi
   done
