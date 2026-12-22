@@ -34,6 +34,8 @@ systemd-sysusers playdqmj1.conf
 systemd-tmpfiles --create playdqmj1.conf
 ```
 
+`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run these commands again from the new release, set the values below again, then run `systemctl daemon-reload` and restart the units whose file changed.
+
 ## Values of the host
 
 The installed copies hold documentation values. Replace them:
