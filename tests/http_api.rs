@@ -104,6 +104,11 @@ async fn spec(addr: SocketAddr) -> TestResult<Value> {
     let schema = res.json()?;
     assert_eq!(schema["openapi"], "3.1.0");
     res.validate(&schema, path)?;
+    for name in ["Leaderboard", "Statistics", "Status"] {
+        let updated = &schema["components"]["schemas"][name]["properties"]["updatedAt"];
+        let meaning = updated["description"].as_str().unwrap_or_default();
+        assert!(meaning.starts_with("Time of the last change "), "{name}");
+    }
     Ok(schema)
 }
 

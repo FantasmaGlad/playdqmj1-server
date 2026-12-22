@@ -359,6 +359,23 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_standings_keep_their_edition() -> Result<()> {
+        let (store, _commands) = StorageHandle::unserved(1);
+        let boards = Boards::new(&store)?;
+        let edition = Arc::clone(&boards.history.load().current);
+        store.snapshots.store(Arc::new(LeaderboardSnapshots {
+            generation: 1,
+            updated_at_s: 1,
+            ..LeaderboardSnapshots::default()
+        }));
+        assert!(!boards.refresh(&store)?);
+        assert!(Arc::ptr_eq(&edition, &boards.history.load().current));
+        store.snapshots.store(standings(7));
+        assert!(boards.refresh(&store)?);
+        Ok(())
+    }
+
+    #[test]
     fn a_cursor_outlives_its_edition_by_the_announced_minute() -> Result<()> {
         let start = Instant::now();
         let mut history = History {

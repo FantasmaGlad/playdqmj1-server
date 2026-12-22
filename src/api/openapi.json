@@ -1200,7 +1200,8 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time",
-            "pattern": "Z$"
+            "pattern": "Z$",
+            "description": "Time of the last change in the entries or totals of either league."
           },
           "stale": {
             "type": "boolean",
@@ -1240,7 +1241,8 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time",
-            "pattern": "Z$"
+            "pattern": "Z$",
+            "description": "Time of the last change in the entries or totals of either league."
           },
           "stale": {
             "type": "boolean",
