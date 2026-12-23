@@ -1,4 +1,5 @@
 mod batch;
+mod expiry;
 mod inbox;
 mod players;
 mod prune;
@@ -325,6 +326,7 @@ mod tests {
         let timing = writer::WriterTiming {
             batch: Duration::from_millis(10),
             recovery,
+            retention: Duration::MAX,
         };
         StorageHandle::spawn(&StorageLocation::InMemory, 4096, timing, 1)
     }

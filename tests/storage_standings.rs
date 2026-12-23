@@ -19,6 +19,7 @@ fn timing(batch_ms: u64) -> WriterTiming {
     WriterTiming {
         batch: Duration::from_millis(batch_ms),
         recovery: Duration::from_secs(1),
+        retention: Duration::MAX,
     }
 }
 

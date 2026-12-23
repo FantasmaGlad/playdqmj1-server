@@ -41,6 +41,7 @@ fn shared() -> Result<(Arc<LoadedRules>, StorageHandle), ServerError> {
     let timing = WriterTiming {
         batch: Duration::from_millis(50),
         recovery: Duration::from_secs(1),
+        retention: Duration::MAX,
     };
     let rules = LoadedRules::from_files(tables::synthetic())?;
     let storage = StorageHandle::spawn(&StorageLocation::InMemory, 1_024, timing, 64)?;

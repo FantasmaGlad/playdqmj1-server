@@ -38,6 +38,7 @@ pub const DEFAULT_DB_MAX_PAGE_COUNT: u32 = 65_536;
 pub const DEFAULT_DB_BATCH_MS: u64 = 50;
 pub const DEFAULT_DB_RECOVERY_MS: u64 = 1_000;
 pub const DEFAULT_DB_QUEUE_CAPACITY: usize = 4_096;
+pub const DEFAULT_RETENTION_DAYS: u64 = 365;
 pub const DEFAULT_OUTBOUND_QUEUE: usize = 64;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REVISION: &str = env!("PLAYDQMJ1_BUILD_REVISION");
@@ -81,6 +82,7 @@ pub struct ServerConfig {
     pub db_batch_ms: u64,
     pub db_recovery_ms: u64,
     pub db_queue_capacity: usize,
+    pub retention_days: u64,
     pub outbound_queue_capacity: usize,
 }
 
@@ -121,6 +123,7 @@ impl Default for ServerConfig {
             db_batch_ms: DEFAULT_DB_BATCH_MS,
             db_recovery_ms: DEFAULT_DB_RECOVERY_MS,
             db_queue_capacity: DEFAULT_DB_QUEUE_CAPACITY,
+            retention_days: DEFAULT_RETENTION_DAYS,
             outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE,
         }
     }
@@ -348,6 +351,31 @@ mod tests {
             refused.map_err(|err| err.to_string()),
             Err("configuration error: invalid value for PLAYDQMJ1_MAX_ROOMS".to_owned())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_reads_its_name_and_its_retention_from_the_environment() -> Result<(), ServerError>
+    {
+        let started_with = |days: Option<&str>| {
+            let mut cfg = ServerConfig::default();
+            settings::apply_env(&mut cfg, |name| match name {
+                "PLAYDQMJ1_SERVER_NAME" => Some("play.example.org".into()),
+                "PLAYDQMJ1_RETENTION_DAYS" => days.map(OsString::from),
+                _ => None,
+            })?;
+            cfg.validate()?;
+            Ok::<_, ServerError>(cfg)
+        };
+        let defaults = started_with(None)?;
+        assert_eq!(defaults.public_name()?.as_str(), "play.example.org");
+        assert_eq!(defaults.retention_days, 365);
+        for (days, kept) in [("30", 30), ("3650", 3_650)] {
+            assert_eq!(started_with(Some(days))?.retention_days, kept);
+        }
+        for refused in ["29", "3651", "0", "", "-1"] {
+            assert!(started_with(Some(refused)).is_err(), "{refused}");
+        }
         Ok(())
     }
 }

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use playdqmj1_core::proto::{KEY_ID_LEN, KeyId};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -8,16 +10,28 @@ use crate::storage::snapshots::LeagueTotals;
 const PRUNE_BATCH_SIZE: u16 = 256;
 const URGENT_BATCH_SIZE: u16 = 1_024;
 const URGENT_MATCHES: u16 = 4_096;
-const SCAN_SIZE: u16 = 1_024;
 const URGENT_SCAN_SIZE: u16 = 4_096;
 const VACUUM_STEP_PAGES: u32 = 64;
-const ABSENT_PLAYER_GRACE_SECS: u64 = 3_600;
 const PASSING: &str = "p.last_seen_s - p.first_seen_s < 86400 AND";
+const UNRANKED: Scope = Scope {
+    absent_for: Duration::from_hours(1),
+    ranked: false,
+    scanned: 1_024,
+    removed: PRUNE_BATCH_SIZE,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ScanPosition {
     last_seen_s: i64,
     rowid: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Scope {
+    pub absent_for: Duration,
+    pub ranked: bool,
+    pub scanned: u16,
+    pub removed: u16,
 }
 
 struct Usage {
@@ -56,7 +70,7 @@ pub(super) fn prune_if_near_cap(
             PRUNE_BATCH_SIZE
         };
         let matches_are_gone = delete_oldest_matches(&tx, limit)? < usize::from(limit);
-        let reached = remove_unranked(&tx, retention, *position, &mut removal)?;
+        let reached = remove_absent(&tx, retention, *position, UNRANKED, &mut removal)?;
         let lacks_room = || Usage::measure(&tx).map(|usage| usage.reaches(95, max_page_count));
         if matches_are_gone && lacks_room()? {
             remove_recent_unranked(&tx, retention, &mut removal)?;
@@ -65,11 +79,9 @@ pub(super) fn prune_if_near_cap(
             }
         }
         tx.commit()?;
-        *position = reached;
+        *position = reached.unwrap_or_default();
     }
-    for standing in &removal.standings {
-        totals.forget(standing);
-    }
+    removal.leave(totals);
     if usage.free > VACUUM_STEP_PAGES {
         release_free_pages(conn)?;
     }
@@ -105,8 +117,8 @@ pub(super) struct Standing {
 }
 
 #[derive(Default)]
-struct Removal {
-    players: u16,
+pub(super) struct Removal {
+    pub players: u16,
     standings: Vec<Standing>,
 }
 
@@ -118,6 +130,12 @@ impl Candidate {
 }
 
 impl Removal {
+    pub fn leave(&self, totals: &mut LeagueTotals) {
+        for standing in &self.standings {
+            totals.forget(standing);
+        }
+    }
+
     const fn holds(&self, players: u16) -> bool {
         self.players >= players
     }
@@ -143,29 +161,31 @@ impl Removal {
     }
 }
 
-fn remove_unranked(
+pub(super) fn remove_absent(
     tx: &Transaction<'_>,
     retention: &Retention,
     from: ScanPosition,
+    scope: Scope,
     removal: &mut Removal,
-) -> Result<ScanPosition, ServerError> {
+) -> Result<Option<ScanPosition>, ServerError> {
     let scan = Scan {
         filter: "",
         order: "ASC",
-        absent_for: ABSENT_PLAYER_GRACE_SECS,
-        limit: SCAN_SIZE,
+        absent_for: scope.absent_for,
+        limit: scope.scanned,
     };
     let candidates = scan.read(tx, from)?;
     for candidate in &candidates {
-        if !candidate.ranked && candidate.is_absent(retention) {
-            removal.remove(tx, candidate)?;
-            if removal.holds(PRUNE_BATCH_SIZE) {
-                return Ok(candidate.position);
-            }
+        if candidate.ranked && !scope.ranked || !candidate.is_absent(retention) {
+            continue;
+        }
+        removal.remove(tx, candidate)?;
+        if removal.holds(scope.removed) {
+            return Ok(Some(candidate.position));
         }
     }
     let last = candidates.last().filter(|_| scan.is_cut(&candidates));
-    Ok(last.map_or_else(ScanPosition::default, |candidate| candidate.position))
+    Ok(last.map(|candidate| candidate.position))
 }
 
 fn remove_recent_unranked(
@@ -176,7 +196,7 @@ fn remove_recent_unranked(
     let scan = Scan {
         filter: "",
         order: "DESC",
-        absent_for: 0,
+        absent_for: Duration::ZERO,
         limit: URGENT_SCAN_SIZE,
     };
     for candidate in &scan.read(tx, ScanPosition::default())? {
@@ -199,7 +219,7 @@ fn remove_oldest(
     let scan = Scan {
         filter,
         order: "ASC",
-        absent_for: 0,
+        absent_for: Duration::ZERO,
         limit: URGENT_SCAN_SIZE,
     };
     let mut from = ScanPosition::default();
@@ -225,7 +245,7 @@ fn remove_oldest(
 struct Scan {
     filter: &'static str,
     order: &'static str,
-    absent_for: u64,
+    absent_for: Duration,
     limit: u16,
 }
 
@@ -252,7 +272,7 @@ impl Scan {
         from: ScanPosition,
     ) -> Result<Vec<Candidate>, ServerError> {
         let now = crate::auth::unix_timestamp_secs();
-        let seen_before = i64::try_from(now.saturating_sub(self.absent_for)).unwrap_or(0);
+        let seen_before = i64::try_from(now.saturating_sub(self.absent_for.as_secs())).unwrap_or(0);
         let bounds = params![seen_before, from.last_seen_s, from.rowid, self.limit];
         Ok(tx
             .prepare_cached(&self.query())?
@@ -391,7 +411,7 @@ mod tests {
         let retention = Retention::default();
         retention.track(online);
         let (mut conn, pages) = padded_database()?;
-        let recent = crate::auth::unix_timestamp_secs() - ABSENT_PLAYER_GRACE_SECS / 2;
+        let recent = crate::auth::unix_timestamp_secs() - UNRANKED.absent_for.as_secs() / 2;
         insert_player(&conn, 1, 100, SETTLED_SECS, 1)?;
         insert_player(&conn, 2, 100, SETTLED_SECS - 1, 200)?;
         insert_player(&conn, ONLINE, 100, 0, 1)?;
@@ -449,7 +469,7 @@ mod tests {
         let retention = Retention::default();
         retention.track(ConnectionLimiter::new(1, 1, 1));
         let (mut conn, pages) = padded_database()?;
-        let recent = crate::auth::unix_timestamp_secs() - ABSENT_PLAYER_GRACE_SECS / 2;
+        let recent = crate::auth::unix_timestamp_secs() - UNRANKED.absent_for.as_secs() / 2;
         insert_player(&conn, 1, 100, 0, 1)?;
         for id in 2..=LOGINS {
             insert_player(&conn, id, recent, 0, 0)?;
@@ -470,7 +490,7 @@ mod tests {
         let scan = Scan {
             filter: PASSING,
             order: "ASC",
-            absent_for: 0,
+            absent_for: Duration::ZERO,
             limit: 1,
         };
         let plan: String = conn.query_row(

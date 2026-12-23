@@ -28,6 +28,7 @@ fn open_with_batches_of(
     let timing = WriterTiming {
         batch,
         recovery: Duration::from_millis(100),
+        retention: Duration::MAX,
     };
     let location = StorageLocation::File(folder.database());
     Ok(StorageHandle::spawn(

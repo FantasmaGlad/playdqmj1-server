@@ -224,6 +224,13 @@ static SETTINGS: &[Setting] = &[
         role: "Delay for open connections on shutdown",
         kind: Kind::Number(number!(shutdown_timeout_secs, 1, 60)),
     },
+    Setting {
+        flag: "--retention-days",
+        variable: "PLAYDQMJ1_RETENTION_DAYS",
+        value: "<days>",
+        role: "Days without a login after which a player is erased with its ratings",
+        kind: Kind::Number(number!(retention_days, 30, 3_650)),
+    },
 ];
 
 static FIXED: &[Number] = &[

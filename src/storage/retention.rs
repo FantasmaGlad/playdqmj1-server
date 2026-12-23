@@ -25,6 +25,10 @@ impl Retention {
         }
     }
 
+    pub(super) fn sees_connections(&self) -> bool {
+        self.online.get().is_some()
+    }
+
     pub(super) fn hold(self: &Arc<Self>, players: [KeyId; 2]) -> Result<Hold, ServerError> {
         let mut awaiting = self
             .awaiting
