@@ -139,7 +139,7 @@ A closed terminal does not stop an activation, and Ctrl-C returns to the former 
 
 A new version, a return or a restoration of the server stops it. No match begins from then on. A match that ends within 30 seconds, the default of `PLAYDQMJ1_DRAIN_TIMEOUT_SECS`, is ranked as usual. The others then end without a winner and change no rating. Every player receives the close code 1001.
 
-An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
+An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, which leaves the database as it is, and the active one is kept. That version runs again only together with a copy of the database made before the migration: neither goes back without the other.
 
 ## Interrupted activation
 
@@ -200,6 +200,25 @@ A clock that is behind the last recorded date, or more than two days ahead of it
 
 The unit is ordered after `time-sync.target`. This target waits for a synchronized clock only when `systemd-time-wait-sync.service` is enabled. The server then does not start before a time server has answered, which the firewall refuses to one of the local network.
 
+## Match seeds
+
+The seed of a match fixes its draws. `/api/v1/matches/<number>/seed` serves it once it is public. Until then, the answer is the one given for an unknown match.
+
+The server computes a seed from the number of the match and from a secret key. Each hour has two keys, one for the queue and one for the rooms. A key is public 24 hours after the last moment at which a match of its hour, or the last rematch of its room, can end. That moment follows the turn and rematch timeouts that ran when the key was drawn, and other settings after a restart do not change it. With the default settings, the longest waits are:
+
+| Match | Longest wait after its start |
+| :--- | :--- |
+| Queue | 27 hours and 30 minutes |
+| Room | 66 hours |
+
+An hour with more than two million matches of the queue or of the rooms ends early, and the next one can then last two hours: the waits are an hour longer.
+
+Once a key is public, every number of its hour answers, even one that was never played. A seed therefore proves nothing about the existence of a match. The commitment that the players received at the start of the match proves its seed.
+
+The waits count the time during which the server runs, not the date of the host. A clock that is late, ahead or corrected publishes nothing early. In the other direction, a stop delays the seeds by its duration, and a cut by up to one more minute. The clock of the host only gives the high part of the match numbers: a clock set back after a restoration can give again the numbers of matches that the restored copy does not know.
+
+A key is drawn and written an hour before its use. When the storage refuses it, the server keeps it in memory, uses it and tries again. The journal gives the error `seed keys not written`, then `seed keys written at last`, or at the stop `seed keys never written`: the matches of these hours then have no proof. Both errors give the number from which the matches of each key start. A match that a cut interrupts keeps its proof. The keys take about one megabyte per year and are never removed.
+
 ## Cloudflare ranges
 
 `playdqmj1-cloudflare.timer` reads the published ranges once per day and loads them in the firewall and in nginx. The former ranges stay when the firewall is not loaded, when a list holds a range that is not public, or when more than half of the ranges in use are missing from it. Messages are in `journalctl --unit playdqmj1-cloudflare.service`.
@@ -211,6 +230,8 @@ The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/ngin
 ## Backups
 
 `playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest and the copy that an interrupted activation needs.
+
+A copy holds [seed keys](#match-seeds) that are still secret: with it, a player knows the draws of a match in progress. Show it to nobody before the server has run for 67 hours after the copy was made, or longer with longer timeouts. The same holds for the databases that a return or a restoration moves to `/var/lib/private`. A restoration loses the keys drawn after the copy, and the proof of their matches.
 
 To restore the newest copy, or the one named in `copy`:
 
