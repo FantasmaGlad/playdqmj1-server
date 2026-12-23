@@ -13,6 +13,7 @@ use crate::storage::retention::Retention;
 use crate::storage::snapshots::LeagueTotals;
 
 const REFUSAL_PAUSE: Duration = Duration::from_hours(1);
+const JOURNAL_PAUSE: Duration = Duration::from_mins(1);
 const BATCH_SIZE: u16 = 64;
 const MATCHES_READ: u16 = 1_024;
 const ERASED_PLAYER: [u8; KEY_ID_LEN] = [0; KEY_ID_LEN];
@@ -99,7 +100,7 @@ impl Expiry {
             }
             Stage::Journal => {
                 tracing::info!("journal still read, erased players remain in it");
-                self.retry_later(now);
+                self.due = now + JOURNAL_PAUSE;
             }
         }
         Ok(Step::Kept)
@@ -297,7 +298,7 @@ mod tests {
         while expiry.due() == start {
             expiry.advance(&mut conn, &retention, &mut totals, (start, today))?;
         }
-        let later = start + RETRY;
+        let later = start + JOURNAL_PAUSE;
         assert_eq!(expiry.due(), later);
         assert!(journal()? > 0);
         reader.execute_batch("COMMIT")?;
