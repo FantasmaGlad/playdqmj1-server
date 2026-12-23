@@ -9,7 +9,8 @@ use tokio::sync::{mpsc, watch};
 use crate::config::StorageLocation;
 use crate::error::ServerError;
 use crate::storage::batch::apply_batch;
-use crate::storage::expiry::Expiry;
+use crate::storage::days;
+use crate::storage::expiry::{Expiry, Step};
 use crate::storage::inbox::Inbox;
 use crate::storage::prune::{ScanPosition, prune_if_near_cap};
 use crate::storage::publisher::Publisher;
@@ -59,7 +60,7 @@ pub fn spawn_writer(
         refused_since: None,
         unpublished: None,
         publish_due: Instant::now(),
-        expiry: Expiry::new(timing.retention, Instant::now()),
+        expiry: Expiry::new(timing.retention, timing.recovery, Instant::now()),
     };
     let handle = thread::Builder::new()
         .name("playdqmj1-db-writer".to_string())
@@ -200,16 +201,21 @@ impl Writer {
             conn, retention, ..
         } = &mut self.database;
         if !retention.sees_connections() {
-            return self.expiry.postpone(now + self.timing.recovery);
+            return self.expiry.retry_later(now);
         }
         let totals = &mut self.publisher.totals;
-        match self.expiry.advance(conn, retention, totals, now) {
-            Ok(false) => {}
-            Ok(true) => {
+        match self
+            .expiry
+            .advance(conn, retention, totals, (now, days::today()))
+        {
+            Ok(Step::Kept) => {}
+            Ok(Step::Erased) => {
                 self.unpublished
                     .get_or_insert_with(|| self.health.error_count());
             }
+            Ok(Step::Refused) => self.health.postponed.clock.increment(),
             Err(err) => {
+                self.health.postponed.storage.increment();
                 tracing::warn!(error = %err, "absent players not erased");
                 self.expiry.retry_later(now);
             }

@@ -68,6 +68,7 @@ async fn a_player_absent_for_too_long_is_erased_with_its_ratings() -> TestResult
     editions.mark_unchanged();
     let online = ConnectionLimiter::new(8, 8, 1);
     let _lease = online.try_acquire_key(connected.key_id).ok_or("lease")?;
+    folder.record_days(30, unix_timestamp_secs())?;
     store.protect_connected(online);
     tokio::time::timeout(common::PATIENCE, editions.changed()).await??;
     let board = &store.snapshots().vanilla;
@@ -82,6 +83,54 @@ async fn a_player_absent_for_too_long_is_erased_with_its_ratings() -> TestResult
     let database = rusqlite::Connection::open(folder.database())?;
     let left: i64 = database.query_row("SELECT COUNT(*) FROM players", [], |row| row.get(0))?;
     assert_eq!(left, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_clock_leaves_no_wrong_login_date() -> TestResult {
+    let folder = Folder::new()?;
+    let store = open(&folder)?;
+    let today = unix_timestamp_secs();
+    folder.record_days(0, today)?;
+    let login = |seen_at_s| PlayerUpsert {
+        seen_at_s,
+        ..player(1, 0)
+    };
+    let database = rusqlite::Connection::open(folder.database())?;
+    let last_seen = || -> TestResult<u64> {
+        let query = "SELECT last_seen_s FROM players";
+        Ok(u64::try_from(
+            database.query_row(query, [], |row| row.get::<_, i64>(0))?,
+        )?)
+    };
+    let credible = today + 2 * 86_400;
+    for (clock, stored) in [
+        (today + 60, today + 60),
+        (today - 400 * 86_400, today + 60),
+        (today + 400 * 86_400, credible),
+    ] {
+        store.try_upsert_player(login(clock))?.await?;
+        assert_eq!(last_seen()?, stored);
+    }
+    let future = i64::try_from(credible + 1)?;
+    database.execute("UPDATE players SET last_seen_s = ?1", [future])?;
+    store.try_upsert_player(login(today + 120))?.await?;
+    assert_eq!(last_seen()?, today + 120);
+    database.execute("DELETE FROM players", [])?;
+    let players = [login(today + 400 * 86_400), login(0)];
+    let record = MatchRecord {
+        match_id: 1,
+        league: League::Vanilla,
+        players,
+        winner_side: 0,
+        end_reason: MatchEndReason::Knockout,
+        turns: 1,
+        winning_species: [Some(1), None, None],
+        finished_at_s: 1,
+    };
+    store.try_record_match(record)?.await?;
+    assert_eq!(last_seen()?, credible);
+    store.shutdown().await?;
     Ok(())
 }
 
@@ -150,6 +199,7 @@ async fn an_erased_player_leaves_no_trace_and_its_opponents_keep_their_matches()
     store_crowd(&store).await?;
     let journal = folder.path().join("state.sqlite3-wal");
     assert!(std::fs::metadata(&journal)?.len() > 0);
+    folder.record_days(30, unix_timestamp_secs())?;
     store.protect_connected(ConnectionLimiter::new(8, 8, 1));
     let emptied = || std::fs::metadata(&journal).is_ok_and(|file| file.len() == 0);
     common::wait_until(emptied).await?;

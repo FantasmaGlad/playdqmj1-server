@@ -40,6 +40,10 @@ impl Api {
         page.gauge("playdqmj1_active_matches", self.hub.active_match_count())?;
         page.gauge("playdqmj1_storage_queue_depth", self.storage.queue_depth())?;
         page.counter("playdqmj1_storage_errors", self.storage.error_count())?;
+        page.causes(
+            "playdqmj1_erasures_postponed",
+            &self.storage.postponements(),
+        )?;
         page.counter("playdqmj1_api_requests", self.requests.value())?;
         page.counter("playdqmj1_api_limited", self.limited.value())?;
         page.counter("playdqmj1_api_failures", self.failures.value())?;

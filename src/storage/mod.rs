@@ -1,4 +1,5 @@
 mod batch;
+mod days;
 mod expiry;
 mod inbox;
 mod players;
@@ -223,6 +224,14 @@ impl StorageHandle {
         self.health.refused.value()
     }
 
+    pub(crate) fn postponements(&self) -> [(&'static str, u64); 2] {
+        let postponed = &self.health.postponed;
+        [
+            ("clock", postponed.clock.value()),
+            ("storage", postponed.storage.value()),
+        ]
+    }
+
     pub(crate) fn durations(&self) -> &Durations {
         &self.health.durations
     }
@@ -241,7 +250,14 @@ struct Health {
     errors: AtomicU64,
     recovered: AtomicU64,
     refused: Counter,
+    postponed: Postponements,
     durations: Durations,
+}
+
+#[derive(Default, Debug)]
+struct Postponements {
+    clock: Counter,
+    storage: Counter,
 }
 
 #[derive(Default, Debug)]

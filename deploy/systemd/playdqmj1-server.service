@@ -1,7 +1,7 @@
 [Unit]
 Description=PlayDQMJ1 multiplayer server
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 AssertFileIsExecutable=/srv/playdqmj1/current/server/playdqmj1-server
 
 [Service]

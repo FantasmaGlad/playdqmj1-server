@@ -4,6 +4,7 @@ use playdqmj1_core::proto::{KEY_ID_LEN, KeyId};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::error::ServerError;
+use crate::storage::days;
 use crate::storage::retention::Retention;
 use crate::storage::snapshots::LeagueTotals;
 
@@ -14,12 +15,8 @@ const URGENT_SCAN_SIZE: u16 = 4_096;
 const LONG_ABSENCE: Duration = Duration::from_hours(90 * 24);
 const VACUUM_STEP_PAGES: u32 = 64;
 const PASSING: &str = "p.last_seen_s - p.first_seen_s < 86400 AND";
-const UNRANKED: Scope = Scope {
-    absent_for: Duration::from_hours(1),
-    ranked: false,
-    scanned: 1_024,
-    removed: PRUNE_BATCH_SIZE,
-};
+const SHORT_ABSENCE_SECS: i64 = 3_600;
+const ANY_DATE: i64 = i64::MAX;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ScanPosition {
@@ -27,9 +24,18 @@ pub(super) struct ScanPosition {
     rowid: i64,
 }
 
+impl ScanPosition {
+    pub const fn after(last_seen_s: i64) -> Self {
+        Self {
+            last_seen_s,
+            rowid: i64::MAX,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Scope {
-    pub absent_for: Duration,
+    pub seen_before: i64,
     pub ranked: bool,
     pub scanned: u16,
     pub removed: u16,
@@ -71,12 +77,13 @@ pub(super) fn prune_if_near_cap(
             PRUNE_BATCH_SIZE
         };
         let matches_are_gone = delete_oldest_matches(&tx, limit)? < usize::from(limit);
-        let reached = remove_absent(&tx, retention, *position, UNRANKED, &mut removal)?;
+        let reached = remove_absent(&tx, retention, *position, unranked(&tx)?, &mut removal)?;
         let lacks_room = || Usage::measure(&tx).map(|usage| usage.reaches(95, max_page_count));
         if matches_are_gone && lacks_room()? {
             remove_recent_unranked(&tx, retention, &mut removal)?;
-            let long_absent = ("", LONG_ABSENCE);
-            for scope in [long_absent, (PASSING, Duration::ZERO), ("", Duration::ZERO)] {
+            let long_absent = days::window(&tx, LONG_ABSENCE)?.map(|days| ("", days.earliest));
+            let others = [(PASSING, ANY_DATE), ("", ANY_DATE)];
+            for scope in long_absent.into_iter().chain(others) {
                 if !lacks_room()? || remove_oldest(&tx, retention, scope, &mut removal)? {
                     break;
                 }
@@ -90,6 +97,16 @@ pub(super) fn prune_if_near_cap(
         release_free_pages(conn)?;
     }
     Ok(!removal.standings.is_empty())
+}
+
+fn unranked(tx: &Transaction<'_>) -> Result<Scope, ServerError> {
+    let known = days::latest_activity(tx)?.unwrap_or(i64::MIN);
+    Ok(Scope {
+        seen_before: known.min(days::today()).saturating_sub(SHORT_ABSENCE_SECS),
+        ranked: false,
+        scanned: 1_024,
+        removed: PRUNE_BATCH_SIZE,
+    })
 }
 
 fn release_free_pages(conn: &Connection) -> Result<(), ServerError> {
@@ -175,7 +192,7 @@ pub(super) fn remove_absent(
     let scan = Scan {
         filter: "",
         order: "ASC",
-        absent_for: scope.absent_for,
+        seen_before: scope.seen_before,
         limit: scope.scanned,
     };
     let candidates = scan.read(tx, from)?;
@@ -200,7 +217,7 @@ fn remove_recent_unranked(
     let scan = Scan {
         filter: "",
         order: "DESC",
-        absent_for: Duration::ZERO,
+        seen_before: ANY_DATE,
         limit: URGENT_SCAN_SIZE,
     };
     for candidate in &scan.read(tx, ScanPosition::default())? {
@@ -217,13 +234,13 @@ fn remove_recent_unranked(
 fn remove_oldest(
     tx: &Transaction<'_>,
     retention: &Retention,
-    (filter, absent_for): (&'static str, Duration),
+    (filter, seen_before): (&'static str, i64),
     removal: &mut Removal,
 ) -> Result<bool, ServerError> {
     let scan = Scan {
         filter,
         order: "ASC",
-        absent_for,
+        seen_before,
         limit: URGENT_SCAN_SIZE,
     };
     let mut from = ScanPosition::default();
@@ -249,7 +266,7 @@ fn remove_oldest(
 struct Scan {
     filter: &'static str,
     order: &'static str,
-    absent_for: Duration,
+    seen_before: i64,
     limit: u16,
 }
 
@@ -275,9 +292,7 @@ impl Scan {
         tx: &Transaction<'_>,
         from: ScanPosition,
     ) -> Result<Vec<Candidate>, ServerError> {
-        let now = crate::auth::unix_timestamp_secs();
-        let seen_before = i64::try_from(now.saturating_sub(self.absent_for.as_secs())).unwrap_or(0);
-        let bounds = params![seen_before, from.last_seen_s, from.rowid, self.limit];
+        let bounds = params![self.seen_before, from.last_seen_s, from.rowid, self.limit];
         Ok(tx
             .prepare_cached(&self.query())?
             .query_map(bounds, |row| {
@@ -348,6 +363,7 @@ mod tests {
              SELECT 1, key_id, 1000, 1, 0, 0, 1, randomblob(16) FROM players WHERE last_seen_s <= ?1",
             [RANKED],
         )?;
+        days::record_past(&conn, 0)?;
         let retention = Arc::new(Retention::default());
         retention.track(ConnectionLimiter::new(1, 1, 1));
         let players = "SELECT COUNT(*) FROM players";
@@ -375,6 +391,7 @@ mod tests {
              SELECT CAST(printf('%016d', n) AS BLOB), n, 1, 'P', n, n FROM seed",
             [UNRANKED_PLAYERS],
         )?;
+        days::record_past(&conn, 0)?;
         let retention = Retention::default();
         retention.track(ConnectionLimiter::new(1, 1, 1));
         let mut position = ScanPosition::default();
@@ -390,12 +407,11 @@ mod tests {
     fn insert_player(
         conn: &Connection,
         id: u8,
-        last_seen_s: u64,
+        last_seen_s: i64,
         followed_for: i64,
         draws: u32,
     ) -> Result<(), ServerError> {
         let key = [id; KEY_ID_LEN];
-        let last_seen_s = i64::try_from(last_seen_s).unwrap_or(i64::MAX);
         conn.execute(
             "INSERT INTO players VALUES (?1, ?1, 1, 'P', ?2, ?3)",
             params![key, last_seen_s - followed_for, last_seen_s],
@@ -438,8 +454,9 @@ mod tests {
         let retention = Retention::default();
         retention.track(online);
         let (mut conn, pages) = padded_database()?;
-        let recent = crate::auth::unix_timestamp_secs() - UNRANKED.absent_for.as_secs() / 2;
-        let long_ago = crate::auth::unix_timestamp_secs() - LONG_ABSENCE.as_secs();
+        days::record_past(&conn, 90)?;
+        let recent = days::today() - SHORT_ABSENCE_SECS / 2;
+        let long_ago = days::today() - 90 * days::DAY_SECS;
         insert_player(&conn, 1, long_ago - 60, SETTLED_SECS, 200)?;
         insert_player(&conn, 2, recent, SETTLED_SECS - 1, 200)?;
         insert_player(&conn, ONLINE, 100, 0, 1)?;
@@ -461,6 +478,26 @@ mod tests {
             assert_eq!(pruned, unranked, "{percent}");
             assert_eq!(remaining(&conn)?, kept, "{percent}");
             assert_eq!(totals, LeagueTotals::load(&conn)?, "{percent}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_clock_makes_nobody_long_absent() -> Result<(), ServerError> {
+        let (mut conn, pages) = padded_database()?;
+        let last_day = days::today() - 366 * days::DAY_SECS;
+        days::record(&conn, last_day)?;
+        insert_player(&conn, 1, last_day, SETTLED_SECS, 1)?;
+        insert_player(&conn, 2, last_day, 0, 1)?;
+        insert_player(&conn, 3, last_day, 0, 0)?;
+        let retention = Retention::default();
+        retention.track(ConnectionLimiter::new(1, 1, 1));
+        let mut totals = LeagueTotals::load(&conn)?;
+        let mut position = ScanPosition::default();
+        for (percent, kept) in [(90, vec![1, 2, 3]), (100, vec![1])] {
+            let cap = pages * 100 / percent;
+            prune_if_near_cap(&mut conn, cap, &retention, &mut position, &mut totals)?;
+            assert_eq!(remaining(&conn)?, kept, "{percent}");
         }
         Ok(())
     }
@@ -498,7 +535,7 @@ mod tests {
         let retention = Retention::default();
         retention.track(ConnectionLimiter::new(1, 1, 1));
         let (mut conn, pages) = padded_database()?;
-        let recent = crate::auth::unix_timestamp_secs() - UNRANKED.absent_for.as_secs() / 2;
+        let recent = days::today() - SHORT_ABSENCE_SECS / 2;
         insert_player(&conn, 1, 100, 0, 1)?;
         for id in 2..=LOGINS {
             insert_player(&conn, id, recent, 0, 0)?;
@@ -517,7 +554,6 @@ mod tests {
     fn players_beyond_the_first_window_are_reached() -> Result<(), ServerError> {
         let mut conn = database(4_096)?;
         let window = u32::from(URGENT_SCAN_SIZE);
-        let now = crate::auth::unix_timestamp_secs();
         conn.execute(
             "WITH RECURSIVE seed(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seed WHERE n <= ?1)
              INSERT INTO players
@@ -529,7 +565,7 @@ mod tests {
             "INSERT INTO league_ratings (league, key_id, rating, wins, losses, draws, updated_at_s, public_id)
              SELECT 1, key_id, 1000, 1, 0, 0, 1, randomblob(16) FROM players;",
         )?;
-        insert_player(&conn, 200, now - UNRANKED.absent_for.as_secs() / 2, 0, 0)?;
+        insert_player(&conn, 200, days::today() - SHORT_ABSENCE_SECS / 2, 0, 0)?;
         let online = ConnectionLimiter::new(1, 1, 1);
         let connected = (1..=window).filter_map(|n| {
             let key = <[u8; KEY_ID_LEN]>::try_from(format!("{n:016}").as_bytes()).ok()?;
@@ -555,7 +591,7 @@ mod tests {
         let scan = Scan {
             filter: PASSING,
             order: "ASC",
-            absent_for: Duration::ZERO,
+            seen_before: ANY_DATE,
             limit: 1,
         };
         let plan: String = conn.query_row(

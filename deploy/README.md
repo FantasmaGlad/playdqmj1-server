@@ -187,9 +187,17 @@ If a database is half moved and the move cannot be finished, no version is activ
 | Variable | Value |
 | :--- | :--- |
 | `PLAYDQMJ1_SERVER_NAME` | Required, without a default. Host of the address that players open, in lowercase, followed by `:` and the port when it is neither 80 nor 443. A login signed for another name is refused. `playdqmj1-install server` refuses a host where it is missing, before it stops the running version |
-| `PLAYDQMJ1_RETENTION_DAYS` | Optional, 365 by default, from 30 to 3650. Days without a login after which a player is erased with its ratings, and its key replaced in its matches. The copies in `/var/backups/playdqmj1` made before keep it until they are removed |
+| `PLAYDQMJ1_RETENTION_DAYS` | Optional, 365 by default, from 30 to 3650. Days without a login after which a player is erased with its ratings, and its key replaced in its matches, as given under [Clock](#clock). The copies in `/var/backups/playdqmj1` made before keep it until they are removed |
 
 The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
+
+## Clock
+
+The server never erases a player on the date of the host alone. Its database records one date per day of service, and a player is erased when as many days as `PLAYDQMJ1_RETENTION_DAYS` have been recorded since its last login. The days during which the server is stopped do not count.
+
+A clock that is behind the last recorded date, or more than two days ahead of it, erases nobody. The server writes `clock too far from the last recorded day` to its journal as an error, adds one to `playdqmj1_erasures_postponed_total{cause="clock"}` in `/metrics`, and tries again every hour. It goes on with the erasures as soon as the clock is right, or once the server has run for a day with this clock. A server that was stopped for months therefore needs no command. A wrong clock that is kept erases no player before its days are recorded.
+
+The unit is ordered after `time-sync.target`. This target waits for a synchronized clock only when `systemd-time-wait-sync.service` is enabled. The server then does not start before a time server has answered, which the firewall refuses to one of the local network.
 
 ## Cloudflare ranges
 

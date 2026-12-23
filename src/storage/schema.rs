@@ -129,7 +129,11 @@ fn create_tables(conn: &Connection) -> Result<(), ServerError> {
             finished_at_s INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_matches_finished
-            ON matches (finished_at_s ASC);",
+            ON matches (finished_at_s ASC);
+        CREATE TABLE IF NOT EXISTS recorded_days (
+            day INTEGER PRIMARY KEY,
+            seen_at_s INTEGER NOT NULL
+        );",
     )?;
     Ok(())
 }

@@ -157,6 +157,17 @@ impl Folder {
         Ok(())
     }
 
+    pub fn record_days(&self, days: u32, newest_s: u64) -> TestResult {
+        let database = rusqlite::Connection::open(self.database())?;
+        database.busy_timeout(PATIENCE)?;
+        database.execute(
+            "WITH RECURSIVE ago(days) AS (SELECT ?1 UNION ALL SELECT days - 1 FROM ago WHERE days > 0)
+             INSERT INTO recorded_days (seen_at_s) SELECT ?2 - days * 86400 FROM ago",
+            rusqlite::params![days, i64::try_from(newest_s)?],
+        )?;
+        Ok(())
+    }
+
     pub fn lock_database(&self) -> TestResult<rusqlite::Connection> {
         let external = rusqlite::Connection::open(self.database())?;
         external.execute_batch("BEGIN IMMEDIATE")?;

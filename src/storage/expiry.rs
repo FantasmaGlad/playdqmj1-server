@@ -1,40 +1,58 @@
+#[cfg(test)]
+mod clocks;
+
 use std::time::{Duration, Instant};
 
 use playdqmj1_core::proto::KEY_ID_LEN;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::error::ServerError;
+use crate::storage::days::{self, DAY, DAY_SECS, TOLERANCE_SECS, Window, last_credible};
 use crate::storage::prune::{Removal, ScanPosition, Scope, remove_absent};
 use crate::storage::retention::Retention;
 use crate::storage::snapshots::LeagueTotals;
 
-const RUN_INTERVAL: Duration = Duration::from_hours(24);
-const RETRY_PAUSE: Duration = Duration::from_secs(60);
+const REFUSAL_PAUSE: Duration = Duration::from_hours(1);
 const BATCH_SIZE: u16 = 64;
 const MATCHES_READ: u16 = 1_024;
 const ERASED_PLAYER: [u8; KEY_ID_LEN] = [0; KEY_ID_LEN];
 
 #[derive(Debug, Clone, Copy)]
 enum Stage {
-    Players(ScanPosition),
+    Day,
+    Absent { from: ScanPosition, window: Window },
+    Future { from: ScanPosition },
     Matches { after: i64 },
     Journal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    Kept,
+    Erased,
+    Refused,
 }
 
 #[derive(Debug)]
 pub(super) struct Expiry {
     max_absence: Duration,
+    retry: Duration,
     due: Instant,
+    next_day: Instant,
+    doubted_since: Option<Instant>,
     stage: Stage,
     erased: u64,
 }
 
 impl Expiry {
-    pub fn new(max_absence: Duration, now: Instant) -> Self {
+    pub const fn new(max_absence: Duration, retry: Duration, now: Instant) -> Self {
         Self {
             max_absence,
+            retry,
             due: now,
-            stage: Stage::Players(ScanPosition::default()),
+            next_day: now,
+            doubted_since: None,
+            stage: Stage::Day,
             erased: 0,
         }
     }
@@ -43,12 +61,8 @@ impl Expiry {
         self.due
     }
 
-    pub const fn postpone(&mut self, until: Instant) {
-        self.due = until;
-    }
-
     pub fn retry_later(&mut self, now: Instant) {
-        self.due = now + RETRY_PAUSE;
+        self.due = now + self.retry;
     }
 
     pub fn advance(
@@ -56,34 +70,91 @@ impl Expiry {
         conn: &mut Connection,
         retention: &Retention,
         totals: &mut LeagueTotals,
-        now: Instant,
-    ) -> Result<bool, ServerError> {
+        (now, date): (Instant, i64),
+    ) -> Result<Step, ServerError> {
         match self.stage {
-            Stage::Players(from) => return self.erase_players(conn, retention, totals, from),
+            Stage::Day => return self.open_day(conn, now, date),
+            Stage::Absent { from, window } => {
+                let next = self.erase(conn, retention, totals, from, window.earliest)?;
+                let Some(from) = next else {
+                    let from = ScanPosition::after(last_credible(window.latest));
+                    return Ok(self.finish(Stage::Future { from }));
+                };
+                self.stage = Stage::Absent { from, window };
+            }
+            Stage::Future { from } => {
+                let next = self.erase(conn, retention, totals, from, i64::MAX)?;
+                let Some(from) = next else {
+                    return Ok(self.finish(Stage::Matches { after: i64::MIN }));
+                };
+                self.stage = Stage::Future { from };
+            }
             Stage::Matches { after } => {
                 let last = forget_erased_players(conn, after)?;
                 self.stage = last.map_or(Stage::Journal, |after| Stage::Matches { after });
             }
             Stage::Journal if empty_journal(conn)? => {
-                *self = Self::new(self.max_absence, now + RUN_INTERVAL);
+                self.stage = Stage::Day;
+                self.due = self.next_day;
             }
             Stage::Journal => {
                 tracing::info!("journal still read, erased players remain in it");
                 self.retry_later(now);
             }
         }
-        Ok(false)
+        Ok(Step::Kept)
     }
 
-    fn erase_players(
+    fn open_day(
+        &mut self,
+        conn: &Connection,
+        now: Instant,
+        date: i64,
+    ) -> Result<Step, ServerError> {
+        let latest = days::latest(conn)?;
+        let gap = latest.map_or(DAY_SECS, |latest| date.saturating_sub(latest));
+        if !(0..=TOLERANCE_SECS).contains(&gap) && !self.is_confirmed(now) {
+            tracing::error!(
+                date,
+                latest,
+                "clock too far from the last recorded day, no player erased"
+            );
+            self.due = now + REFUSAL_PAUSE;
+            return Ok(Step::Refused);
+        }
+        let left = if (0..DAY_SECS).contains(&gap) {
+            Duration::from_secs((DAY_SECS - gap).unsigned_abs())
+        } else {
+            days::record(conn, date)?;
+            DAY
+        };
+        self.next_day = now + left;
+        self.doubted_since = None;
+        self.stage = days::window(conn, self.max_absence)?.map_or(
+            Stage::Matches { after: i64::MIN },
+            |window| Stage::Absent {
+                from: ScanPosition::default(),
+                window,
+            },
+        );
+        Ok(Step::Kept)
+    }
+
+    fn is_confirmed(&mut self, now: Instant) -> bool {
+        let since = *self.doubted_since.get_or_insert(now);
+        now.duration_since(since) >= DAY
+    }
+
+    fn erase(
         &mut self,
         conn: &mut Connection,
         retention: &Retention,
         totals: &mut LeagueTotals,
         from: ScanPosition,
-    ) -> Result<bool, ServerError> {
+        seen_before: i64,
+    ) -> Result<Option<ScanPosition>, ServerError> {
         let scope = Scope {
-            absent_for: self.max_absence,
+            seen_before,
             ranked: true,
             scanned: BATCH_SIZE,
             removed: BATCH_SIZE,
@@ -94,16 +165,17 @@ impl Expiry {
         tx.commit()?;
         removal.leave(totals);
         self.erased += u64::from(removal.players);
-        if let Some(position) = next {
-            self.stage = Stage::Players(position);
-            return Ok(false);
+        Ok(next)
+    }
+
+    fn finish(&mut self, next: Stage) -> Step {
+        self.stage = next;
+        let players = std::mem::take(&mut self.erased);
+        if players == 0 {
+            return Step::Kept;
         }
-        let players = self.erased;
-        if players > 0 {
-            tracing::info!(players, "absent players erased");
-        }
-        self.stage = Stage::Matches { after: i64::MIN };
-        Ok(players > 0)
+        tracing::info!(players, "absent players erased");
+        Step::Erased
     }
 }
 
@@ -147,6 +219,7 @@ mod tests {
     use crate::storage::schema::configure_and_migrate;
 
     const YEAR: Duration = Duration::from_hours(365 * 24);
+    const RETRY: Duration = Duration::from_secs(1);
     const ABSENT: u32 = 1_000;
 
     #[test]
@@ -172,21 +245,31 @@ mod tests {
             Ok(conn.query_row(&query, [], |row| row.get(0))?)
         };
         let start = Instant::now();
-        let mut expiry = Expiry::new(YEAR, start);
+        days::record_past(&conn, 365)?;
+        let clock = (start, days::latest(&conn)?.unwrap_or_default());
+        let mut expiry = Expiry::new(YEAR, RETRY, start);
         let mut totals = LeagueTotals::load(&conn)?;
+        let mut advance = |conn: &mut Connection, totals: &mut LeagueTotals| {
+            let step = expiry.advance(conn, &retention, totals, clock);
+            step.map(|step| (step == Step::Erased, expiry.due()))
+        };
+        assert_eq!(advance(&mut conn, &mut totals)?, (false, start));
         for step in 1..=ABSENT.div_ceil(BATCH_SIZE.into()) {
-            assert_eq!(expiry.due(), start);
             let left = ABSENT.saturating_sub(step * u32::from(BATCH_SIZE));
-            let erased = expiry.advance(&mut conn, &retention, &mut totals, start)?;
-            assert_eq!((erased, count(&conn, "players")?), (left == 0, left + 2));
+            let (erased, due) = advance(&mut conn, &mut totals)?;
+            assert_eq!((erased, due), (left == 0, start));
+            assert_eq!(count(&conn, "players")?, left + 2);
             assert_eq!(totals, LeagueTotals::load(&conn)?);
         }
-        while expiry.due() == start {
-            assert!(!expiry.advance(&mut conn, &retention, &mut totals, start)?);
-        }
-        assert_eq!(expiry.due(), start + RUN_INTERVAL);
+        let next = loop {
+            let (erased, due) = advance(&mut conn, &mut totals)?;
+            assert!(!erased);
+            if due > start {
+                break due;
+            }
+        };
+        assert_eq!(next, start + DAY);
         assert_eq!(count(&conn, "league_ratings")?, 2);
-        assert!(!expiry.advance(&mut conn, &retention, &mut totals, start)?);
         Ok(())
     }
 
@@ -208,17 +291,18 @@ mod tests {
         retention.track(ConnectionLimiter::new(1, 1, 1));
         let journal = || std::fs::metadata(folder.join("state.sqlite3-wal")).map(|file| file.len());
         let start = Instant::now();
-        let mut expiry = Expiry::new(YEAR, start);
+        let today = days::today();
+        let mut expiry = Expiry::new(YEAR, RETRY, start);
         let mut totals = LeagueTotals::load(&conn)?;
         while expiry.due() == start {
-            expiry.advance(&mut conn, &retention, &mut totals, start)?;
+            expiry.advance(&mut conn, &retention, &mut totals, (start, today))?;
         }
-        let later = start + RETRY_PAUSE;
+        let later = start + RETRY;
         assert_eq!(expiry.due(), later);
         assert!(journal()? > 0);
         reader.execute_batch("COMMIT")?;
-        expiry.advance(&mut conn, &retention, &mut totals, later)?;
-        assert_eq!(expiry.due(), later + RUN_INTERVAL);
+        expiry.advance(&mut conn, &retention, &mut totals, (later, today))?;
+        assert_eq!(expiry.due(), start + DAY);
         assert_eq!(journal()?, 0);
         drop((conn, reader));
         std::fs::remove_dir_all(&folder)?;
