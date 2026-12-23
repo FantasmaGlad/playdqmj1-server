@@ -2,7 +2,7 @@ mod common;
 
 use common::client::Client;
 use common::tables::{FIREBALL, FIREBALL_COST, HERB};
-use common::{TestResult, member, rules, start};
+use common::{Folder, TestResult, member, rules, start};
 use playdqmj1_core::proto::{
     Board, ClientMessage, DigestKey, Events, League, MatchEndReason, OrderList, ProtocolErrorCode,
     SEED_LEN, ShownEvent, SubmitOrders, TURN_DIGEST_LEN, Team, seed_turn, turn_digest, verify_seed,
@@ -11,8 +11,8 @@ use playdqmj1_core::sim::{
     ActionKind, BattleLog, BattleMode, BattleOrder, BattlePrng, BattleState, Inventory, ItemStack,
     item_slot, resolve_turn,
 };
-use playdqmj1_server::LoadedRules;
 use playdqmj1_server::pvp::{Battle, MatchSecrets};
+use playdqmj1_server::{LoadedRules, StorageLocation};
 
 struct Dice(u64);
 
@@ -109,8 +109,10 @@ fn replay(
 }
 
 #[tokio::test]
-async fn the_revealed_seed_and_the_orders_replay_every_turn() -> TestResult {
-    let server = start(|_| {}).await?;
+async fn the_stored_seed_and_the_orders_replay_every_turn() -> TestResult {
+    let folder = Folder::new()?;
+    let storage = StorageLocation::File(folder.database());
+    let server = start(|config| config.storage = storage).await?;
     let addr = server.local_addr();
     let rules = rules()?;
     for seed in 1..=4 {
@@ -168,16 +170,13 @@ async fn the_revealed_seed_and_the_orders_replay_every_turn() -> TestResult {
         assert_eq!(end.reason, MatchEndReason::Knockout);
         assert_eq!(usize::from(end.turns), played.len());
         host.send(&ClientMessage::RoomLeave).await?;
-        let published = host.seed().await?;
         for client in [&mut guest, &mut witness] {
             assert_eq!(client.ended().await?, end);
         }
         assert_eq!(witness.error().await?.code, ProtocolErrorCode::RoomNotFound);
-        for client in [&mut guest, &mut witness] {
-            assert_eq!(client.seed().await?, published);
-        }
-        let (match_id, seed) = published;
-        assert_eq!(match_id, started.match_id);
+        server.storage().flush().await?;
+        let match_id = started.match_id;
+        let seed = folder.seed_of(match_id)?.ok_or("no seed")?.seed;
         verify_seed(match_id, &seed, &started.seed_commitment)?;
         let state = replay(&rules, &teams, match_id, seed, &played)?;
         assert_eq!(state.winner(), end.winner);

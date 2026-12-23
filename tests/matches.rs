@@ -9,7 +9,7 @@ use common::{
 };
 use playdqmj1_core::proto::{
     ActionFault, ClientMessage, ErrorDetail, League, MatchEndReason, ProtocolErrorCode,
-    RatingChange, RoomCreate, SPECTATOR_SIDE, ShownEvent, Team, TeamFault, verify_seed,
+    RatingChange, RoomCreate, SPECTATOR_SIDE, ShownEvent, Team, TeamFault,
 };
 use playdqmj1_core::sim::{ActionKind, BattleWinner, Inventory, ItemStack, LogEvent};
 use playdqmj1_server::{ServerInstance, StorageLocation};
@@ -45,10 +45,7 @@ async fn a_ranked_knockout_moves_both_ratings_of_its_league_only() -> TestResult
     assert_eq!(end.reason, MatchEndReason::Knockout);
     assert_eq!(end.turns, seen.number + 1);
     assert_eq!(end.ratings, Some([RISE, FALL]));
-    let published = winner.seed().await?;
-    assert_eq!(loser.seed().await?, published);
-    assert_eq!(published.0, id);
-    verify_seed(id, &published.1, &started.seed_commitment)?;
+    winner.stays_silent().await?;
     server.storage().flush().await?;
     let standings = server.storage().snapshots();
     let names: Vec<_> = standings.vanilla.entries.iter().map(|e| e.key_id).collect();

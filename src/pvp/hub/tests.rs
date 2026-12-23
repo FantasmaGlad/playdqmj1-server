@@ -44,25 +44,17 @@ impl Bench {
     }
 
     fn returning_within(resume_timeout: Duration) -> TestResult<Self> {
-        Self::limited(resume_timeout, 4_096)
-    }
-
-    fn waiting_for(waiting_frames: usize) -> TestResult<Self> {
-        Self::limited(RESUME, waiting_frames)
-    }
-
-    fn limited(resume_timeout: Duration, waiting_frames: usize) -> TestResult<Self> {
         let limits = HubLimits {
             max_rooms: 8,
             max_matches: 8,
             max_spectators: 4,
-            waiting_frames,
+            waiting_frames: 4_096,
             turn_timeout: TURN,
             resume_timeout,
             room_timeout: Duration::from_secs(600),
             rematch_timeout: REMATCH,
         };
-        let (storage, commands) = StorageHandle::unserved(16);
+        let (storage, commands) = StorageHandle::unserved(64);
         let rules = Arc::new(LoadedRules::from_files(synthetic())?);
         let (hub, results) = PvpHub::new(rules, storage, limits);
         Ok(Self {

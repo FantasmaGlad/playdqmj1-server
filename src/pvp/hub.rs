@@ -23,7 +23,6 @@ mod matchmaking;
 mod play;
 mod rematch;
 mod rooms;
-mod series;
 mod settlement;
 #[cfg(test)]
 mod tests;

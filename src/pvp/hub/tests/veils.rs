@@ -65,7 +65,7 @@ fn masked(frame: &Bytes) -> TestResult<Bytes> {
                 ..started
             }))?
         }
-        ServerMessage::SeedPublished { .. } => return Err("a seed before the end".into()),
+        ServerMessage::SeedPublished { .. } => return Err("a seed".into()),
         _ => frame.clone(),
     })
 }

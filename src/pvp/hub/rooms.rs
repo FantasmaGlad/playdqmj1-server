@@ -5,7 +5,6 @@ use playdqmj1_core::proto::{
 
 use super::lobby::{Lobby, Position, Room, Stage};
 use super::matchmaking::Pairing;
-use super::series::Series;
 use super::{PvpHub, Subject};
 use crate::auth::random_u32;
 use crate::pvp::match_state::{ActiveMatch, Contender};
@@ -84,7 +83,7 @@ impl PvpHub {
             allow_spectators: create.allow_spectators,
             spectators: Vec::new(),
             stage: Stage::Waiting(host),
-            series: Series::default(),
+            matches: Vec::new(),
         };
         lobby.open_room(code, room);
         let until = now.after(self.limits.room_timeout).instant;
@@ -249,7 +248,6 @@ impl PvpHub {
         let others = members.filter(|member| Some(member.id()) != leaver);
         let cause = lobby.ensure_open().err().unwrap_or(Refusal::RoomClosed);
         broadcast(others, || encode(&cause.answer(0)));
-        lobby.publish_series_of(&room);
-        self.release_seeds(room.series.matches());
+        self.release_seeds(room.matches);
     }
 }
