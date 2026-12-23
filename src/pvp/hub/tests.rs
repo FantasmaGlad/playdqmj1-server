@@ -30,7 +30,7 @@ const REMATCH: Duration = Duration::from_secs(60);
 struct Bench {
     hub: PvpHub,
     _results: PendingResults,
-    _storage: mpsc::Receiver<StorageCommand>,
+    stored: mpsc::Receiver<StorageCommand>,
 }
 
 impl Bench {
@@ -55,7 +55,7 @@ impl Bench {
         Ok(Self {
             hub,
             _results: results,
-            _storage: commands,
+            stored: commands,
         })
     }
 
@@ -77,6 +77,16 @@ impl Bench {
         let (mut host, mut guest) = (self.enter(1)?, self.enter(2)?);
         let (code, started) = self.meet(&mut host, &mut guest, now)?;
         Ok((host, guest, code, started))
+    }
+
+    fn ranked_match(&self, now: Moment) -> TestResult<(Peer, Peer, MatchStarted)> {
+        let (mut first, mut second) = (self.enter(3)?, self.enter(4)?);
+        for peer in [&first, &second] {
+            self.hub.handle(&peer.session, &queue_join()?, now);
+        }
+        let started = first.started()?;
+        second.started()?;
+        Ok((first, second, started))
     }
 
     fn meet(
@@ -203,6 +213,13 @@ fn message(frame: &[u8]) -> TestResult<ServerMessage<'_>> {
     }
 }
 
+fn queue_join() -> TestResult<ClientMessage> {
+    Ok(ClientMessage::QueueJoin(QueueJoin {
+        league: League::Untested,
+        team: team()?,
+    }))
+}
+
 const STURDY: [u16; 6] = [999, 30, 1, 999, 50, 50];
 
 fn team() -> TestResult<Team> {
@@ -307,19 +324,12 @@ fn a_match_without_a_winner_is_a_draw_at_the_last_turn() -> TestResult {
 fn a_ranked_seat_stays_taken_until_the_rating_is_known() -> TestResult {
     let bench = Bench::new()?;
     let now = Moment::now();
-    let (mut first, second) = (bench.enter(3)?, bench.enter(4)?);
-    let join = ClientMessage::QueueJoin(QueueJoin {
-        league: League::Untested,
-        team: team()?,
-    });
-    for peer in [&first, &second] {
-        bench.hub.handle(&peer.session, &join, now);
-    }
-    let match_id = first.started()?.match_id;
+    let (mut first, second, started) = bench.ranked_match(now)?;
+    let match_id = started.match_id;
     let forfeit = ClientMessage::Forfeit { match_id };
     bench.hub.handle(&second.session, &forfeit, now);
     assert!(first.ended().is_none());
-    bench.hub.handle(&first.session, &join, now);
+    bench.hub.handle(&first.session, &queue_join()?, now);
     let refused = first.next()?;
     assert!(matches!(message(&refused)?, ServerMessage::Error(_)));
     bench.hub.settle(match_id, None);
@@ -330,28 +340,36 @@ fn a_ranked_seat_stays_taken_until_the_rating_is_known() -> TestResult {
 
 #[test]
 fn a_battle_the_engine_refuses_is_cancelled_without_a_winner() -> TestResult {
-    let bench = Bench::new()?;
+    let mut bench = Bench::new()?;
     let now = Moment::now();
-    let (mut host, mut guest, _, started) = bench.private_match(now)?;
-    let shared = bench.hub.lobby()?.matches[&started.match_id].clone();
+    let (mut host, mut guest, _, private) = bench.private_match(now)?;
+    let (mut first, mut second, ranked) = bench.ranked_match(now)?;
+    assert!(ranked.ranked && !private.ranked);
     let impossible = BattleOrder {
         actor: 0,
         target: 4,
         kind: ActionKind::Skill(crate::tables::UNSUPPORTED),
     };
-    bench
-        .hub
-        .lock(&shared)?
-        .battle
-        .force_orders(0, OrderList::new(&[impossible])?);
-    bench.strike(&guest, started.match_id, 0, 1, now)?;
-    for peer in [&mut host, &mut guest] {
-        let end = peer.ended().ok_or("end")?;
-        assert_eq!((end.winner, end.ratings), (None, None));
-        assert_eq!(end.reason, MatchEndReason::Cancelled);
+    for (started, players) in [
+        (private, [&mut host, &mut guest]),
+        (ranked, [&mut first, &mut second]),
+    ] {
+        let shared = bench.hub.lobby()?.matches[&started.match_id].clone();
+        bench
+            .hub
+            .lock(&shared)?
+            .battle
+            .force_orders(0, OrderList::new(&[impossible])?);
+        bench.strike(players[1], started.match_id, 0, 1, now)?;
+        for peer in players {
+            let end = peer.ended().ok_or("end")?;
+            assert_eq!((end.winner, end.ratings), (None, None));
+            assert_eq!(end.reason, MatchEndReason::Cancelled);
+        }
     }
+    assert!(bench.stored.try_recv().is_err());
     assert_eq!(bench.hub.active_match_count(), 0);
-    assert_eq!(bench.hub.metrics().battle_failures.value(), 1);
+    assert_eq!(bench.hub.metrics().battle_failures.value(), 2);
     Ok(())
 }
 
