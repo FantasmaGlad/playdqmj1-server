@@ -46,3 +46,10 @@ path = "fuzz_targets/rules_tables.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hub"
+path = "fuzz_targets/hub/main.rs"
+test = false
+doc = false
+bench = false
