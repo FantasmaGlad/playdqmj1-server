@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::time::Instant;
 
 use playdqmj1_core::proto::{MatchEndReason, OpponentState, ServerMessage, SubmitOrders};
@@ -34,6 +35,7 @@ impl PvpHub {
                 .ok_or(Refusal::NotInMatch)?;
             let SubmitOrders { turn, orders, .. } = *submit;
             active.battle.submit(side, turn, orders, &rules)?;
+            active.seats[side].silences = 0;
             session.send(&ServerMessage::OrdersAccepted {
                 match_id: active.match_id,
                 turn,
@@ -43,7 +45,7 @@ impl PvpHub {
             active.ending.is_some()
         };
         if over {
-            self.conclude(&mut *self.lobby()?, &shared, now, |_| None)?;
+            self.conclude(&mut *self.lobby()?, &shared, now, None)?;
         }
         Ok(())
     }
@@ -54,13 +56,7 @@ impl PvpHub {
         let resolved = match active.battle.resolve(rules, &mut log) {
             Ok(Some(resolved)) => resolved,
             Ok(None) => return,
-            Err(err) => {
-                let (match_id, turn) = (active.match_id, active.battle.turn());
-                tracing::error!(match_id, turn, error = %err, "match cancelled by the battle engine");
-                self.metrics.battle_failures.increment();
-                active.ending = Some(Outcome::CANCELLED);
-                return;
-            }
+            Err(err) => return self.cancel(active, &err),
         };
         active.ending = active.battle.outcome();
         let continues = active.ending.is_none();
@@ -68,8 +64,14 @@ impl PvpHub {
             active.turn_deadline = now.after(self.limits.turn_timeout);
         }
         active.send_turn(resolved, &log, continues);
-        active.ending = active.ending.or_else(|| active.verdict(now.instant));
         self.metrics.turns.observe(started.elapsed());
+    }
+
+    fn cancel(&self, active: &mut ActiveMatch, cause: &dyn Error) {
+        let (match_id, turn) = (active.match_id, active.battle.turn());
+        tracing::error!(match_id, turn, error = %cause, "match cancelled by the battle engine");
+        self.metrics.battle_failures.increment();
+        active.ending = Some(Outcome::CANCELLED);
     }
 
     pub(super) fn forfeit(
@@ -86,7 +88,7 @@ impl PvpHub {
             _ => 0,
         };
         let lost = Outcome::won_by(opponent, MatchEndReason::Forfeit);
-        Ok(self.conclude(&mut lobby, &shared, now, |_| Some(lost))?)
+        Ok(self.conclude(&mut lobby, &shared, now, Some(lost))?)
     }
 
     pub(super) fn resume(&self, session: &Session, match_id: u64) -> Result<(), Refusal> {
@@ -143,13 +145,44 @@ impl PvpHub {
         Ok(())
     }
 
-    pub(super) fn expire_match(&self, lobby: &mut Lobby, match_id: u64, now: Moment) {
-        let Some(shared) = lobby.matches.get(&match_id).cloned() else {
-            return;
-        };
-        let expired = self.conclude(lobby, &shared, now, |active| active.verdict(now.instant));
+    pub(super) fn expire_match(&self, match_id: u64, shared: &SharedMatch, now: Moment) {
+        let expired = self.lock(shared).and_then(|mut active| {
+            if active.ending.is_none() {
+                self.judge(&mut active, now);
+            }
+            drop(active);
+            self.conclude(&mut *self.lobby()?, shared, now, None)
+        });
         if let Err(err) = expired {
             tracing::error!(match_id, error = %err, "expired match could not be judged");
         }
+    }
+
+    fn judge(&self, active: &mut ActiveMatch, now: Moment) {
+        let turn_over = now.instant >= active.turn_deadline.instant;
+        if turn_over {
+            active.count_silences();
+        }
+        active.ending = active.verdict(now.instant);
+        if turn_over
+            && active.ending.is_none()
+            && let Err(err) = self.play_for_the_silent(active, now)
+        {
+            self.cancel(active, &err);
+        }
+    }
+
+    fn play_for_the_silent(
+        &self,
+        active: &mut ActiveMatch,
+        now: Moment,
+    ) -> Result<(), ServerError> {
+        for side in 0..2 {
+            if !active.battle.has_orders(side) {
+                active.battle.defend(side)?;
+            }
+        }
+        self.resolve_turn(active, &self.rules.battle()?, now);
+        Ok(())
     }
 }

@@ -56,7 +56,7 @@ impl PvpHub {
         };
         let running: Vec<SharedMatch> = lobby.matches.values().cloned().collect();
         for shared in running {
-            let cancelled = |_: &_| Some(Outcome::CANCELLED);
+            let cancelled = Some(Outcome::CANCELLED);
             if let Err(err) = self.conclude(&mut lobby, &shared, now, cancelled) {
                 tracing::error!(error = %err, "match could not be cancelled");
             }

@@ -41,6 +41,11 @@ async fn turns_expiring_together_do_not_wait_for_a_ranked_result() -> TestResult
     let external = folder.lock_database()?;
     compete(&mut ranked, &mut opponent, teams).await?;
     meet(&mut host, &mut guest, teams[0]).await?;
+    for client in [&mut ranked, &mut host] {
+        for turn in 0..2 {
+            assert_eq!(client.turn().await?.number, turn);
+        }
+    }
     std::thread::sleep(Duration::from_millis(1_100));
     assert_eq!(host.ended().await?.reason, MatchEndReason::Timeout);
     let ratings = ranked_end(&mut ranked, &external, MatchEndReason::Timeout).await?;

@@ -5,8 +5,9 @@ use playdqmj1_core::proto::{
     ProtoError, SEED_LEN, TURN_DIGEST_LEN, seed_commitment, seed_turn, turn_digest,
 };
 use playdqmj1_core::sim::{
-    BattleLog, BattleMode, BattleOrder, BattlePrng, BattleRules, BattleState, BattleWinner,
-    FoeView, MAX_SLOTS, MonsterView, SIDE_SLOTS, SimError, resolve_turn, validate_orders,
+    ActionKind, BattleLog, BattleMode, BattleOrder, BattlePrng, BattleRules, BattleState,
+    BattleWinner, FoeView, MAX_SLOTS, MonsterView, SIDE_SLOTS, SimError, resolve_turn,
+    validate_orders,
 };
 
 use crate::pvp::refusal::Refusal;
@@ -67,6 +68,10 @@ const fn side_of(slot: u8) -> usize {
     slot as usize / SIDE_SLOTS
 }
 
+fn side_slots(side: usize) -> [u8; MAX_TEAM_SIZE] {
+    std::array::from_fn(|member| (SIDE_SLOTS * side + member).to_le_bytes()[0])
+}
+
 impl Battle {
     pub fn start(
         match_id: u64,
@@ -122,6 +127,24 @@ impl Battle {
         Ok(())
     }
 
+    pub fn defend(&mut self, side: usize) -> Result<(), ProtoError> {
+        let mut orders = [BattleOrder {
+            actor: 0,
+            target: 0,
+            kind: ActionKind::Defend,
+        }; MAX_TEAM_SIZE];
+        let mut count = 0;
+        for slot in side_slots(side) {
+            if self.state.foe_view(slot).is_some_and(|view| view.alive) {
+                orders[count].actor = slot;
+                orders[count].target = slot;
+                count += 1;
+            }
+        }
+        self.orders[side] = Some(OrderList::new(&orders[..count])?);
+        Ok(())
+    }
+
     pub fn resolve(
         &mut self,
         rules: &BattleRules<'_>,
@@ -171,11 +194,7 @@ impl Battle {
     }
 
     pub fn species(&self, side: usize) -> [Option<u16>; MAX_TEAM_SIZE] {
-        let first = SIDE_SLOTS * side;
-        std::array::from_fn(|member| {
-            let slot = (first + member).to_le_bytes()[0];
-            Some(self.state.foe_view(slot)?.species_id)
-        })
+        side_slots(side).map(|slot| Some(self.state.foe_view(slot)?.species_id))
     }
 }
 

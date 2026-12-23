@@ -230,7 +230,13 @@ impl PvpHub {
                 return;
             };
             match lobby.deadlines.take_due(now.instant) {
-                Some(Subject::Match(match_id)) => self.expire_match(&mut lobby, match_id, now),
+                Some(Subject::Match(match_id)) => {
+                    let expired = lobby.matches.get(&match_id).cloned();
+                    drop(lobby);
+                    if let Some(shared) = expired {
+                        self.expire_match(match_id, &shared, now);
+                    }
+                }
                 Some(Subject::Room(code)) => Self::close_room(&mut lobby, code, None),
                 None => return,
             }

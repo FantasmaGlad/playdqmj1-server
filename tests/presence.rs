@@ -1,7 +1,5 @@
 mod common;
 
-use std::time::Duration;
-
 use common::client::{Client, private_match, ranked_match};
 use common::{STURDY, TestResult, attack, start, team};
 use playdqmj1_core::proto::{
@@ -101,7 +99,7 @@ async fn a_second_session_takes_the_seat_and_closes_the_first() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_absent_player_loses_at_the_first_deadline() -> TestResult {
+async fn an_absent_player_loses_when_its_seat_is_no_longer_kept() -> TestResult {
     let server = start(|config| config.resume_timeout_secs = 1).await?;
     let addr = server.local_addr();
     let teams = [team(STURDY)?; 2];
@@ -123,7 +121,7 @@ async fn an_absent_player_loses_at_the_first_deadline() -> TestResult {
 }
 
 #[tokio::test]
-async fn orders_given_before_the_cut_hold_until_the_next_turn() -> TestResult {
+async fn orders_given_before_the_cut_do_not_keep_the_seat() -> TestResult {
     let server = start(|config| config.resume_timeout_secs = 1).await?;
     let addr = server.local_addr();
     let teams = [team(STURDY)?; 2];
@@ -131,17 +129,15 @@ async fn orders_given_before_the_cut_hold_until_the_next_turn() -> TestResult {
     let match_id = started.match_id;
     absent.give(&attack(match_id, 0, 1)?).await?;
     drop(absent);
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    assert_eq!(server.hub().active_match_count(), 1);
-    stayer.give(&attack(match_id, 0, 0)?).await?;
-    assert_eq!(stayer.turn().await?.number, 0);
-    assert_eq!(stayer.ended().await?.reason, MatchEndReason::Disconnect);
+    let end = stayer.ended().await?;
+    assert_eq!(end.winner, Some(BattleWinner::Side(0)));
+    assert_eq!((end.reason, end.turns), (MatchEndReason::Disconnect, 0));
     server.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn two_absent_players_draw_at_the_end_of_the_turn() -> TestResult {
+async fn two_absent_players_draw_at_the_third_deadline() -> TestResult {
     let server = start(|config| config.turn_timeout_secs = 1).await?;
     let addr = server.local_addr();
     let (host, guest, code, _) = private_match(addr, [12, 13], team(STURDY)?).await?;
@@ -150,6 +146,9 @@ async fn two_absent_players_draw_at_the_end_of_the_turn() -> TestResult {
     spectator.started().await?;
     drop((host, guest));
     assert!(is_absent(spectator.opponent().await?));
+    for turn in 0..2 {
+        assert_eq!(spectator.turn().await?.number, turn);
+    }
     let end = spectator.ended().await?;
     assert_eq!(end.winner, Some(BattleWinner::Draw));
     assert_eq!(end.reason, MatchEndReason::Timeout);

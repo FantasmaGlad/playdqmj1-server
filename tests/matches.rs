@@ -339,16 +339,23 @@ async fn teams_follow_the_rules_of_their_league() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_silent_player_loses_at_the_deadline_of_the_turn() -> TestResult {
+async fn a_silent_player_loses_a_ranked_match_at_its_third_deadline() -> TestResult {
     let server = start(|config| config.turn_timeout_secs = 1).await?;
     let teams = [team(STURDY)?; 2];
     let (mut player, mut silent, started) =
         ranked_match(server.local_addr(), [51, 52], teams).await?;
-    player.give(&attack(started.match_id, 0, 0)?).await?;
+    for turn in 0..3 {
+        player.give(&attack(started.match_id, turn, 0)?).await?;
+        if turn < 2 {
+            assert_eq!(player.turn().await?.number, turn);
+            assert_eq!(silent.turn().await?.number, turn);
+        }
+    }
     let end = player.ended().await?;
     assert_eq!(silent.ended().await?, end);
     assert_eq!(end.winner, Some(BattleWinner::Side(0)));
-    assert_eq!(end.reason, MatchEndReason::Timeout);
+    assert_eq!((end.reason, end.turns), (MatchEndReason::Timeout, 2));
+    assert_eq!(end.ratings, Some([RISE, FALL]));
     server.shutdown().await?;
     Ok(())
 }

@@ -94,6 +94,7 @@ impl PvpHub {
                 rating: lobby.rating(contender.session.key_id(), league),
                 contender,
                 absent_until: None,
+                silences: 0,
             }),
             spectators: pairing.spectators,
             battle,

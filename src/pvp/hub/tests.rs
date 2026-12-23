@@ -1,3 +1,5 @@
+mod absences;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,14 +85,24 @@ impl Bench {
         guest: &mut Peer,
         now: Moment,
     ) -> TestResult<(RoomCode, MatchStarted)> {
+        self.meet_with(host, guest, [team()?; 2], now)
+    }
+
+    fn meet_with(
+        &self,
+        host: &mut Peer,
+        guest: &mut Peer,
+        teams: [Team; 2],
+        now: Moment,
+    ) -> TestResult<(RoomCode, MatchStarted)> {
         let create = ClientMessage::RoomCreate(RoomCreate {
             league: League::Untested,
             allow_spectators: true,
-            team: team()?,
+            team: teams[0],
         });
         self.hub.handle(&host.session, &create, now);
         let code = host.room_created()?;
-        let team = Some(team()?);
+        let team = Some(teams[1]);
         let join = ClientMessage::RoomJoin(RoomJoin { code, team });
         self.hub.handle(&guest.session, &join, now);
         let started = host.started()?;
@@ -106,7 +118,7 @@ impl Bench {
             target,
             kind,
         };
-        self.give(peer, match_id, turn, strike, now)
+        self.give(peer, match_id, turn, &[strike], now)
     }
 
     fn give(
@@ -114,13 +126,13 @@ impl Bench {
         peer: &Peer,
         match_id: u64,
         turn: u16,
-        order: BattleOrder,
+        orders: &[BattleOrder],
         now: Moment,
     ) -> TestResult {
         let submit = ClientMessage::SubmitOrders(SubmitOrders {
             match_id,
             turn,
-            orders: OrderList::new(&[order])?,
+            orders: OrderList::new(orders)?,
         });
         self.hub.handle(&peer.session, &submit, now);
         Ok(())
@@ -191,17 +203,32 @@ fn message(frame: &[u8]) -> TestResult<ServerMessage<'_>> {
     }
 }
 
+const STURDY: [u16; 6] = [999, 30, 1, 999, 50, 50];
+
 fn team() -> TestResult<Team> {
-    let member = TeamMember {
+    team_of(&[STURDY])
+}
+
+fn team_of(stats: &[[u16; 6]]) -> TestResult<Team> {
+    let member = |stats: &[u16; 6]| TeamMember {
         origin: MonsterOrigin {
             species_id: 1,
             level: 20,
             ..MonsterOrigin::default()
         },
-        stats: FighterStats::from_array([999, 30, 1, 999, 50, 50]),
+        stats: FighterStats::from_array(*stats),
         ..TeamMember::default()
     };
-    Ok(Team::new(&[member], Inventory::default())?)
+    let members: Vec<TeamMember> = stats.iter().map(member).collect();
+    Ok(Team::new(&members, Inventory::default())?)
+}
+
+const fn defend(slot: u8) -> BattleOrder {
+    BattleOrder {
+        actor: slot,
+        target: slot,
+        kind: ActionKind::Defend,
+    }
 }
 
 #[test]
@@ -229,7 +256,7 @@ fn an_ending_seen_by_two_callers_is_announced_once() -> TestResult {
     let shared = bench.hub.lobby()?.matches[&match_id].clone();
     let forfeit = ClientMessage::Forfeit { match_id };
     bench.hub.handle(&host.session, &forfeit, now);
-    let late = |_: &_| Some(Outcome::CANCELLED);
+    let late = Some(Outcome::CANCELLED);
     let mut lobby = bench.hub.lobby()?;
     bench.hub.conclude(&mut lobby, &shared, now, late)?;
     assert_eq!(lobby.deadlines.take_due(now.instant), None);
@@ -246,66 +273,14 @@ fn an_ending_seen_by_two_callers_is_announced_once() -> TestResult {
 fn an_outdated_deadline_leaves_the_match_running() -> TestResult {
     let bench = Bench::new()?;
     let start = Moment::now();
-    let (host, mut guest, _, started) = bench.private_match(start)?;
+    let (host, guest, _, started) = bench.private_match(start)?;
     let later = start.after(Duration::from_secs(44));
     bench.strike(&host, started.match_id, 0, 0, later)?;
     bench.strike(&guest, started.match_id, 0, 1, later)?;
     bench.hub.expire(start.after(TURN));
-    assert_eq!(bench.hub.active_match_count(), 1);
+    assert_eq!(bench.turn_of(started.match_id), 1);
     bench.hub.expire(later.after(TURN));
-    let end = guest.ended().ok_or("end")?;
-    assert_eq!(end.winner, Some(BattleWinner::Draw));
-    assert_eq!((end.reason, end.turns), (MatchEndReason::Timeout, 1));
-    Ok(())
-}
-
-#[test]
-fn a_return_at_the_last_moment_keeps_the_seat() -> TestResult {
-    let bench = Bench::new()?;
-    let start = Moment::now();
-    let (host, mut guest, _, started) = bench.private_match(start)?;
-    let match_id = started.match_id;
-    bench.strike(&host, match_id, 0, 0, start)?;
-    bench.hub.disconnect(&host.session, start);
-    let resolved = start.after(Duration::from_secs(40));
-    bench.strike(&guest, match_id, 0, 1, resolved)?;
-    let last = start.after(RESUME.saturating_sub(Duration::from_millis(1)));
-    bench.hub.expire(last);
-    let mut back = bench.enter(1)?;
-    let resume = ClientMessage::Resume { match_id };
-    bench.hub.handle(&back.session, &resume, last);
-    assert_eq!(back.started()?.turn, 1);
-    bench.hub.expire(start.after(RESUME));
-    assert_eq!(bench.hub.active_match_count(), 1);
-    bench.strike(&back, match_id, 1, 0, last)?;
-    bench.hub.expire(resolved.after(TURN));
-    let end = guest.ended().ok_or("end")?;
-    assert_eq!(end.winner, Some(BattleWinner::Side(0)));
-    assert_eq!(end.reason, MatchEndReason::Timeout);
-    Ok(())
-}
-
-#[test]
-fn each_absence_is_judged_at_its_own_deadline() -> TestResult {
-    let bench = Bench::returning_within(Duration::from_secs(10))?;
-    let start = Moment::now();
-    let at = |secs| start.after(Duration::from_secs(secs));
-    let (mut host, guest, code, started) = bench.private_match(start)?;
-    let mut witness = bench.enter(5)?;
-    let watch = ClientMessage::RoomJoin(RoomJoin { code, team: None });
-    bench.hub.handle(&witness.session, &watch, start);
-    bench.strike(&host, started.match_id, 0, 0, start)?;
-    bench.hub.disconnect(&host.session, at(1));
-    bench.hub.disconnect(&guest.session, at(3));
-    for (secs, running) in [(10, 1), (11, 1), (12, 1), (13, 0)] {
-        bench.hub.expire(at(secs));
-        assert_eq!(bench.hub.active_match_count(), running, "{secs}");
-    }
-    for peer in [&mut host, &mut witness] {
-        let end = peer.ended().ok_or("end")?;
-        assert_eq!(end.winner, Some(BattleWinner::Side(0)));
-        assert_eq!(end.reason, MatchEndReason::Disconnect);
-    }
+    assert_eq!(bench.turn_of(started.match_id), 2);
     Ok(())
 }
 
@@ -314,15 +289,10 @@ fn a_match_without_a_winner_is_a_draw_at_the_last_turn() -> TestResult {
     let bench = Bench::new()?;
     let now = Moment::now();
     let (mut host, guest, _, started) = bench.private_match(now)?;
-    let defend = |slot| BattleOrder {
-        actor: slot,
-        target: slot,
-        kind: ActionKind::Defend,
-    };
     for turn in 0..MAX_MATCH_TURNS {
         assert_eq!(bench.turn_of(started.match_id), turn);
-        bench.give(&host, started.match_id, turn, defend(0), now)?;
-        bench.give(&guest, started.match_id, turn, defend(4), now)?;
+        bench.give(&host, started.match_id, turn, &[defend(0)], now)?;
+        bench.give(&guest, started.match_id, turn, &[defend(4)], now)?;
     }
     let end = host.ended().ok_or("end")?;
     assert_eq!(end.winner, Some(BattleWinner::Draw));

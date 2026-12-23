@@ -16,6 +16,8 @@ use crate::pvp::session::{Session, SessionId, broadcast, encode};
 use crate::rules::Roster;
 use crate::storage::{MatchRecord, PlayerUpsert};
 
+pub(super) const MAX_SILENCES: u8 = 3;
+
 pub(super) type SharedMatch = Arc<Mutex<ActiveMatch>>;
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,7 @@ pub(super) struct Seat {
     pub contender: Contender,
     pub rating: Option<i32>,
     pub absent_until: Option<Moment>,
+    pub silences: u8,
 }
 
 #[derive(Debug)]
@@ -161,33 +164,34 @@ impl ActiveMatch {
         broadcast(&self.spectators, || shown(None));
     }
 
-    pub fn next_deadline(&self, now: Instant) -> Instant {
+    pub fn next_deadline(&self) -> Instant {
         let returns = self.seats.iter().filter_map(|seat| seat.absent_until);
         returns
             .map(|until| until.instant)
-            .filter(|&until| until > now)
             .fold(self.turn_deadline.instant, Instant::min)
     }
 
-    pub fn verdict(&self, now: Instant) -> Option<Outcome> {
-        let turn_over = now >= self.turn_deadline.instant;
-        let gone = |side: usize| {
-            let absent_until = self.seats[side].absent_until;
-            absent_until.is_some_and(|until| turn_over || now >= until.instant)
-        };
-        let silent = |side: usize| !self.battle.has_orders(side) && (turn_over || gone(side));
-        let lost_by = |side: usize| {
-            if gone(side) {
-                MatchEndReason::Disconnect
-            } else {
-                MatchEndReason::Timeout
+    pub fn count_silences(&mut self) {
+        for side in 0..2 {
+            if !self.battle.has_orders(side) {
+                self.seats[side].silences += 1;
             }
-        };
-        match (silent(0), silent(1)) {
-            (false, false) => None,
-            (true, false) => Some(Outcome::won_by(1, lost_by(0))),
-            (false, true) => Some(Outcome::won_by(0, lost_by(1))),
-            (true, true) => Some(Outcome::draw(MatchEndReason::Timeout)),
+        }
+    }
+
+    pub fn verdict(&self, now: Instant) -> Option<Outcome> {
+        let lost = self.seats.each_ref().map(|seat| {
+            if seat.absent_until.is_some_and(|until| now >= until.instant) {
+                Some(MatchEndReason::Disconnect)
+            } else {
+                (seat.silences >= MAX_SILENCES).then_some(MatchEndReason::Timeout)
+            }
+        });
+        match lost {
+            [None, None] => None,
+            [Some(reason), None] => Some(Outcome::won_by(1, reason)),
+            [None, Some(reason)] => Some(Outcome::won_by(0, reason)),
+            [Some(_), Some(_)] => Some(Outcome::draw(MatchEndReason::Timeout)),
         }
     }
 
@@ -301,6 +305,7 @@ mod tests {
             contender: Contender { session, roster },
             rating: None,
             absent_until: None,
+            silences: 0,
         };
         let now = Moment {
             instant: Instant::now(),
