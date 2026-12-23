@@ -45,6 +45,13 @@ impl PendingResults {
             hub.settle(pending.match_id, written);
         }
     }
+
+    pub fn settle_received(&mut self, hub: &PvpHub) {
+        while let Ok(pending) = self.0.try_recv() {
+            let written = pending.receipt.blocking_recv().ok();
+            hub.settle(pending.match_id, written);
+        }
+    }
 }
 
 impl PvpHub {

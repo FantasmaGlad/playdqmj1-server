@@ -16,7 +16,7 @@ use peer::Peer;
 use playdqmj1_server::proto::{
     ClientMessage, League, QueueJoin, RoomCreate, RoomJoin, SubmitOrders,
 };
-use playdqmj1_server::pvp::{HubLimits, Moment, PvpHub};
+use playdqmj1_server::pvp::{HubLimits, Moment, PendingResults, PvpHub};
 use playdqmj1_server::rules::LoadedRules;
 use playdqmj1_server::storage::StorageHandle;
 use playdqmj1_server::storage::writer::WriterTiming;
@@ -35,36 +35,52 @@ const LIMITS: HubLimits = HubLimits {
     rematch_timeout: Duration::from_secs(60),
 };
 
-static SHARED: OnceLock<(Arc<LoadedRules>, StorageHandle)> = OnceLock::new();
+const OPENINGS_WITH_A_NEW_DATABASE: u8 = 16;
 
-fn shared() -> Result<(Arc<LoadedRules>, StorageHandle), ServerError> {
+static RULES: OnceLock<Arc<LoadedRules>> = OnceLock::new();
+static USED_DATABASE: OnceLock<StorageHandle> = OnceLock::new();
+
+fn rules() -> Result<Arc<LoadedRules>, ServerError> {
+    Ok(Arc::new(LoadedRules::from_files(tables::synthetic())?))
+}
+
+fn storage() -> Result<StorageHandle, ServerError> {
     let timing = WriterTiming {
         batch: Duration::from_millis(50),
         recovery: Duration::from_secs(1),
         retention: Duration::MAX,
     };
-    let rules = LoadedRules::from_files(tables::synthetic())?;
-    let storage = StorageHandle::spawn(&StorageLocation::InMemory, 1_024, timing, 64)?;
-    Ok((Arc::new(rules), storage))
+    StorageHandle::spawn(&StorageLocation::InMemory, 1_024, timing, 64)
 }
 
 type Bytes<'a> = Copied<Iter<'a, u8>>;
 
 struct Scene {
     hub: PvpHub,
+    results: PendingResults,
     now: Moment,
     peers: Vec<Peer>,
 }
 
 impl Scene {
-    fn new() -> Self {
-        let (rules, storage) =
-            SHARED.get_or_init(|| shared().unwrap_or_else(|err| panic!("{err}")));
-        let (hub, _) = PvpHub::new(Arc::clone(rules), storage.clone(), LIMITS);
+    fn new(opening: u8) -> Self {
+        let rules = RULES.get_or_init(|| rules().unwrap_or_else(|err| panic!("{err}")));
+        let create = || storage().unwrap_or_else(|err| panic!("{err}"));
+        let storage = if opening.is_multiple_of(OPENINGS_WITH_A_NEW_DATABASE) {
+            create()
+        } else {
+            USED_DATABASE.get_or_init(create).clone()
+        };
+        let (hub, results) = PvpHub::new(Arc::clone(rules), storage, LIMITS);
         let now = Moment::now();
         let peers = (0..PLAYERS).map(|key| Peer::enter(&hub, key, now));
         let peers = peers.collect();
-        Self { hub, now, peers }
+        Self {
+            hub,
+            results,
+            now,
+            peers,
+        }
     }
 
     fn open(&mut self, opening: u8) {
@@ -188,6 +204,10 @@ impl Scene {
                 let match_id = self.peers[at].match_id();
                 self.send(at, &ClientMessage::Rematch { match_id });
             }
+            14 => {
+                self.results.settle_received(&self.hub);
+                self.read();
+            }
             _ => {
                 for _ in 0..=code / 64 {
                     (0..PLAYERS).for_each(|at| self.attack(at));
@@ -204,6 +224,7 @@ impl Scene {
         let day = Duration::from_secs(86_400);
         self.now = self.now.after(day);
         self.hub.expire(self.now);
+        self.results.settle_received(&self.hub);
         assert_eq!(self.hub.active_match_count(), 0);
         assert_eq!(self.hub.waiting_room_count(), 0);
         assert_eq!(self.hub.session_count(), 0);
@@ -222,9 +243,10 @@ impl Scene {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let mut scene = Scene::new();
     let mut bytes = data.iter().copied();
-    scene.open(bytes.next().unwrap_or(0));
+    let opening = bytes.next().unwrap_or(0);
+    let mut scene = Scene::new(opening);
+    scene.open(opening.rotate_right(4));
     while let Some(code) = bytes.next() {
         scene.act(code, &mut bytes);
         assert!(scene.hub.active_match_count() <= LIMITS.max_matches);
