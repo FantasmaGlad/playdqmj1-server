@@ -22,7 +22,6 @@ use crate::storage::{Health, StorageCommand, StorageHandle};
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 pub const RETRY_BUDGET: Duration = Duration::from_secs(3);
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(50);
-const EXPIRY_RETRY_PAUSE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriterTiming {
@@ -204,7 +203,7 @@ impl Writer {
             return self.expiry.postpone(now + self.timing.recovery);
         }
         let totals = &mut self.publisher.totals;
-        match self.expiry.erase_some(conn, retention, totals, now) {
+        match self.expiry.advance(conn, retention, totals, now) {
             Ok(false) => {}
             Ok(true) => {
                 self.unpublished
@@ -212,7 +211,7 @@ impl Writer {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "absent players not erased");
-                self.expiry.postpone(now + EXPIRY_RETRY_PAUSE);
+                self.expiry.retry_later(now);
             }
         }
     }
