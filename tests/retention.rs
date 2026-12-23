@@ -10,7 +10,7 @@ use playdqmj1_server::StorageLocation;
 use playdqmj1_server::auth::unix_timestamp_secs;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::storage::writer::WriterTiming;
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use playdqmj1_server::storage::{LongestPlay, MatchRecord, PlayerUpsert, StorageHandle};
 
 const MONTH: Duration = Duration::from_hours(30 * 24);
 
@@ -19,6 +19,10 @@ fn open(folder: &Folder) -> TestResult<StorageHandle> {
         batch: Duration::from_millis(5),
         recovery: Duration::from_millis(20),
         retention: MONTH,
+        longest_play: LongestPlay {
+            queue: Duration::from_mins(150),
+            room: Duration::from_mins(2_416),
+        },
     };
     let location = StorageLocation::File(folder.database());
     Ok(StorageHandle::spawn(&location, 4_096, timing, 64)?)

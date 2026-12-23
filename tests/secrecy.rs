@@ -14,7 +14,7 @@ const TURNS: u16 = 6;
 const FAST: u16 = 900;
 const SLOW: u16 = 1;
 
-fn masked(frame: &Bytes) -> TestResult<Vec<u8>> {
+fn masked(frame: &Bytes, match_id: u64) -> TestResult<Vec<u8>> {
     let shown = match message(frame)? {
         ServerMessage::MatchStarted(started) => ServerMessage::MatchStarted(MatchStarted {
             seed_commitment: [0; 32],
@@ -39,19 +39,35 @@ fn masked(frame: &Bytes) -> TestResult<Vec<u8>> {
     };
     let mut buffer = [0; MAX_SERVER_FRAME];
     let length = encode_server_frame(&shown, &mut buffer)?;
-    Ok(buffer[..length].to_vec())
+    let mut shown = buffer[..length].to_vec();
+    let number = match_id.to_le_bytes();
+    while let Some(at) = shown.windows(8).position(|bytes| bytes == number) {
+        shown[at..at + 8].fill(0);
+    }
+    Ok(shown)
 }
 
 async fn watch_until(
     client: &mut Client,
     screen: &mut Vec<Vec<u8>>,
+    match_id: u64,
     reached: impl Fn(&ServerMessage<'_>) -> bool,
 ) -> TestResult {
     loop {
         let frame = client.receive().await?;
-        screen.push(masked(&frame)?);
+        screen.push(masked(&frame, match_id)?);
         if reached(&message(&frame)?) {
             return Ok(());
+        }
+    }
+}
+
+async fn first_of_match(client: &mut Client, match_id: &mut u64) -> TestResult<Bytes> {
+    loop {
+        let frame = client.receive().await?;
+        if let ServerMessage::MatchStarted(started) = message(&frame)? {
+            *match_id = started.match_id;
+            return Ok(frame);
         }
     }
 }
@@ -84,25 +100,33 @@ async fn screens_against(opponent: Team) -> TestResult<[Vec<Vec<u8>>; 3]> {
     witness.room_created().await?;
     other.join_room(code, Some(opponent)).await?;
     let mut screens = [Vec::new(), Vec::new(), Vec::new()];
+    let mut match_id = 0;
+    for (client, screen) in [&mut viewer, &mut witness, &mut other]
+        .into_iter()
+        .zip(&mut screens)
+    {
+        let frame = first_of_match(client, &mut match_id).await?;
+        screen.push(masked(&frame, match_id)?);
+    }
     for turn in 0..TURNS {
         if turn == TURNS / 2 {
             drop(viewer);
             other.opponent().await?;
             viewer = Client::connect(addr, 1).await?;
-            viewer.send(&ClientMessage::Resume { match_id: 1 }).await?;
+            viewer.send(&ClientMessage::Resume { match_id }).await?;
             other.opponent().await?;
         }
-        give(&mut viewer, 1, turn, 0).await?;
+        give(&mut viewer, match_id, turn, 0).await?;
         let accepted =
             |message: &ServerMessage<'_>| matches!(message, ServerMessage::OrdersAccepted { .. });
-        watch_until(&mut viewer, &mut screens[0], accepted).await?;
-        give(&mut other, 1, turn, 1).await?;
+        watch_until(&mut viewer, &mut screens[0], match_id, accepted).await?;
+        give(&mut other, match_id, turn, 1).await?;
         for (client, screen) in [&mut viewer, &mut witness, &mut other]
             .into_iter()
             .zip(&mut screens)
         {
             let played = |message: &ServerMessage<'_>| matches!(message, ServerMessage::TurnResolved(resolved) if resolved.turn == turn);
-            watch_until(client, screen, played).await?;
+            watch_until(client, screen, match_id, played).await?;
         }
     }
     server.shutdown().await?;

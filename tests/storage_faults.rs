@@ -9,7 +9,7 @@ use playdqmj1_server::StorageLocation;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::RatingOutcome;
 use playdqmj1_server::storage::writer::{RETRY_BUDGET, WriterTiming};
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use playdqmj1_server::storage::{LongestPlay, MatchRecord, PlayerUpsert, StorageHandle};
 use rusqlite::OptionalExtension;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -29,6 +29,10 @@ fn open_with_batches_of(
         batch,
         recovery: Duration::from_millis(100),
         retention: Duration::MAX,
+        longest_play: LongestPlay {
+            queue: Duration::from_mins(150),
+            room: Duration::from_mins(2_416),
+        },
     };
     let location = StorageLocation::File(folder.database());
     Ok(StorageHandle::spawn(

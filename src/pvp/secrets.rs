@@ -16,11 +16,10 @@ impl MatchSecrets {
         Self { seed, digest_key }
     }
 
-    pub fn draw() -> Result<Self, ServerError> {
-        let (mut seed, mut digest_key) = ([0; SEED_LEN], [0; DIGEST_KEY_LEN]);
-        fill_random_bytes(&mut seed)?;
-        fill_random_bytes(&mut digest_key)?;
-        Ok(Self::new(seed, DigestKey(digest_key)))
+    pub fn draw_digest_key() -> Result<DigestKey, ServerError> {
+        let mut key = [0; DIGEST_KEY_LEN];
+        fill_random_bytes(&mut key)?;
+        Ok(DigestKey(key))
     }
 }
 
@@ -35,20 +34,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_secret_is_drawn_apart_and_never_described() -> Result<(), ServerError> {
-        let drawn = [MatchSecrets::draw()?, MatchSecrets::draw()?];
-        let [first, second] = drawn;
-        let secrets = [
-            first.seed,
-            first.digest_key.0,
-            second.seed,
-            second.digest_key.0,
+    fn each_digest_key_is_drawn_apart_and_no_secret_is_described() -> Result<(), ServerError> {
+        let drawn = [
+            MatchSecrets::draw_digest_key()?,
+            MatchSecrets::draw_digest_key()?,
         ];
-        for (index, secret) in secrets.iter().enumerate() {
-            assert_ne!(*secret, [0; SEED_LEN]);
-            assert!(!secrets[..index].contains(secret));
-        }
-        assert_eq!(format!("{first:?}"), "MatchSecrets(..)");
+        assert_ne!(drawn[0].0, drawn[1].0);
+        assert!(drawn.iter().all(|key| key.0 != [0; DIGEST_KEY_LEN]));
+        let secrets = MatchSecrets::new([7; SEED_LEN], drawn[0]);
+        assert_eq!(format!("{secrets:?}"), "MatchSecrets(..)");
         Ok(())
     }
 }

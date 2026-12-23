@@ -264,15 +264,17 @@ fn a_player_who_returns_to_its_match_receives_the_seed_once() -> TestResult {
 #[test]
 fn a_player_of_many_series_receives_every_seed_without_eviction() -> TestResult {
     const SERIES: usize = 6;
-    for (waiting_frames, matches, kept) in [(64, MAX_SERIES - 1, 1), (8, 2, 0)] {
+    for (waiting_frames, matches, kept) in [(64, usize::from(MAX_SERIES) - 1, 1), (8, 2, 0)] {
         let bench = Bench::waiting_for(waiting_frames)?;
         let now = Moment::now();
         let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
         let mut told = [Vec::new(), Vec::new()];
+        let mut played = Vec::new();
         for _ in 0..SERIES {
             let (_, started) = bench.meet(&mut host, &mut guest, now)?;
             let mut match_id = started.match_id;
             for left in (0..matches).rev() {
+                played.push(match_id);
                 let forfeit = ClientMessage::Forfeit { match_id };
                 bench.hub.handle(&guest.session, &forfeit, now);
                 for (peer, told) in [&mut host, &mut guest].into_iter().zip(&mut told) {
@@ -294,8 +296,7 @@ fn a_player_of_many_series_receives_every_seed_without_eviction() -> TestResult 
             assert!(peer.session.evicted().now_or_never().is_none());
             told.extend(peer.received()?.seeds);
             let told: Vec<u64> = told.iter().map(|&(match_id, _)| match_id).collect();
-            let played = u64::try_from(SERIES * matches)?;
-            assert_eq!(told, (1..=played).collect::<Vec<_>>());
+            assert_eq!(told, played);
         }
     }
     Ok(())
@@ -303,7 +304,7 @@ fn a_player_of_many_series_receives_every_seed_without_eviction() -> TestResult 
 
 #[test]
 fn a_series_is_limited_and_then_published() -> TestResult {
-    let mut table = Table::after_matches(Bench::new()?, MAX_SERIES)?;
+    let mut table = Table::after_matches(Bench::new()?, usize::from(MAX_SERIES))?;
     assert_eq!(table.bench.hub.lobby()?.kept_rooms(), 0);
     table.assert_published()
 }

@@ -6,11 +6,11 @@ use playdqmj1_core::proto::{KeyId, SEED_LEN, ServerMessage};
 use super::lobby::{Lobby, Room, Stage};
 use crate::pvp::session::{Session, SessionId, broadcast, encode};
 
-pub(super) const MAX_SERIES: usize = 16;
+pub(super) const MAX_SERIES: u8 = 16;
 const QUEUE_SHARE: usize = 4;
 
 pub(super) fn longest_series(waiting_frames: usize) -> usize {
-    (waiting_frames / QUEUE_SHARE).clamp(1, MAX_SERIES)
+    (waiting_frames / QUEUE_SHARE).clamp(1, usize::from(MAX_SERIES))
 }
 
 #[derive(Default)]

@@ -33,7 +33,7 @@ begin_activation() {
 check_return() {
   check "the server runs on the former version" status_is "server: active $version, previous none"
   check "the server answers" server_answers
-  check "the schema is the former one" schema_is 2
+  check "the schema is the former one" schema_is 3
   check "no activation is left" test -z "$(find /srv/playdqmj1/pending -type f)"
 }
 
@@ -57,7 +57,7 @@ prepare_unfinished_move() {
   cp --preserve=ownership "$state/playdqmj1.sqlite" "$kept/restored"
   mv "$state"/playdqmj1.sqlite* "$kept/"
   rm /srv/playdqmj1/current/server
-  printf '%s\n' "refused=$next" "former=$version" former_previous= schema=2 copy=/var/backups/playdqmj1/absent "moving=$kept" blocked= "began=$(date +%s)" \
+  printf '%s\n' "refused=$next" "former=$version" former_previous= schema=3 copy=/var/backups/playdqmj1/absent "moving=$kept" blocked= "began=$(date +%s)" \
     > /srv/playdqmj1/pending/server
   install -d "$(dirname "$obstacle")"
   printf '[Service]\nReadWritePaths=\nReadWritePaths=/srv/playdqmj1 /run\n' > "$obstacle"
@@ -72,7 +72,7 @@ after_unfinished_move() {
   systemctl start playdqmj1-resume.service playdqmj1-server.service
   check "the server runs on the former version" status_is "server: active $version, previous none"
   check "the server answers" server_answers
-  check "the schema is the former one" schema_is 2
+  check "the schema is the former one" schema_is 3
 }
 
 after_missing_copy() {

@@ -14,9 +14,10 @@ use crate::storage::expiry::{Expiry, Step};
 use crate::storage::inbox::Inbox;
 use crate::storage::prune::{ScanPosition, prune_if_near_cap};
 use crate::storage::publisher::Publisher;
-use crate::storage::results::next_match_id;
 use crate::storage::retention::Retention;
 use crate::storage::schema::configure_and_migrate;
+use crate::storage::seeds::{LongestPlay, SeedKeys};
+use crate::storage::service::{KeyKeeper, load};
 use crate::storage::snapshots::{LeagueTotals, load_snapshots};
 use crate::storage::{Health, StorageCommand, StorageHandle};
 
@@ -29,6 +30,7 @@ pub struct WriterTiming {
     pub batch: Duration,
     pub recovery: Duration,
     pub retention: Duration,
+    pub longest_play: LongestPlay,
 }
 
 pub fn spawn_writer(
@@ -37,12 +39,14 @@ pub fn spawn_writer(
     timing: WriterTiming,
     queue_capacity: usize,
 ) -> Result<StorageHandle, ServerError> {
-    let conn = open_connection(location)?;
-    configure_and_migrate(&conn, max_page_count)?;
-    conn.busy_timeout(LOCK_WAIT)?;
-    let initial_next_match_id = next_match_id(&conn)?;
+    let mut conn = open_database(location, max_page_count)?;
+    let now = Instant::now();
+    let seed_keys = SeedKeys::open(load(&conn)?, timing.longest_play, now)?;
+    let seed_keys = Arc::new(seed_keys);
     let (tx, rx) = mpsc::channel(queue_capacity);
     let health = Arc::new(Health::default());
+    let mut key_keeper = KeyKeeper::new(Arc::clone(&seed_keys), timing.recovery, now);
+    key_keeper.keep(&mut conn, &health, now);
     let retention = Arc::new(Retention::default());
     let (publisher, generations) = open_publisher(&conn, Arc::clone(&health))?;
     let snapshots = Arc::clone(&publisher.snapshots);
@@ -60,8 +64,9 @@ pub fn spawn_writer(
         refused_since: None,
         unpublished: None,
         publish_due: Instant::now(),
-        recovery_due: Instant::now() + timing.recovery,
-        expiry: Expiry::new(timing.retention, timing.recovery, Instant::now()),
+        recovery_due: now + timing.recovery,
+        key_keeper,
+        expiry: Expiry::new(timing.retention, timing.recovery, now),
     };
     let handle = thread::Builder::new()
         .name("playdqmj1-db-writer".to_string())
@@ -73,7 +78,7 @@ pub fn spawn_writer(
         retention,
         snapshots,
         generations,
-        initial_next_match_id,
+        seed_keys,
         join_handle: Arc::new(Mutex::new(Some(handle))),
     })
 }
@@ -96,11 +101,17 @@ fn open_publisher(
     Ok((publisher, generations))
 }
 
-fn open_connection(location: &StorageLocation) -> Result<Connection, ServerError> {
-    match location {
-        StorageLocation::File(path) => Ok(Connection::open(path)?),
-        StorageLocation::InMemory => Ok(Connection::open_in_memory()?),
-    }
+fn open_database(
+    location: &StorageLocation,
+    max_page_count: u32,
+) -> Result<Connection, ServerError> {
+    let conn = match location {
+        StorageLocation::File(path) => Connection::open(path)?,
+        StorageLocation::InMemory => Connection::open_in_memory()?,
+    };
+    configure_and_migrate(&conn, max_page_count)?;
+    conn.busy_timeout(LOCK_WAIT)?;
+    Ok(conn)
 }
 
 struct Database {
@@ -152,6 +163,7 @@ struct Writer {
     unpublished: Option<u64>,
     publish_due: Instant,
     recovery_due: Instant,
+    key_keeper: KeyKeeper,
     expiry: Expiry,
 }
 
@@ -171,6 +183,7 @@ impl Writer {
                 break;
             }
         }
+        self.key_keeper.close(&mut self.database.conn, &self.health);
     }
 
     fn next_command(&mut self) -> Option<StorageCommand> {
@@ -183,7 +196,10 @@ impl Writer {
                 self.recover();
                 self.recovery_due = Instant::now() + self.timing.recovery;
             }
-            let mut limit = self.recovery_due.min(self.expiry.due());
+            self.key_keeper
+                .keep(&mut self.database.conn, &self.health, Instant::now());
+            let mut limit = self.recovery_due.min(self.key_keeper.due());
+            limit = limit.min(self.expiry.due());
             if self.unpublished.is_some() {
                 limit = limit.min(self.publish_due);
             }

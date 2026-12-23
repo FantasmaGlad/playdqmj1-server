@@ -62,7 +62,7 @@ impl Bench {
             room_timeout: Duration::from_secs(600),
             rematch_timeout: REMATCH,
         };
-        let (storage, commands) = StorageHandle::unserved(16);
+        let (storage, commands) = StorageHandle::unserved(16)?;
         let rules = Arc::new(LoadedRules::from_files(synthetic())?);
         let (hub, results) = PvpHub::new(rules, storage, limits);
         Ok(Self {
@@ -315,11 +315,23 @@ fn an_outdated_deadline_leaves_the_match_running() -> TestResult {
 }
 
 #[test]
-fn a_match_without_a_winner_is_a_draw_at_the_last_turn() -> TestResult {
+fn a_match_takes_the_key_of_its_origin() -> TestResult {
     let bench = Bench::new()?;
     let now = Moment::now();
+    let (_host, _guest, _, private) = bench.private_match(now)?;
+    let (_first, _second, ranked) = bench.ranked_match(now)?;
+    assert_eq!((private.match_id % 2, ranked.match_id % 2), (1, 0));
+    Ok(())
+}
+
+#[test]
+fn a_match_without_a_winner_is_a_draw_at_the_last_turn() -> TestResult {
+    let bench = Bench::new()?;
+    let start = Moment::now();
+    let mut now = start;
     let (mut host, guest, _, started) = bench.private_match(now)?;
     for turn in 0..MAX_MATCH_TURNS {
+        now = now.after(TURN);
         assert_eq!(bench.turn_of(started.match_id), turn);
         bench.give(&host, started.match_id, turn, &[defend(0)], now)?;
         bench.give(&guest, started.match_id, turn, &[defend(4)], now)?;
@@ -330,6 +342,9 @@ fn a_match_without_a_winner_is_a_draw_at_the_last_turn() -> TestResult {
         (end.reason, end.turns),
         (MatchEndReason::TurnLimit, MAX_MATCH_TURNS)
     );
+    let longest = bench.hub.limits.longest_play();
+    assert_eq!(now.instant - start.instant, longest.queue);
+    assert_eq!(longest.room, 16 * (longest.queue + REMATCH));
     Ok(())
 }
 

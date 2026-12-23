@@ -8,6 +8,8 @@ mod publisher;
 mod results;
 mod retention;
 pub mod schema;
+mod seeds;
+mod service;
 mod snapshots;
 pub mod writer;
 
@@ -27,6 +29,7 @@ use crate::net::limits::ConnectionLimiter;
 use crate::pvp::rating::RatingOutcome;
 use results::RecordedMatch;
 use retention::{Hold, Retention};
+pub use seeds::{LongestPlay, MatchOrigin, SeedKeys};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaderboardEntry {
@@ -123,7 +126,7 @@ pub struct StorageHandle {
     pub(crate) generations: watch::Receiver<u64>,
     health: Arc<Health>,
     retention: Arc<Retention>,
-    pub(crate) initial_next_match_id: u64,
+    seed_keys: Arc<SeedKeys>,
     pub(crate) join_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
@@ -137,8 +140,8 @@ impl StorageHandle {
         writer::spawn_writer(location, max_page_count, timing, queue_capacity)
     }
 
-    pub const fn initial_next_match_id(&self) -> u64 {
-        self.initial_next_match_id
+    pub fn seed_keys(&self) -> &SeedKeys {
+        &self.seed_keys
     }
 
     pub fn protect_connected(&self, online: ConnectionLimiter) {
@@ -317,7 +320,14 @@ impl MatchRecord {
 
 #[cfg(test)]
 impl StorageHandle {
-    pub(crate) fn unserved(capacity: usize) -> (Self, mpsc::Receiver<StorageCommand>) {
+    pub(crate) fn unserved(
+        capacity: usize,
+    ) -> Result<(Self, mpsc::Receiver<StorageCommand>), ServerError> {
+        let longest = LongestPlay {
+            queue: std::time::Duration::ZERO,
+            room: std::time::Duration::ZERO,
+        };
+        let now = std::time::Instant::now();
         let (tx, commands) = mpsc::channel(capacity);
         let handle = Self {
             tx,
@@ -325,10 +335,10 @@ impl StorageHandle {
             generations: watch::channel(0).1,
             health: Arc::default(),
             retention: Arc::default(),
-            initial_next_match_id: 1,
+            seed_keys: Arc::new(SeedKeys::numbered(longest, now)?),
             join_handle: Arc::default(),
         };
-        (handle, commands)
+        Ok((handle, commands))
     }
 }
 
@@ -343,6 +353,10 @@ mod tests {
             batch: Duration::from_millis(10),
             recovery,
             retention: Duration::MAX,
+            longest_play: LongestPlay {
+                queue: Duration::from_mins(150),
+                room: Duration::from_mins(2_416),
+            },
         };
         StorageHandle::spawn(&StorageLocation::InMemory, 4096, timing, 1)
     }

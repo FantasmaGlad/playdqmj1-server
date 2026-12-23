@@ -49,6 +49,7 @@ fn storage() -> Result<StorageHandle, ServerError> {
         batch: Duration::from_millis(50),
         recovery: Duration::from_secs(1),
         retention: Duration::MAX,
+        longest_play: LIMITS.longest_play(),
     };
     StorageHandle::spawn(&StorageLocation::InMemory, 1_024, timing, 64)
 }

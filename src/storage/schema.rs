@@ -2,7 +2,7 @@ use rusqlite::{Connection, ErrorCode};
 
 use crate::error::ServerError;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const MMAP_BYTES: i64 = 64 * 1024 * 1024;
 const JOURNAL_BYTES: i64 = 16 * 1024 * 1024;
 
@@ -16,8 +16,8 @@ pub fn configure_and_migrate(conn: &Connection, max_page_count: u32) -> Result<(
         |r| r.get(0),
     )?;
     match current {
-        0 | 1 => add_public_ratings(&tx)?,
         SCHEMA_VERSION => {}
+        0..SCHEMA_VERSION => migrate(&tx, current)?,
         _ => {
             return Err(ServerError::Config(format!(
                 "unsupported database schema {current}"
@@ -26,6 +26,36 @@ pub fn configure_and_migrate(conn: &Connection, max_page_count: u32) -> Result<(
     }
     tx.commit()?;
     create_optional_indexes(conn)
+}
+
+fn migrate(tx: &Connection, former: i64) -> Result<(), ServerError> {
+    if former < 2 {
+        add_public_ratings(tx)?;
+    }
+    add_seed_keys(tx)?;
+    tx.execute(
+        "INSERT INTO schema_meta (version, applied_at_s) VALUES (?1, unixepoch())",
+        [SCHEMA_VERSION],
+    )?;
+    Ok(())
+}
+
+fn add_seed_keys(conn: &Connection) -> Result<(), ServerError> {
+    conn.execute_batch(
+        "CREATE TABLE seed_keys (
+             slot INTEGER PRIMARY KEY,
+             queue_key BLOB NOT NULL CHECK(typeof(queue_key)='blob' AND length(queue_key)=32),
+             queue_public_from_s INTEGER NOT NULL,
+             room_key BLOB NOT NULL CHECK(typeof(room_key)='blob' AND length(room_key)=32),
+             room_public_from_s INTEGER NOT NULL
+         );
+         CREATE TABLE service_time (
+             only_row INTEGER PRIMARY KEY CHECK(only_row = 1),
+             served_s INTEGER NOT NULL
+         );
+         INSERT INTO service_time VALUES (1, 0);",
+    )?;
+    Ok(())
 }
 
 fn create_optional_indexes(conn: &Connection) -> Result<(), ServerError> {
@@ -58,10 +88,6 @@ fn add_public_ratings(conn: &Connection) -> Result<(), ServerError> {
              CHECK(species_2 IS NULL OR (species_1 IS NOT NULL AND species_2 BETWEEN 0 AND 65535));
          ALTER TABLE league_ratings ADD COLUMN species_3 INTEGER
              CHECK(species_3 IS NULL OR (species_2 IS NOT NULL AND species_3 BETWEEN 0 AND 65535));"
-    )?;
-    conn.execute(
-        "INSERT INTO schema_meta (version, applied_at_s) VALUES (?1, unixepoch())",
-        [SCHEMA_VERSION],
     )?;
     Ok(())
 }
@@ -184,6 +210,50 @@ mod tests {
     }
 
     #[test]
+    fn the_schema_2_gains_the_seed_keys_and_keeps_its_rows() -> Result<(), ServerError> {
+        let conn = Connection::open_in_memory()?;
+        create_tables(&conn)?;
+        add_public_ratings(&conn)?;
+        conn.execute_batch(
+            "INSERT INTO schema_meta VALUES(2,100);
+             INSERT INTO players VALUES (x'01',x'01',1,'A',100,100);
+             INSERT INTO league_ratings
+                 VALUES(1,x'01',1050,6,2,0,100,X'0102030405060708090A0B0C0D0E0F10',7,NULL,NULL);
+             INSERT INTO matches VALUES(5,1,x'01',x'02',0,0,3,16,-16,100);",
+        )?;
+        let rows = "SELECT (SELECT group_concat(match_id) FROM matches),
+                           (SELECT hex(public_id) || species_1 FROM league_ratings)";
+        let read = |query| -> Result<(String, String), rusqlite::Error> {
+            conn.query_row(query, [], |row| row.try_into())
+        };
+        let before = read(rows)?;
+        for _ in 0..2 {
+            configure_and_migrate(&conn, 4096)?;
+            assert_eq!(read(rows)?, before);
+            let state = read(
+                "SELECT (SELECT group_concat(version) FROM schema_meta),
+                        (SELECT CAST(served_s AS TEXT) FROM service_time)",
+            )?;
+            assert_eq!(state, ("2,3".to_owned(), "0".to_owned()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_and_left_as_it_is() -> Result<(), ServerError> {
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, 4096)?;
+        conn.execute(
+            "INSERT INTO schema_meta VALUES (?1, 0)",
+            [SCHEMA_VERSION + 1],
+        )?;
+        let before = schema_objects(&conn)?;
+        assert!(configure_and_migrate(&conn, 4096).is_err());
+        assert_eq!(schema_objects(&conn)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn migration_failure_keeps_original_schema() -> Result<(), ServerError> {
         let conn = Connection::open_in_memory()?;
         create_tables(&conn)?;
@@ -242,7 +312,7 @@ mod tests {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        assert_eq!(versions, (0, 2));
+        assert_eq!(versions, (0, SCHEMA_VERSION));
         let plan: String = conn.query_row(
             "EXPLAIN QUERY PLAN SELECT 1 FROM league_ratings WHERE key_id = x'00'",
             [],

@@ -66,7 +66,6 @@ pub(super) struct Room {
 #[derive(Debug)]
 pub(super) struct Lobby {
     next_session_id: SessionId,
-    next_match_id: u64,
     pub sessions: BTreeMap<SessionId, Session>,
     players: BTreeMap<KeyId, PlayerEntry>,
     pub watching: BTreeMap<SessionId, RoomCode>,
@@ -80,10 +79,9 @@ pub(super) struct Lobby {
 }
 
 impl Lobby {
-    pub fn new(next_match_id: u64, sooner_deadline: Arc<Notify>) -> Self {
+    pub fn new(sooner_deadline: Arc<Notify>) -> Self {
         Self {
             next_session_id: 1,
-            next_match_id,
             sessions: BTreeMap::new(),
             players: BTreeMap::new(),
             watching: BTreeMap::new(),
@@ -100,12 +98,6 @@ impl Lobby {
     pub fn take_session_id(&mut self) -> SessionId {
         let id = self.next_session_id;
         self.next_session_id = id.wrapping_add(1).max(1);
-        id
-    }
-
-    pub fn take_match_id(&mut self) -> u64 {
-        let id = self.next_match_id;
-        self.next_match_id = id.wrapping_add(1).max(1);
         id
     }
 

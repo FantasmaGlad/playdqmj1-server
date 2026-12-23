@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn unchanged_standings_keep_their_edition() -> Result<()> {
-        let (store, _commands) = StorageHandle::unserved(1);
+        let (store, _commands) = StorageHandle::unserved(1).map_err(|_| Problem::INTERNAL)?;
         let boards = Boards::new(&store)?;
         let edition = Arc::clone(&boards.history.load().current);
         store.snapshots.store(Arc::new(LeaderboardSnapshots {
