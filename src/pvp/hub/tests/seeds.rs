@@ -1,3 +1,4 @@
+use futures_util::FutureExt;
 use playdqmj1_core::proto::{COMMITMENT_LEN, SEED_LEN, verify_seed};
 
 use super::*;
@@ -258,6 +259,46 @@ fn a_player_who_returns_to_its_match_receives_the_seed_once() -> TestResult {
     table.assert_silent();
     table.bench.hub.expire(table.now.after(REMATCH));
     table.assert_published()
+}
+
+#[test]
+fn a_player_of_many_series_receives_every_seed_without_eviction() -> TestResult {
+    const SERIES: usize = 6;
+    for (waiting_frames, matches, kept) in [(64, MAX_SERIES - 1, 1), (8, 2, 0)] {
+        let bench = Bench::waiting_for(waiting_frames)?;
+        let now = Moment::now();
+        let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
+        let mut told = [Vec::new(), Vec::new()];
+        for _ in 0..SERIES {
+            let (_, started) = bench.meet(&mut host, &mut guest, now)?;
+            let mut match_id = started.match_id;
+            for left in (0..matches).rev() {
+                let forfeit = ClientMessage::Forfeit { match_id };
+                bench.hub.handle(&guest.session, &forfeit, now);
+                for (peer, told) in [&mut host, &mut guest].into_iter().zip(&mut told) {
+                    told.extend(peer.received()?.seeds);
+                }
+                if left > 0 {
+                    for peer in [&host, &guest] {
+                        let ask = ClientMessage::Rematch { match_id };
+                        bench.hub.handle(&peer.session, &ask, now);
+                    }
+                    match_id = host.started()?.match_id;
+                    guest.started()?;
+                }
+            }
+        }
+        assert_eq!(bench.hub.lobby()?.kept_rooms(), kept);
+        bench.hub.drain(now);
+        for (peer, told) in [&mut host, &mut guest].into_iter().zip(&mut told) {
+            assert!(peer.session.evicted().now_or_never().is_none());
+            told.extend(peer.received()?.seeds);
+            let told: Vec<u64> = told.iter().map(|&(match_id, _)| match_id).collect();
+            let played = u64::try_from(SERIES * matches)?;
+            assert_eq!(told, (1..=played).collect::<Vec<_>>());
+        }
+    }
+    Ok(())
 }
 
 #[test]

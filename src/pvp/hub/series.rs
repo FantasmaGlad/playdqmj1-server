@@ -7,6 +7,11 @@ use super::lobby::{Lobby, Room, Stage};
 use crate::pvp::session::{Session, SessionId, broadcast, encode};
 
 pub(super) const MAX_SERIES: usize = 16;
+const QUEUE_SHARE: usize = 4;
+
+pub(super) fn longest_series(waiting_frames: usize) -> usize {
+    (waiting_frames / QUEUE_SHARE).clamp(1, MAX_SERIES)
+}
 
 #[derive(Default)]
 pub(super) struct Series(Vec<(u64, [u8; SEED_LEN])>);
@@ -26,8 +31,8 @@ impl Series {
         self.0.push((match_id, seed));
     }
 
-    pub const fn is_full(&self) -> bool {
-        self.0.len() >= MAX_SERIES
+    pub const fn len(&self) -> usize {
+        self.0.len()
     }
 }
 

@@ -42,11 +42,19 @@ impl Bench {
     }
 
     fn returning_within(resume_timeout: Duration) -> TestResult<Self> {
+        Self::limited(resume_timeout, 4_096)
+    }
+
+    fn waiting_for(waiting_frames: usize) -> TestResult<Self> {
+        Self::limited(RESUME, waiting_frames)
+    }
+
+    fn limited(resume_timeout: Duration, waiting_frames: usize) -> TestResult<Self> {
         let limits = HubLimits {
             max_rooms: 8,
             max_matches: 8,
             max_spectators: 4,
-            waiting_frames: 4_096,
+            waiting_frames,
             turn_timeout: TURN,
             resume_timeout,
             room_timeout: Duration::from_secs(600),
@@ -524,15 +532,18 @@ fn a_player_who_answers_a_rematch_no_longer_watches() -> TestResult {
 fn rooms_kept_for_a_rematch_are_limited_and_expire() -> TestResult {
     let bench = Bench::new()?;
     let now = Moment::now();
-    let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
-    let mut matches = Vec::new();
-    for _ in 0..10 {
+    let (mut players, mut matches) = (Vec::new(), Vec::new());
+    for pair in 0..10 {
+        let (mut host, mut guest) = (bench.enter(2 * pair + 1)?, bench.enter(2 * pair + 2)?);
         let (_, started) = bench.meet(&mut host, &mut guest, now)?;
         let match_id = started.match_id;
         let forfeit = ClientMessage::Forfeit { match_id };
         bench.hub.handle(&guest.session, &forfeit, now);
         matches.push(match_id);
+        players.push((host, guest));
     }
+    let (_, mut guest) = players.remove(8);
+    let (mut host, _) = players.remove(7);
     assert_eq!(bench.hub.lobby()?.kept_rooms(), 8);
     let ask = |match_id| ClientMessage::Rematch { match_id };
     bench.hub.handle(&host.session, &ask(matches[7]), now);

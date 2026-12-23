@@ -1,6 +1,7 @@
 use playdqmj1_core::proto::{RoomCode, ServerMessage};
 
 use super::lobby::{Lobby, Position, Rematch, Stage};
+use super::series::longest_series;
 use super::{PvpHub, Subject};
 use crate::pvp::match_state::ActiveMatch;
 use crate::pvp::moment::Moment;
@@ -20,13 +21,18 @@ impl PvpHub {
             sides: ended.seats.each_ref().map(|seat| seat.contender.clone()),
             asked: None,
         };
+        for player in rematch.players() {
+            if let Some(former) = lobby.last_room(player) {
+                Self::close_room(lobby, former, None);
+            }
+        }
         let spectators = std::mem::take(&mut ended.spectators);
         lobby.change_stage(code, Stage::Over(Box::new(rematch)), spectators);
         let Some(room) = lobby.room_mut(code) else {
             return;
         };
         room.series.add(ended.match_id, ended.battle.seed());
-        if room.series.is_full()
+        if room.series.len() >= longest_series(self.limits.waiting_frames)
             || lobby.ensure_open().is_err()
             || lobby.kept_rooms() > self.limits.max_rooms
         {
