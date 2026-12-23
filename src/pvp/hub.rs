@@ -25,7 +25,7 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
-use deadlines::{Deadlines, Subject};
+use deadlines::Subject;
 use lobby::{Lobby, Position};
 pub use settlement::PendingResults;
 
@@ -49,7 +49,7 @@ struct PendingResult {
 #[derive(Debug, Clone)]
 pub struct PvpHub {
     lobby: Arc<Mutex<Lobby>>,
-    deadlines: Arc<Deadlines>,
+    sooner_deadline: Arc<Notify>,
     last_match_ended: Arc<Notify>,
     rules: Arc<LoadedRules>,
     storage: StorageHandle,
@@ -73,9 +73,14 @@ impl PvpHub {
         limits: HubLimits,
     ) -> (Self, PendingResults) {
         let (results, pending) = mpsc::unbounded_channel();
+        let sooner_deadline = Arc::new(Notify::new());
+        let lobby = Lobby::new(
+            storage.initial_next_match_id(),
+            Arc::clone(&sooner_deadline),
+        );
         let hub = Self {
-            lobby: Arc::new(Mutex::new(Lobby::new(storage.initial_next_match_id()))),
-            deadlines: Arc::new(Deadlines::default()),
+            lobby: Arc::new(Mutex::new(lobby)),
+            sooner_deadline,
             last_match_ended: Arc::default(),
             rules,
             storage,
@@ -178,7 +183,7 @@ impl PvpHub {
                 Ok(())
             }
             Some(Position::Match(match_id)) => {
-                self.keep_seat_of_absent(&lobby, session, match_id, now)
+                self.keep_seat_of_absent(&mut lobby, session, match_id, now)
             }
             None => Ok(()),
         };
@@ -189,20 +194,28 @@ impl PvpHub {
     }
 
     pub async fn wait_for_deadline(&self) {
-        self.deadlines.wait().await;
+        let sooner = self.sooner_deadline.notified();
+        let next = self.lobby().ok().and_then(|lobby| lobby.deadlines.next());
+        match next {
+            Some(at) => {
+                tokio::select! {
+                    () = tokio::time::sleep_until(at.into()) => {}
+                    () = sooner => {}
+                }
+            }
+            None => sooner.await,
+        }
     }
 
     pub fn expire(&self, now: Moment) {
-        let Ok(due) = self.deadlines.take_due(now.instant) else {
-            return;
-        };
-        for subject in due {
+        loop {
             let Ok(mut lobby) = self.lobby() else {
                 return;
             };
-            match subject {
-                Subject::Match(match_id) => self.expire_match(&mut lobby, match_id, now),
-                Subject::Room(code) => Self::expire_room(&mut lobby, code, now),
+            match lobby.deadlines.take_due(now.instant) {
+                Some(Subject::Match(match_id)) => self.expire_match(&mut lobby, match_id, now),
+                Some(Subject::Room(code)) => Self::close_room(&mut lobby, code, None),
+                None => return,
             }
         }
     }

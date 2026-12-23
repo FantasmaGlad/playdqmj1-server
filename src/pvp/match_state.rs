@@ -161,6 +161,14 @@ impl ActiveMatch {
         broadcast(&self.spectators, || shown(None));
     }
 
+    pub fn next_deadline(&self, now: Instant) -> Instant {
+        let returns = self.seats.iter().filter_map(|seat| seat.absent_until);
+        returns
+            .map(|until| until.instant)
+            .filter(|&until| until > now)
+            .fold(self.turn_deadline.instant, Instant::min)
+    }
+
     pub fn verdict(&self, now: Instant) -> Option<Outcome> {
         let turn_over = now >= self.turn_deadline.instant;
         let gone = |side: usize| {

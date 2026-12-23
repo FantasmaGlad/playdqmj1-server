@@ -37,7 +37,7 @@ impl PvpHub {
                 turn,
             });
             active.tell_opponent(side, OpponentState::OrdersReceived);
-            self.resolve_turn(&mut active, &rules, now)?;
+            self.resolve_turn(&mut active, &rules, now);
             active.ending.is_some()
         };
         if over {
@@ -46,34 +46,25 @@ impl PvpHub {
         Ok(())
     }
 
-    fn resolve_turn(
-        &self,
-        active: &mut ActiveMatch,
-        rules: &BattleRules<'_>,
-        now: Moment,
-    ) -> Result<(), ServerError> {
+    fn resolve_turn(&self, active: &mut ActiveMatch, rules: &BattleRules<'_>, now: Moment) {
         let mut log = BattleLog::new();
         let resolved = match active.battle.resolve(rules, &mut log) {
             Ok(Some(resolved)) => resolved,
-            Ok(None) => return Ok(()),
+            Ok(None) => return,
             Err(err) => {
                 let (match_id, turn) = (active.match_id, active.battle.turn());
                 tracing::error!(match_id, turn, error = %err, "match cancelled by the battle engine");
                 active.ending = Some(Outcome::CANCELLED);
-                return Ok(());
+                return;
             }
         };
         active.ending = active.battle.outcome();
         let continues = active.ending.is_none();
         if continues {
             active.turn_deadline = now.after(self.limits.turn_timeout);
-            let subject = Subject::Match(active.match_id);
-            self.deadlines
-                .schedule(active.turn_deadline.instant, subject)?;
         }
         active.send_turn(resolved, &log, continues);
         active.ending = active.ending.or_else(|| active.verdict(now.instant));
-        Ok(())
     }
 
     pub(super) fn forfeit(
@@ -123,15 +114,15 @@ impl PvpHub {
 
     pub(super) fn keep_seat_of_absent(
         &self,
-        lobby: &Lobby,
+        lobby: &mut Lobby,
         session: &Session,
         match_id: u64,
         now: Moment,
     ) -> Result<(), ServerError> {
-        let Some(shared) = lobby.matches.get(&match_id) else {
+        let Some(shared) = lobby.matches.get(&match_id).cloned() else {
             return Ok(());
         };
-        let mut active = lock(shared)?;
+        let mut active = lock(&shared)?;
         let Some(side) = active.side_of(session.id()) else {
             return Ok(());
         };
@@ -139,8 +130,11 @@ impl PvpHub {
         active.seats[side].absent_until = Some(until);
         let resume_deadline_ms = until.unix_ms;
         active.send_state_of(side, OpponentState::Disconnected { resume_deadline_ms });
-        self.deadlines
-            .schedule(until.instant, Subject::Match(match_id))
+        if active.ending.is_none() {
+            let subject = Subject::Match(match_id);
+            lobby.deadlines.bring_forward(subject, until.instant);
+        }
+        Ok(())
     }
 
     pub(super) fn expire_match(&self, lobby: &mut Lobby, match_id: u64, now: Moment) {

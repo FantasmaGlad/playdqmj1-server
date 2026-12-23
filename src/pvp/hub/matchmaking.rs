@@ -84,8 +84,6 @@ impl PvpHub {
         let rosters = pairing.contenders.each_ref().map(|side| &side.roster);
         let battle = Battle::start(match_id, seed, rosters).map_err(ServerError::from)?;
         let turn_deadline = now.after(self.limits.turn_timeout);
-        self.deadlines
-            .schedule(turn_deadline.instant, Subject::Match(match_id))?;
         let league = pairing.league;
         let active = ActiveMatch {
             match_id,
@@ -110,6 +108,8 @@ impl PvpHub {
         }
         active.introduce_to(&active.spectators);
         lobby.matches.insert(match_id, Arc::new(Mutex::new(active)));
+        let first = turn_deadline.instant;
+        lobby.deadlines.set(Subject::Match(match_id), first);
         Ok(match_id)
     }
 }

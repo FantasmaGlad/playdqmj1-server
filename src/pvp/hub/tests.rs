@@ -1,8 +1,7 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Bytes;
-use futures_util::FutureExt;
 use playdqmj1_core::proto::{
     ClientMessage, Incoming, KeyId, League, MatchEndReason, MatchEnded, MatchStarted, Nickname,
     OrderList, QueueJoin, RoomCode, RoomCreate, RoomJoin, ServerMessage, SignatureAlgorithm,
@@ -13,8 +12,7 @@ use playdqmj1_core::sim::{
 };
 use tokio::sync::mpsc;
 
-use super::deadlines::{Deadlines, Subject};
-use super::{HubLimits, PendingResults, PvpHub, lock};
+use super::{HubLimits, PendingResults, PvpHub, Subject, lock};
 use crate::auth::Player;
 use crate::pvp::{Moment, Outcome, Session};
 use crate::rules::LoadedRules;
@@ -34,13 +32,17 @@ struct Bench {
 
 impl Bench {
     fn new() -> TestResult<Self> {
+        Self::returning_within(RESUME)
+    }
+
+    fn returning_within(resume_timeout: Duration) -> TestResult<Self> {
         let limits = HubLimits {
             max_rooms: 8,
             max_matches: 8,
             max_spectators: 4,
             waiting_frames: 4_096,
             turn_timeout: TURN,
-            resume_timeout: RESUME,
+            resume_timeout,
             room_timeout: Duration::from_secs(600),
         };
         let (storage, commands) = StorageHandle::unserved(16);
@@ -216,6 +218,30 @@ fn a_return_at_the_last_moment_keeps_the_seat() -> TestResult {
 }
 
 #[test]
+fn each_absence_is_judged_at_its_own_deadline() -> TestResult {
+    let bench = Bench::returning_within(Duration::from_secs(10))?;
+    let start = Moment::now();
+    let at = |secs| start.after(Duration::from_secs(secs));
+    let (mut host, guest, code, started) = bench.private_match(start)?;
+    let mut witness = bench.enter(5)?;
+    let watch = ClientMessage::RoomJoin(RoomJoin { code, team: None });
+    bench.hub.handle(&witness.session, &watch, start);
+    bench.strike(&host, started.match_id, 0, 0, start)?;
+    bench.hub.disconnect(&host.session, at(1));
+    bench.hub.disconnect(&guest.session, at(3));
+    for (secs, running) in [(10, 1), (11, 1), (12, 1), (13, 0)] {
+        bench.hub.expire(at(secs));
+        assert_eq!(bench.hub.active_match_count(), running, "{secs}");
+    }
+    for peer in [&mut host, &mut witness] {
+        let end = peer.ended().ok_or("end")?;
+        assert_eq!(end.winner, Some(BattleWinner::Side(0)));
+        assert_eq!(end.reason, MatchEndReason::Disconnect);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_ranked_seat_stays_taken_until_the_rating_is_known() -> TestResult {
     let bench = Bench::new()?;
     let now = Moment::now();
@@ -318,17 +344,30 @@ impl Bench {
 }
 
 #[test]
-fn deadlines_are_taken_in_order_and_wake_a_waiter() -> TestResult {
-    let deadlines = Deadlines::default();
-    let now = Instant::now();
-    let later = now + Duration::from_secs(60);
-    let mut waiting = Box::pin(deadlines.wait());
-    assert!(waiting.as_mut().now_or_never().is_none());
-    deadlines.schedule(later, Subject::Match(1))?;
-    assert!(waiting.as_mut().now_or_never().is_some());
-    deadlines.schedule(now, Subject::Match(2))?;
-    assert_eq!(deadlines.take_due(now)?, [Subject::Match(2)]);
-    assert_eq!(deadlines.take_due(now)?, []);
-    assert_eq!(deadlines.take_due(later)?, [Subject::Match(1)]);
+fn a_match_and_a_room_hold_one_deadline_however_busy_they_are() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (host, guest, _, started) = bench.private_match(now)?;
+    let visitor = bench.enter(6)?;
+    let create = ClientMessage::RoomCreate(RoomCreate {
+        league: League::Untested,
+        allow_spectators: true,
+        team: team()?,
+    });
+    for turn in 0..100 {
+        bench.strike(&host, started.match_id, turn, 0, now)?;
+        bench.strike(&guest, started.match_id, turn, 1, now)?;
+        bench.hub.handle(&visitor.session, &create, now);
+        bench
+            .hub
+            .handle(&visitor.session, &ClientMessage::RoomLeave, now);
+    }
+    assert_eq!(bench.turn_of(started.match_id), 100);
+    let last = now.after(RESUME * 60).instant;
+    let mut lobby = bench.hub.lobby()?;
+    let left = Subject::Match(started.match_id);
+    assert_eq!(lobby.deadlines.take_due(last), Some(left));
+    assert_eq!(lobby.deadlines.next(), None);
+    drop(lobby);
     Ok(())
 }

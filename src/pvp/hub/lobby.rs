@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::sync::Arc;
 
 use playdqmj1_core::proto::{KeyId, League, RoomCode};
+use tokio::sync::Notify;
 
+use super::deadlines::{Deadlines, Subject};
 use crate::pvp::match_state::{Contender, SharedMatch};
 use crate::pvp::refusal::Refusal;
 use crate::pvp::session::{Session, SessionId};
@@ -32,10 +34,7 @@ struct PlayerEntry {
 
 #[derive(Debug)]
 pub(super) enum Stage {
-    Waiting {
-        host: Box<Contender>,
-        until: Instant,
-    },
+    Waiting(Box<Contender>),
     Playing(u64),
 }
 
@@ -58,11 +57,12 @@ pub(super) struct Lobby {
     rooms: BTreeMap<RoomCode, Room>,
     waiting_rooms: usize,
     pub matches: BTreeMap<u64, SharedMatch>,
+    pub deadlines: Deadlines,
     pub stopping: bool,
 }
 
 impl Lobby {
-    pub fn new(next_match_id: u64) -> Self {
+    pub fn new(next_match_id: u64, sooner_deadline: Arc<Notify>) -> Self {
         Self {
             next_session_id: 1,
             next_match_id,
@@ -73,6 +73,7 @@ impl Lobby {
             rooms: BTreeMap::new(),
             waiting_rooms: 0,
             matches: BTreeMap::new(),
+            deadlines: Deadlines::new(sooner_deadline),
             stopping: false,
         }
     }
@@ -195,6 +196,7 @@ impl Lobby {
 
     pub fn close_room(&mut self, code: RoomCode) -> Option<Room> {
         let room = self.rooms.remove(&code)?;
+        self.deadlines.clear(Subject::Room(code));
         self.waiting_rooms -= usize::from(room.is_waiting());
         Some(room)
     }
@@ -202,6 +204,6 @@ impl Lobby {
 
 impl Room {
     const fn is_waiting(&self) -> bool {
-        matches!(self.stage, Stage::Waiting { .. })
+        matches!(self.stage, Stage::Waiting(_))
     }
 }

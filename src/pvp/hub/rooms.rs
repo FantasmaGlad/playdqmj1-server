@@ -32,7 +32,7 @@ fn free_code(lobby: &Lobby) -> Result<RoomCode, Refusal> {
 
 impl Room {
     fn announce(&self) {
-        if let Stage::Waiting { host, .. } = &self.stage {
+        if let Stage::Waiting(host) = &self.stage {
             let members = self.spectators.iter().chain([&host.session]);
             broadcast(members, || encode(&status(1, self.spectators.len())));
         }
@@ -63,15 +63,15 @@ impl PvpHub {
             return Err(Refusal::ServerFull);
         }
         let code = free_code(&lobby)?;
-        let until = now.after(self.limits.room_timeout).instant;
-        self.deadlines.schedule(until, Subject::Room(code))?;
         let room = Room {
             league,
             allow_spectators: create.allow_spectators,
             spectators: Vec::new(),
-            stage: Stage::Waiting { host, until },
+            stage: Stage::Waiting(host),
         };
         lobby.open_room(code, room);
+        let until = now.after(self.limits.room_timeout).instant;
+        lobby.deadlines.set(Subject::Room(code), until);
         lobby.take_position(session.key_id(), Position::Room(code));
         session.send(&ServerMessage::RoomCreated(RoomCreated { code, league }));
         Ok(())
@@ -98,7 +98,7 @@ impl PvpHub {
         let same_league = |room: &&Room| room.league == league;
         let room = lobby.room(code).filter(same_league);
         let room = room.ok_or(Refusal::RoomNotFound)?;
-        let Stage::Waiting { host, .. } = &room.stage else {
+        let Stage::Waiting(host) = &room.stage else {
             return Err(Refusal::RoomFull);
         };
         let pairing = Pairing {
@@ -124,7 +124,7 @@ impl PvpHub {
             Some(room) if !room.allow_spectators => return Err(Refusal::SpectatorsRefused),
             Some(room) => match room.stage {
                 Stage::Playing(match_id) => lobby.matches.get(&match_id).cloned(),
-                Stage::Waiting { .. } => {
+                Stage::Waiting(_) => {
                     if room.spectators.len() >= max_spectators {
                         return Err(Refusal::RoomFull);
                     }
@@ -178,28 +178,18 @@ impl PvpHub {
         if !Self::stop_watching(&mut lobby, session)
             && let Some(Position::Room(code)) = lobby.position(session.key_id())
         {
-            close_waiting_room(&mut lobby, code, Some(session.id()));
+            Self::close_room(&mut lobby, code, Some(session.id()));
         }
         Ok(())
     }
 
     pub(super) fn leave_room_held_by(lobby: &mut Lobby, session: &Session, code: RoomCode) {
         let held = lobby.room(code).is_some_and(|room| match &room.stage {
-            Stage::Waiting { host, .. } => host.session.id() == session.id(),
+            Stage::Waiting(host) => host.session.id() == session.id(),
             Stage::Playing(_) => false,
         });
         if held {
-            close_waiting_room(lobby, code, Some(session.id()));
-        }
-    }
-
-    pub(super) fn expire_room(lobby: &mut Lobby, code: RoomCode, now: Moment) {
-        let expired = lobby.room(code).is_some_and(|room| match room.stage {
-            Stage::Waiting { until, .. } => until <= now.instant,
-            Stage::Playing(_) => false,
-        });
-        if expired {
-            close_waiting_room(lobby, code, None);
+            Self::close_room(lobby, code, Some(session.id()));
         }
     }
 
@@ -209,20 +199,20 @@ impl PvpHub {
             lobby.watching.remove(&spectator.id());
         }
     }
-}
 
-fn close_waiting_room(lobby: &mut Lobby, code: RoomCode, leaver: Option<SessionId>) {
-    let Some(room) = lobby.close_room(code) else {
-        return;
-    };
-    let mut members = room.spectators;
-    for spectator in &members {
-        lobby.watching.remove(&spectator.id());
+    pub(super) fn close_room(lobby: &mut Lobby, code: RoomCode, leaver: Option<SessionId>) {
+        let Some(room) = lobby.close_room(code) else {
+            return;
+        };
+        let mut members = room.spectators;
+        for spectator in &members {
+            lobby.watching.remove(&spectator.id());
+        }
+        if let Stage::Waiting(host) = room.stage {
+            lobby.leave_position(host.session.key_id(), Position::Room(code));
+            members.push(host.session);
+        }
+        let others = members.iter().filter(|member| Some(member.id()) != leaver);
+        broadcast(others, || encode(&Refusal::RoomClosed.answer(0)));
     }
-    if let Stage::Waiting { host, .. } = room.stage {
-        lobby.leave_position(host.session.key_id(), Position::Room(code));
-        members.push(host.session);
-    }
-    let others = members.iter().filter(|member| Some(member.id()) != leaver);
-    broadcast(others, || encode(&Refusal::RoomClosed.answer(0)));
 }

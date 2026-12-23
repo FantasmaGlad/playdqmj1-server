@@ -5,7 +5,7 @@ use playdqmj1_core::proto::{
 use tokio::sync::{mpsc, watch};
 
 use super::lobby::{Lobby, Position};
-use super::{PendingResult, PvpHub, lock};
+use super::{PendingResult, PvpHub, Subject, lock};
 use crate::error::ServerError;
 use crate::pvp::battle::Outcome;
 use crate::pvp::match_state::{ActiveMatch, SharedMatch};
@@ -55,11 +55,17 @@ impl PvpHub {
         decide: impl FnOnce(&ActiveMatch) -> Option<Outcome>,
     ) -> Result<(), ServerError> {
         let mut active = lock(shared)?;
-        let ending = active.ending.or_else(|| decide(&active));
-        let Some(outcome) = ending.filter(|_| !active.recorded) else {
+        let subject = Subject::Match(active.match_id);
+        let Some(outcome) = active.ending.or_else(|| decide(&active)) else {
+            let next = active.next_deadline(now.instant);
+            lobby.deadlines.set(subject, next);
             return Ok(());
         };
+        lobby.deadlines.clear(subject);
         active.ending = Some(outcome);
+        if active.recorded {
+            return Ok(());
+        }
         let rating = if active.ranked && outcome.reason != MatchEndReason::Cancelled {
             let record = active.record(outcome, now.unix_ms / 1_000);
             let match_id = active.match_id;
