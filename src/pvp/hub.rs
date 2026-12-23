@@ -24,14 +24,13 @@ mod matchmaking;
 mod play;
 mod rematch;
 mod rooms;
-mod series;
 mod settlement;
 #[cfg(test)]
 mod tests;
 
 use deadlines::Subject;
 use lobby::{Lobby, Position};
-use series::MAX_SERIES;
+use rematch::MAX_SERIES;
 pub use settlement::PendingResults;
 
 const LEAGUES: [League; 2] = [League::Vanilla, League::Untested];

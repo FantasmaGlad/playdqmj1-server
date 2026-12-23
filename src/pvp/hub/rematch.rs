@@ -1,12 +1,13 @@
 use playdqmj1_core::proto::{RoomCode, ServerMessage};
 
 use super::lobby::{Lobby, Position, Rematch, Stage};
-use super::series::longest_series;
 use super::{PvpHub, Subject};
 use crate::pvp::match_state::ActiveMatch;
 use crate::pvp::moment::Moment;
 use crate::pvp::refusal::Refusal;
 use crate::pvp::session::Session;
+
+pub(super) const MAX_SERIES: u8 = 16;
 
 impl PvpHub {
     pub(super) fn keep_room(
@@ -31,8 +32,8 @@ impl PvpHub {
         let Some(room) = lobby.room_mut(code) else {
             return;
         };
-        room.series.add(ended.match_id, ended.battle.seed());
-        if room.series.len() >= longest_series(self.limits.waiting_frames)
+        room.ended_matches += 1;
+        if room.ended_matches >= MAX_SERIES
             || lobby.ensure_open().is_err()
             || lobby.kept_rooms() > self.limits.max_rooms
         {

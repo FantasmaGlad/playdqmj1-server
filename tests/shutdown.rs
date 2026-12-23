@@ -11,9 +11,7 @@ use common::client::{Client, compete, fight, meet, private_match, ranked_match};
 use common::{
     FRAGILE, Folder, PATIENCE, SERVER_NAME, STRONG, STURDY, TestResult, attack, metric, start, team,
 };
-use playdqmj1_core::proto::{
-    ClientMessage, League, MatchEndReason, ProtocolErrorCode, verify_seed,
-};
+use playdqmj1_core::proto::{ClientMessage, League, MatchEndReason, ProtocolErrorCode};
 use playdqmj1_core::sim::BattleWinner;
 use playdqmj1_server::StorageLocation;
 use playdqmj1_server::auth::unix_timestamp_ms;
@@ -254,16 +252,12 @@ async fn a_result_that_cannot_be_written_in_time_is_still_announced() -> TestRes
     second.send(&ClientMessage::Forfeit { match_id }).await?;
     first.stays_silent().await?;
     let stopping = tokio::spawn(server.shutdown());
-    let mut published = Vec::new();
     for player in [&mut first, &mut second] {
         let end = player.ended().await?;
         assert_eq!((end.reason, end.ratings), (MatchEndReason::Forfeit, None));
         assert_eq!(player.error().await?.code, ProtocolErrorCode::InternalError);
-        published.push(player.seed().await?);
         assert_stopped(player).await?;
     }
-    assert_eq!(published[0], published[1]);
-    verify_seed(match_id, &published[0].1, &started.seed_commitment)?;
     external.execute_batch("COMMIT")?;
     timeout(PATIENCE, stopping).await???;
     Ok(())
