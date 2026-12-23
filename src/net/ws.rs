@@ -5,16 +5,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use playdqmj1_core::proto::{
     AuthAccepted, ClientMessage, MAX_FRAME_LEN, ProtocolErrorCode, ProtocolErrorFrame,
     ServerMessage, decode_client_frame,
 };
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::auth::{AuthChallenge, Player, unix_timestamp_secs};
@@ -73,7 +74,7 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
         opened = open_session(&mut socket, &state) => opened,
     };
     let Some((ident, _key_lease)) = opened else {
-        let _ = timeout(CLOSE_FLUSH_TIMEOUT, socket.close()).await;
+        let _ = timeout(CLOSE_FLUSH_TIMEOUT, close(&mut socket, &stopped)).await;
         return;
     };
     let evict = Arc::new(Notify::new());
@@ -84,7 +85,13 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
 
     let (ws_tx, mut ws_rx) = socket.split();
     let registry = state.registry.clone();
-    let mut writer_task = tokio::spawn(write_frames(ws_tx, out_rx, registry, ident.session_id));
+    let writer_task = tokio::spawn(write_frames(
+        ws_tx,
+        out_rx,
+        registry,
+        ident.session_id,
+        stopped,
+    ));
 
     let flush_before_close = read_client_loop(&mut ws_rx, &mut state, ident, &evict).await;
 
@@ -92,15 +99,24 @@ async fn handle_socket(mut socket: WebSocket, mut state: WsState, _ip_lease: IpL
     let cleanup = state.hub.handle_disconnect(ident.session_id);
     state.registry.deliver(&state.hub, cleanup).await;
     if flush_before_close {
-        if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
-            .await
-            .is_err()
-        {
-            writer_task.abort();
-        }
+        hang_up(writer_task, ws_rx).await;
     } else {
         writer_task.abort();
     }
+}
+
+async fn hang_up(
+    mut writer_task: JoinHandle<()>,
+    mut unread: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+) {
+    if timeout(CLOSE_FLUSH_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
+    let read_to_the_end = async { while let Some(Ok(_)) = unread.next().await {} };
+    let _ = timeout(CLOSE_FLUSH_TIMEOUT, read_to_the_end).await;
 }
 
 async fn open_session(
@@ -115,10 +131,11 @@ async fn open_session(
 }
 
 async fn write_frames(
-    mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut ws_tx: impl Sink<Message, Error = axum::Error> + Unpin,
     mut out_rx: mpsc::Receiver<Bytes>,
     registry: SessionRegistry,
     session_id: SessionId,
+    stopped: watch::Receiver<bool>,
 ) {
     while let Some(payload) = out_rx.recv().await {
         if let Err(err) = ws_tx.send(Message::Binary(payload)).await {
@@ -130,7 +147,21 @@ async fn write_frames(
             return;
         }
     }
-    let _ = ws_tx.close().await;
+    let _ = close(&mut ws_tx, &stopped).await;
+}
+
+async fn close(
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
+    stopped: &watch::Receiver<bool>,
+) -> Result<(), axum::Error> {
+    if *stopped.borrow() {
+        let going_away = CloseFrame {
+            code: close_code::AWAY,
+            reason: Utf8Bytes::from_static("server stopping"),
+        };
+        socket.send(Message::Close(Some(going_away))).await?;
+    }
+    socket.close().await
 }
 
 fn is_stalled(err: &(dyn Error + 'static)) -> bool {
@@ -156,9 +187,13 @@ async fn read_client_loop(
         let Some(Ok(frame)) = next else {
             return false;
         };
+        if !rate_limiter.allow(Instant::now()) {
+            refuse(state, ident, ProtocolErrorCode::RateLimited, 3);
+            return true;
+        }
         match frame {
             Message::Binary(bytes) => {
-                if !handle_binary_frame(state, ident, &bytes, &mut rate_limiter).await {
+                if !handle_binary_frame(state, ident, &bytes).await {
                     return true;
                 }
             }
@@ -168,39 +203,22 @@ async fn read_client_loop(
     }
 }
 
-async fn handle_binary_frame(
-    state: &WsState,
-    ident: SessionIdentity,
-    bytes: &[u8],
-    rate_limiter: &mut FrameRateLimiter,
-) -> bool {
+fn refuse(state: &WsState, ident: SessionIdentity, code: ProtocolErrorCode, detail_code: u16) {
+    let error = ServerMessage::Error(ProtocolErrorFrame { code, detail_code });
+    let refusal = [Delivery::single(ident.session_id, error)];
+    state.registry.dispatch(&refusal);
+}
+
+async fn handle_binary_frame(state: &WsState, ident: SessionIdentity, bytes: &[u8]) -> bool {
     if bytes.len() > MAX_FRAME_LEN {
         return false;
-    }
-    if !rate_limiter.allow(Instant::now()) {
-        let err_delivery = [Delivery::single(
-            ident.session_id,
-            ServerMessage::Error(ProtocolErrorFrame {
-                code: ProtocolErrorCode::RateLimited,
-                detail_code: 3,
-            }),
-        )];
-        state.registry.dispatch(&err_delivery);
-        return true;
     }
     if let Ok(msg) = decode_client_frame(bytes) {
         let deliveries = state.hub.handle_client_message(ident, &msg);
         state.registry.deliver(&state.hub, deliveries).await;
         true
     } else {
-        let err_delivery = [Delivery::single(
-            ident.session_id,
-            ServerMessage::Error(ProtocolErrorFrame {
-                code: ProtocolErrorCode::MalformedFrame,
-                detail_code: 0,
-            }),
-        )];
-        state.registry.dispatch(&err_delivery);
+        refuse(state, ident, ProtocolErrorCode::MalformedFrame, 0);
         false
     }
 }
@@ -317,6 +335,8 @@ async fn send_error(
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
 
     #[test]
@@ -328,5 +348,38 @@ mod tests {
             let nested = axum::Error::new(axum::Error::new(io::Error::from(kind)));
             assert_eq!(is_stalled(&nested), stalled, "{kind}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_writes_fail_is_ended() {
+        for (kind, evictions) in [
+            (io::ErrorKind::TimedOut, 1),
+            (io::ErrorKind::ConnectionReset, 0),
+        ] {
+            let registry = SessionRegistry::new();
+            let (frames, queued) = mpsc::channel(1);
+            let ended = Arc::new(Notify::new());
+            registry.insert(7, frames, Arc::clone(&ended));
+            let broken = futures_util::sink::unfold((), move |(), _: Message| async move {
+                Err(axum::Error::new(io::Error::from(kind)))
+            });
+            let (_stop, stopped) = watch::channel(false);
+            let writer = write_frames(Box::pin(broken), queued, registry.clone(), 7, stopped);
+            registry.dispatch(&[Delivery::single(7, ServerMessage::Pong { seq: 1 })]);
+            writer.await;
+            assert!(ended.notified().now_or_never().is_some(), "{kind}");
+            assert_eq!(registry.evictions(), evictions, "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_that_arrive_during_the_close_are_read() {
+        let mut read = 0;
+        let late = futures_util::stream::iter([1, 2, 3].map(|_| Ok(Message::Ping(Bytes::new()))));
+        hang_up(tokio::spawn(async {}), late.inspect(|_| read += 1)).await;
+        assert_eq!(read, 3);
+        let silent = futures_util::stream::pending();
+        let left = hang_up(tokio::spawn(std::future::pending()), silent);
+        assert!(timeout(Duration::from_secs(5), left).await.is_ok());
     }
 }

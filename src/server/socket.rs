@@ -20,7 +20,7 @@ pub(crate) struct TcpSlots {
 }
 
 impl TcpSlots {
-    pub(super) fn new(capacity: u32, stall_limit: Duration) -> Self {
+    pub(crate) fn new(capacity: u32, stall_limit: Duration) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(capacity as usize)),
             capacity,

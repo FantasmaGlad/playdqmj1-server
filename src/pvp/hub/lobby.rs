@@ -40,6 +40,7 @@ pub(crate) struct Lobby {
     pub matches: BTreeMap<u64, SharedMatch>,
     pub room_to_match: BTreeMap<RoomCode, u64>,
     pub locations: BTreeMap<SessionId, SessionLocation>,
+    pub stopping: bool,
 }
 
 impl Lobby {
@@ -61,6 +62,7 @@ impl Lobby {
             matches: BTreeMap::new(),
             room_to_match: BTreeMap::new(),
             locations: BTreeMap::new(),
+            stopping: false,
         }
     }
 
@@ -72,6 +74,9 @@ impl Lobby {
     }
 
     pub fn ensure_idle(&self, session_id: SessionId) -> Result<(), ServerError> {
+        if self.stopping {
+            return Err(ServerError::Stopping);
+        }
         match self.locations.get(&session_id).copied() {
             Some(SessionLocation::Idle) => Ok(()),
             _ => Err(ServerError::InvalidAction(10)),

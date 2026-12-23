@@ -206,6 +206,14 @@ mod tests {
     }
 
     #[test]
+    fn the_installer_accepts_the_largest_database() {
+        const PAGE_BYTES: u32 = 4_096;
+        let bytes = DEFAULT_DB_MAX_PAGE_COUNT * PAGE_BYTES;
+        let installer = include_str!("../deploy/playdqmj1-install");
+        assert!(installer.contains(&format!("\nreadonly MAX_DATABASE_BYTES={bytes}\n")));
+    }
+
+    #[test]
     fn limits_and_timeouts_are_adjustable_within_bounds() -> Result<(), ServerError> {
         let cfg = configured(&[
             "--max-connections",

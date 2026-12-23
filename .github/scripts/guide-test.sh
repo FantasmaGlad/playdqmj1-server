@@ -229,6 +229,64 @@ check_rotation() {
   systemctl start nginx.service
 }
 
+ssh_opens() {
+  nsenter --net=/run/netns/cloudflare perl "$scripts/traffic.pl" probe tcp 198.51.100.7 192.0.2.10 22
+}
+
+set_local_network() {
+  sed -i 's|^define LAN4 = .*|define LAN4 = 198.51.100.0/24|' /etc/nftables.conf
+}
+
+refresh_every_second() {
+  local directory=/etc/systemd/system/playdqmj1-cloudflare.timer.d
+  install -d "$directory"
+  printf '[Timer]\nOnCalendar=\nOnCalendar=*:*:*\nRandomizedDelaySec=0\nAccuracySec=1ms\n' > "$directory/often.conf"
+  mkdir -p /etc/systemd/system/playdqmj1-cloudflare.service.d
+  printf '[Unit]\nStartLimitIntervalSec=0\n' > /etc/systemd/system/playdqmj1-cloudflare.service.d/often.conf
+  systemctl daemon-reload
+  systemctl restart playdqmj1-cloudflare.timer
+}
+
+range_is_loaded() {
+  local attempt
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    ! nft list set inet playdqmj1 cloudflare_ipv4 | grep -qF "$1" || return 0
+    sleep 1
+  done
+  return 1
+}
+
+check_update() {
+  local server update
+  perl "$scripts/traffic.pl" serve tcp 192.0.2.10 22 &
+  server=$!
+  set_local_network
+  systemctl reload nftables.service
+  refresh_every_second
+  echo 198.41.0.0/20 >> "$WORK/remote/ips-v4"
+  check "the ranges are refreshed before the update" range_is_loaded 198.41.0.0/20
+  check "SSH opens from the local network" ssh_opens
+  update=$("$scripts/guide-commands.sh" "Update of the files")
+  (cd "$WORK/release" && bash -euxo pipefail -c "$(head -n 2 <<< "$update")")
+  follow Files
+  echo 198.41.16.0/20 >> "$WORK/remote/ips-v4"
+  sleep 5
+  check "SSH opens while the files hold the documentation values" ssh_opens
+  set_local_network
+  sed -i 's|^define LAN6 = .*|define LAN6 = 2001:db8:1::/48|' /etc/nftables.conf
+  follow Firewall
+  check "the values that were set are loaded" grep -qF "ip6 daddr 2001:db8:1::/48" <(nft list chain inet playdqmj1 output)
+  check "the removal of the firewall is cancelled again" test -z "$(systemctl list-timers --no-legend playdqmj1-firewall-undo.timer)"
+  check "SSH opens once the values are set" ssh_opens
+  (cd "$WORK/release" && bash -euxo pipefail -c "$(tail -n +3 <<< "$update")")
+  check "the refresh runs again after the update" range_is_loaded 198.41.16.0/20
+  check "SSH opens after the update" ssh_opens
+  rm -r /etc/systemd/system/playdqmj1-cloudflare.timer.d /etc/systemd/system/playdqmj1-cloudflare.service.d
+  systemctl daemon-reload
+  systemctl restart playdqmj1-cloudflare.timer
+  kill "$server"
+}
+
 check_order() {
   local unit
   for unit in playdqmj1-server playdqmj1-backup nginx; do
@@ -284,11 +342,20 @@ check_refused_versions() {
 }
 
 check_restoration() {
+  local truncated=/var/backups/playdqmj1/playdqmj1-99991231T235959.000Z.sqlite.zst process
   sqlite3 "$database" "CREATE TABLE written_after_the_copy(x)"
-  follow Backups
+  head -c 100 "$(find /var/backups/playdqmj1 -name '*.zst' | sort | tail -n 1)" > "$truncated"
+  process=$(main_process)
+  check "a restoration from a truncated copy fails" test "$(paste_commands Backups > "$WORK/pasted" 2>&1 || echo refused)" = refused
+  check "the truncated copy is named" grep -qF "$truncated could not be prepared" "$WORK/pasted"
+  check "the server is not stopped" test "$(main_process)" = "$process"
+  check "the database is left as it is" test "$(sqlite3 -readonly "$database" "SELECT COUNT(*) FROM sqlite_master WHERE name = 'written_after_the_copy'")" = 1
+  check "nothing is left of the refused copy" test -z "$(find /var/lib/private -maxdepth 1 \( -name '.playdqmj1-restore.*' -o -name 'playdqmj1-replaced-*' \))"
+  rm "$truncated"
+  check "the commands of the guide restore the newest copy" paste_commands Backups
   check "the server runs on the restored copy" server_answers
   check "the restored copy replaces the database" test "$(sqlite3 -readonly "$database" "SELECT COUNT(*) FROM sqlite_master WHERE name = 'written_after_the_copy'")" = 0
-  check "the replaced database is kept" test "$(find /var/lib/private -path '*playdqmj1-replaced.*/playdqmj1.sqlite' | wc -l)" = 1
+  check "the replaced database is kept" test "$(find /var/lib/private -path '*playdqmj1-replaced-*/playdqmj1.sqlite' | wc -l)" = 1
 }
 
 mkdir -p "$WORK/remote" "$WORK/behaviour" "$WORK/release"
@@ -315,6 +382,7 @@ check_listeners
 check_watchdog
 check_public_access
 check_rotation
+check_update
 check_order
 check_refused_versions
 check_restoration

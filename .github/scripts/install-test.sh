@@ -91,6 +91,8 @@ check_keys() {
   publish server 2.0.0
   sign server 2.0.0 "$other"
   refuses "a signature by another key" "signed by $other, not by the release key" server 2.0.0
+  sign server 2.0.0 "$release" --local-user "$other!"
+  refuses "a second signature beside that of the release key" "carries no valid signature" server 2.0.0
   gpg --batch --armor --export "$release" > "$work/remote/key.asc"
   refuses "a signature by a key that is not published" "carries no valid signature" server 2.0.0
   echo "no key" > "$work/remote/key.asc"
@@ -207,9 +209,9 @@ check_failed_health() {
 }
 
 kept_database_holds() {
-  [ "$(kept_databases | wc -l)" -eq 1 ] \
-    && [ "$(stat -c %a "$(dirname "$(kept_databases)")")" = 700 ] \
-    && [ "$(sqlite3 "$(kept_databases)" "SELECT group_concat(version, ' ') FROM (SELECT version FROM log ORDER BY rowid)")" = "$1" ]
+  [ "$(kept_databases refused | wc -l)" -eq 1 ] \
+    && [ "$(stat -c %a "$(dirname "$(kept_databases refused)")")" = 700 ] \
+    && [ "$(sqlite3 "$(kept_databases refused)" "SELECT group_concat(version, ' ') FROM (SELECT version FROM log ORDER BY rowid)")" = "$1" ]
 }
 
 forget_kept_databases() {
@@ -255,7 +257,7 @@ check_unfinished_return() {
   after_start 2.1.0 ':'
   touch "$work/state/no-stop"
   run server 2.1.0
-  holds "a service that does not stop keeps its database" test "$status $(rows schema_meta) $(kept_databases)" = "1 2 3 4 "
+  holds "a service that does not stop keeps its database" test "$status $(rows schema_meta) $(kept_databases refused)" = "1 2 3 4 "
   holds "the reason is written to the journal" says "playdqmj1-server.service did not stop, the database is left as it is"
   rm "$work/state/no-stop"
   accepts "the next run finishes the return" "server 2.0.0 1.2.0 web 1.0.0" web 1.0.0
@@ -266,12 +268,12 @@ check_unfinished_return() {
   after_start 2.1.0 'mv "$WORK/backups" "$WORK/moved"'
   run server 2.1.0
   holds "a copy that is missing leaves the refused database in place" \
-    test "$status $(rows schema_meta) $(rows log) $(kept_databases)" = "1 2 3 4 $before 2.1.0 "
+    test "$status $(rows schema_meta) $(rows log) $(kept_databases refused)" = "1 2 3 4 $before 2.1.0 "
   holds "the missing copy is named in the journal" says "could not be prepared, the database is left as it is"
   mv "$work/moved" "$work/backups"
   run --status
   holds "the status names the unfinished return" \
-    test "$(sed -n 2p <<< "$output")" = "server: the activation of 2.1.0 is not finished and waits for a choice: run playdqmj1-install --accept server to keep 2.1.0 if it answers, --rollback server to return to 2.0.0, or server <version> to replace it by a newer version"
+    test "$(sed -n 2p <<< "$output")" = "server: the activation of 2.1.0 is not finished and waits for a choice: run playdqmj1-install --accept server to keep 2.1.0 if it answers, or --rollback server to return to 2.0.0"
   after_start 2.1.0 ':'
   accepts "a rollback finishes the return and goes no further" "server 2.0.0 1.2.0" --rollback server
   holds "the copy is back once it is found" test "$(rows log)" = "$before 2.0.0"

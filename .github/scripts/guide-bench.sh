@@ -29,6 +29,13 @@ follow() {
   (cd "$WORK/release" && bash -euxo pipefail -c "$commands")
 }
 
+paste_commands() {
+  local commands
+  commands=$("$scripts/guide-commands.sh" "$1")
+  echo "Commands pasted from \"$1\":"
+  (cd "$WORK/release" && bash --norc <<< "$commands")
+}
+
 active() {
   systemctl is-active --quiet "$@"
 }

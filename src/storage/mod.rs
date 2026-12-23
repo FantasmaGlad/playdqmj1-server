@@ -337,6 +337,7 @@ mod tests {
             Err(ServerError::StorageQueueFull)
         ));
         assert_eq!(store.error_count(), 1);
+        assert_eq!(store.refused_count(), 1);
         assert!(store.is_stale());
         Ok(permit)
     }

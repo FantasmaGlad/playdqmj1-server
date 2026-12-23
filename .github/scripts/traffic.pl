@@ -35,6 +35,7 @@ sub probe {
     my $type = $protocol eq 'udp' ? SOCK_DGRAM : SOCK_STREAM;
     my ($from, $to) = (address($source, 0, $type), address($target, $port, $type));
     socket(my $client, $to->{family}, $type, 0) or die $!;
+    setsockopt($client, SOL_SOCKET, SO_BROADCAST, 1) or die $!;
     bind($client, $from->{addr}) or die "$source: $!";
     local $SIG{ALRM} = sub { exit 1 };
     alarm 1;
@@ -53,4 +54,18 @@ sub advertise {
     send($raw, $message, 0, pack_sockaddr_in6(0, inet_pton(AF_INET6, 'ff02::1'), $interface)) or die $!;
 }
 
-{serve => \&serve, probe => \&probe, advertise => \&advertise}->{$action}->(@arguments);
+sub hold {
+    my ($port, $seconds) = @_;
+    my $found = address('127.0.0.1', $port, SOCK_STREAM);
+    socket(my $server, $found->{family}, SOCK_STREAM, 0) or die $!;
+    setsockopt($server, SOL_SOCKET, SO_REUSEADDR, 1) or die $!;
+    bind($server, $found->{addr}) or die "$port: $!";
+    listen($server, 1) or die $!;
+    accept(my $client, $server) or die $!;
+    while (defined(my $line = readline $client)) { last if $line eq "\r\n" }
+    syswrite($client, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+    sleep $seconds;
+    syswrite($client, "still open\n");
+}
+
+{hold => \&hold, serve => \&serve, probe => \&probe, advertise => \&advertise}->{$action}->(@arguments);

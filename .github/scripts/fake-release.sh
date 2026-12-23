@@ -139,7 +139,8 @@ esac
 STUB
   # shellcheck disable=SC2016
   printf '#!/bin/sh\n[ ! -e "$WORK/state/no-logger" ] || exit 1\necho "$*" >> "$WORK/state/journal"\n' > "$work/bin/logger"
-  printf '#!/bin/sh\necho 0\n' > "$work/bin/id"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\ncat "$WORK/state/user" 2> /dev/null || echo 0\n' > "$work/bin/id"
   # shellcheck disable=SC2016
   printf '#!/bin/sh\n[ ! -e "$WORK/root/current/web/refused-by-nginx" ]\n' > "$work/bin/nginx"
   chmod +x "$work"/bin/*

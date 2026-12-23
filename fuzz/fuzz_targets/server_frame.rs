@@ -11,19 +11,18 @@ use playdqmj1_server::rules::LoadedRules;
 
 static RULES: OnceLock<LoadedRules> = OnceLock::new();
 
-fn shared_rules() -> Option<&'static LoadedRules> {
-    if let Some(rules) = RULES.get() {
-        return Some(rules);
-    }
-    let built = LoadedRules::synthetic().ok()?;
-    let _ = RULES.set(built);
-    RULES.get()
+fn shared_rules() -> &'static LoadedRules {
+    RULES.get_or_init(|| {
+        let Ok(rules) = LoadedRules::synthetic() else {
+            panic!("the synthetic rules must load");
+        };
+        assert!(duel::resolves_a_turn(&rules), "no turn is played");
+        rules
+    })
 }
 
 fuzz_target!(|data: &[u8]| {
-    let Some(rules) = shared_rules() else {
-        return;
-    };
+    let rules = shared_rules();
     let challenge = AuthChallenge {
         nonce: [0x5Au8; 32],
         server_time_s: 1_750_000_000,

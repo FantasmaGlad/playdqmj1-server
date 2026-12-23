@@ -19,7 +19,7 @@ use crate::storage::snapshots::{LeagueTotals, load_snapshots};
 use crate::storage::{Health, StorageCommand, StorageHandle};
 
 const LOCK_WAIT: Duration = Duration::from_secs(1);
-const RETRY_BUDGET: Duration = Duration::from_secs(3);
+pub const RETRY_BUDGET: Duration = Duration::from_secs(3);
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy)]
@@ -106,12 +106,13 @@ struct Database {
 }
 
 impl Database {
-    fn prune(&mut self) -> Result<(), ServerError> {
+    fn prune(&mut self, totals: &mut LeagueTotals) -> Result<bool, ServerError> {
         prune_if_near_cap(
             &mut self.conn,
             self.max_page_count,
             &self.retention,
             &mut self.pruned_up_to,
+            totals,
         )
     }
 
@@ -119,14 +120,16 @@ impl Database {
         &mut self,
         writes: &mut [StorageCommand],
         health: &Health,
+        totals: &mut LeagueTotals,
         last_try: bool,
     ) -> Result<bool, ServerError> {
-        self.prune()?;
-        apply_batch(&mut self.conn, writes, health, last_try)
+        let unranked = self.prune(totals)?;
+        let changed = apply_batch(&mut self.conn, writes, health, last_try)?;
+        Ok(unranked || changed)
     }
 
-    fn check(&mut self) -> Result<(), ServerError> {
-        self.prune()?;
+    fn check(&mut self, totals: &mut LeagueTotals) -> Result<(), ServerError> {
+        self.prune(totals)?;
         self.conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?
             .commit()?;
@@ -184,7 +187,7 @@ impl Writer {
         let before = self.health.error_count();
         let checked = self
             .database
-            .check()
+            .check(&mut self.publisher.totals)
             .and_then(|()| self.publisher.publish(&self.database.conn, before));
         match checked {
             Ok(()) => {
@@ -229,7 +232,8 @@ impl Writer {
             let before = self.health.error_count();
             let since = self.refused_since.unwrap_or_else(Instant::now);
             let last_try = since.elapsed() >= RETRY_BUDGET;
-            let err = match self.database.apply(writes, &self.health, last_try) {
+            let totals = &mut self.publisher.totals;
+            let err = match self.database.apply(writes, &self.health, totals, last_try) {
                 Ok(refresh) => {
                     self.refused_since = None;
                     return Some((refresh, before));

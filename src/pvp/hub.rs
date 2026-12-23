@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
+
 use playdqmj1_core::proto::{
     ClientMessage, League, MatchEndReason, ProtocolErrorFrame, ServerMessage, SubmitTurnOrders,
 };
@@ -25,6 +27,7 @@ mod deadlines;
 mod lobby;
 mod matchmaking;
 mod settlement;
+mod stop;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +42,7 @@ pub struct PvpHub {
     turn_timeout: Duration,
     rules: Arc<LoadedRules>,
     storage: StorageHandle,
+    settling: Arc<watch::Sender<()>>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServerError> {
@@ -69,6 +73,7 @@ impl PvpHub {
             turn_timeout,
             rules,
             storage,
+            settling: Arc::new(watch::channel(()).0),
         }
     }
 

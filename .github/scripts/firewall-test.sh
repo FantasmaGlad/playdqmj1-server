@@ -39,6 +39,7 @@ create_network() {
   for address in 2001:db8:0:1::1/64 2001:db8::1/128 2001:db8:0:1::50/64 2400:cb00::5/128 2a00:1450::7/128 fd00::7/128; do
     on_network ip address add "$address" dev host nodad
   done
+  on_network ip route add 224.0.0.0/4 dev host
   on_host ip route add default via 192.0.2.1
   on_host ip -6 route add default via 2001:db8:0:1::1
 }
@@ -67,7 +68,7 @@ wait_for_servers() {
 load_firewall() {
   mkdir "$work/nftables.d"
   cp "$deploy"/nftables/cloudflare-*.nft "$work/nftables.d/"
-  sed "s|/etc/nftables.d|$work/nftables.d|" "$deploy/nftables/nftables.conf" > "$work/nftables.conf"
+  sed "s|/etc/nftables.d|$work/nftables.d|; s/limit .* log prefix \"playdqmj1 input drop/counter &/" "$deploy/nftables/nftables.conf" > "$work/nftables.conf"
   on_host nft --file "$work/nftables.conf"
 }
 
@@ -141,6 +142,43 @@ check_neighbours() {
   fi
 }
 
+logged() {
+  on_host nft list chain inet playdqmj1 input | sed -n 's/.*counter packets \([0-9]*\) .*log prefix.*/\1/p'
+}
+
+expect_log() {
+  local name=$1 expected=$2 before found
+  before=$(logged)
+  on_network perl "$scripts/traffic.pl" probe udp 192.0.2.50 "$3" 9999 || true
+  found=$(($(logged) - before))
+  if [ "$found" -eq "$expected" ]; then
+    echo "OK $name: $expected packet"
+  else
+    echo "ERROR $name: $found packets, expected $expected"
+    failures=$((failures + 1))
+  fi
+}
+
+check_log() {
+  expect_log "a packet that is refused reaches the log" 1 192.0.2.10
+  expect_log "a broadcast is dropped before the log" 0 192.0.2.255
+  expect_log "a multicast is dropped before the log" 0 224.0.0.1
+}
+
+check_ssh_rate() {
+  local opened=0 attempt
+  for ((attempt = 0; attempt < 12; attempt++)); do
+    on_network perl "$scripts/traffic.pl" probe tcp 192.0.2.50 192.0.2.10 22 || break
+    opened=$((opened + 1))
+  done
+  if [ "$opened" -ge 5 ] && [ "$opened" -lt 12 ]; then
+    echo "OK SSH connections in a row: $opened, then refused"
+  else
+    echo "ERROR SSH connections in a row: $opened, expected from 5 to 11"
+    failures=$((failures + 1))
+  fi
+}
+
 create_network
 serve "$host" tcp 0.0.0.0 22 443 8080 8088 9090
 serve "$host" tcp :: 22 443 8080 8088 9090
@@ -158,4 +196,6 @@ echo "With the firewall:"
 check_input
 check_output
 check_neighbours
+check_log
+check_ssh_rate
 [ "$failures" -eq 0 ]

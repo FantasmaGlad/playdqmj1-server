@@ -8,7 +8,7 @@ if [ "$#" -eq 0 ]; then
   trap 'rm -rf "$logs"' EXIT
   failed=0
   pids=()
-  breakages=(kill power boot resume terminate interrupt hang-up terminal pipe logger)
+  breakages=(kill power boot resume replace restore choose terminate interrupt hang-up terminal pipe logger)
   for breakage in "${breakages[@]}"; do
     "$0" "$breakage" > "$logs/$breakage" 2>&1 &
     pids+=("$!")
@@ -51,7 +51,7 @@ create_breakage() {
   local action
   # shellcheck disable=SC2016
   case "$breakage" in
-    kill | power | boot | resume) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
+    kill | power | boot | resume | replace | restore | choose) action='kill -KILL -- "-$(cat "$WORK/state/pid")"' ;;
     terminate) action='kill -TERM "$(cat "$WORK/state/pid")"' ;;
     interrupt) action='kill -INT -- "-$(cat "$WORK/state/pid")"' ;;
     hang-up) action='kill -HUP -- "-$(cat "$WORK/state/pid")"' ;;
@@ -99,7 +99,7 @@ save_world() {
 }
 
 restore_world() {
-  find "$work" -mindepth 1 -maxdepth 1 \( -name root -o -name var -o -name backups -o -name state -o -name 'playdqmj1-refused-*' \) \
+  find "$work" -mindepth 1 -maxdepth 1 \( -name root -o -name var -o -name backups -o -name state -o -name 'playdqmj1-refused-*' -o -name 'playdqmj1-replaced-*' \) \
     -exec rm -r {} +
   cp -a "$work"/saved/* "$work/"
   echo 0 > "$work/state/count"
@@ -118,9 +118,13 @@ lost_writes() {
       if grep -qsF "$(dirname "$database")" "$work/state/journal" "$work/output"; then
         identifiers "$database"
       fi
-    done < <(kept_databases)
+    done < <(kept_databases refused && kept_databases replaced)
   } | sort -u > "$work/found"
   sort -u "$work/state/writes" | comm -23 - "$work/found"
+}
+
+nothing_is_left() {
+  [ -z "$(find "$work" -maxdepth 4 \( -name '.staging.*' -o -name '.playdqmj1-restore.*' \) -not -path "$work/saved/*")" ]
 }
 
 consistent() {
@@ -130,7 +134,7 @@ consistent() {
     && [ "$(active server) $(cat "$work/state/running")" = "server $expected $([ "$expected" = 2.0.0 ] && echo 1.0.0 || echo none) $expected" ] \
     && [ "$(rows schema_meta)" = "$schema" ] \
     && [ -z "$(lost_writes)" ] \
-    && [ -z "$(find "$work" -maxdepth 4 \( -name '.staging.*' -o -name '.playdqmj1-restore.*' \) -not -path "$work/saved/*")" ]
+    && nothing_is_left
 }
 
 start_host() {
@@ -143,19 +147,59 @@ activation_began() {
   [ "$(find "$work/backups" -type f | wc -l)" -gt "$(find "$work/saved/backups" -type f | wc -l)" ]
 }
 
+replacement_is_right() {
+  local expected="server 2.0.0 1.0.0 2.0.0"
+  start_host || return 1
+  if [ "$1" = accepted ] && [ -z "$(find "$work/root/pending" -type f)" ]; then
+    expected="server 3.0.0 2.0.0 3.0.0"
+  else
+    cmp "$work/saved/root/pending/server" "$work/root/pending/server" || return 1
+  fi
+  [ "$(active server) $(cat "$work/state/running")" = "$expected" ] \
+    && [ "$(rows schema_meta)" = "2 3" ] \
+    && [ -z "$(lost_writes)" ] \
+    && nothing_is_left
+}
+
+tells_the_truth() {
+  [ -z "$(kept_databases replaced && kept_databases refused)" ] || ! grep -q 'did not begin' "$work/state/journal"
+}
+
+choice_is_right() {
+  start_host || return 1
+  if [ -e "$work/root/pending/server" ]; then
+    cmp "$work/saved/root/pending/server" "$work/root/pending/server" \
+      && [ "$(active server) $(cat "$work/state/running") $(rows schema_meta)" = "server 2.0.0 1.0.0 2.0.0 2 3" ] || return 1
+  else
+    [ "$(active server) $(cat "$work/state/running") $(rows schema_meta)" = "server 1.0.0 none 1.0.0 1 2" ] || return 1
+  fi
+  tells_the_truth && [ -z "$(lost_writes)" ] && nothing_is_left
+}
+
 outcome_is_right() {
   local version
+  if [ "$breakage" = choose ]; then
+    choice_is_right
+    return
+  fi
+  if [ "$breakage" = replace ]; then
+    replacement_is_right "$1"
+    return
+  fi
   if [[ "$breakage" = kill || "$breakage" = power ]]; then
     if [ "$breakage" = power ]; then
       restart_after_power_cut
     fi
     run web 1.0.0
     [ "$status" -eq 0 ] || return 1
-  elif [[ "$breakage" = boot || "$breakage" = resume ]]; then
+  elif [[ "$breakage" = boot || "$breakage" = resume || "$breakage" = restore ]]; then
     start_host || return 1
   fi
+  if [ "$1" = restored ]; then
+    tells_the_truth || return 1
+  fi
   version=$(basename "$(readlink "$work/root/current/server")")
-  if [[ "$1" = refused || "$1" = resumed ]] || [[ "$breakage" = interrupt || "$breakage" = terminate || "$breakage" = hang-up ]]; then
+  if [[ "$1" = refused || "$1" = resumed || "$1" = restored ]] || [[ "$breakage" = interrupt || "$breakage" = terminate || "$breakage" = hang-up ]]; then
     consistent "$version" && [[ "$1" = accepted || "$version" = 1.0.0 ]]
   elif [[ "$breakage" = kill || "$breakage" = power || "$breakage" = boot ]]; then
     consistent "$version"
@@ -208,12 +252,42 @@ run server 2.0.0
 adapt "$work/playdqmj1-install" HEALTH_ATTEMPTS=1
 identifiers "$work/var/playdqmj1.sqlite" > "$work/state/writes"
 save_world
-if [ "$breakage" = resume ]; then
+wait_for_a_choice() {
+  cut_during_health_check
+  find "$work/backups" -type f -delete
+  run --resume
+  restart_after_power_cut
+  rm -r "$work/saved"
+  save_world
+  publish server 3.0.0
+  echo 3 > "$work/behaviour/3.0.0/schema"
+}
+
+if [ "$breakage" = replace ]; then
+  wait_for_a_choice
+  touch "$work/behaviour/3.0.0/unhealthy"
+  check_every_command refused "server 3.0.0"
+  rm "$work/behaviour/3.0.0/unhealthy"
+  check_every_command accepted "server 3.0.0"
+elif [ "$breakage" = resume ]; then
   cut_during_health_check
   check_every_command resumed --resume
+elif [ "$breakage" = restore ]; then
+  copy=$(find "$work/backups" -type f | sort | head -n 1)
+  check_every_command restored "--restore $copy"
+elif [ "$breakage" = choose ]; then
+  wait_for_a_choice
+  sqlite3 "$work/older" "CREATE TABLE schema_meta(version INTEGER PRIMARY KEY); INSERT INTO schema_meta VALUES(1); CREATE TABLE log(version TEXT)"
+  touch --date="3 days ago" "$work/older"
+  zstd --quiet "$work/older" -o "$work/older.zst"
+  check_every_command chosen "--restore $work/older.zst"
 else
   check_every_command refused
   rm "$work/behaviour/2.0.0/unhealthy"
   check_every_command accepted
+  if [[ "$breakage" = terminate || "$breakage" = interrupt || "$breakage" = hang-up ]]; then
+    copy=$(find "$work/backups" -type f | sort | head -n 1)
+    check_every_command restored "--restore $copy"
+  fi
 fi
 [ "$failures" -eq 0 ]

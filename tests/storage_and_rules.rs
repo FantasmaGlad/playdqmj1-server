@@ -1,10 +1,12 @@
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod common;
 
+use std::time::Duration;
+
+use common::{Folder, monster};
 use ed25519_dalek::{Signer, SigningKey};
 use playdqmj1_core::proto::{
     BattleTeamSnapshot, ClientAuth, KeyId, League, MatchEndReason, Nickname, SignatureAlgorithm,
-    TeamMonster, build_auth_transcript, solve_pow,
+    build_auth_transcript, solve_pow,
 };
 use playdqmj1_server::auth::AuthChallenge;
 use playdqmj1_server::net::limits::ConnectionLimiter;
@@ -12,34 +14,6 @@ use playdqmj1_server::pvp::INITIAL_RATING;
 use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
 use playdqmj1_server::{LoadedRules, ServerConfig, StorageLocation};
-
-fn temp_dir_path(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "playdqmj1-srv-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-fn monster(hp: u16, atk: u16, def: u16, agi: u16) -> TeamMonster {
-    TeamMonster {
-        species_id: 1,
-        level: 20,
-        max_hp: hp,
-        max_mp: 30,
-        attack: atk,
-        defense: def,
-        agility: agi,
-        wisdom: 80,
-        resistances: [1; 20],
-        evasion_tier: 0,
-        crit_denom: 32,
-    }
-}
 
 fn timing(batch_ms: u64) -> WriterTiming {
     WriterTiming {
@@ -90,10 +64,10 @@ fn vanilla_species_validation_and_from_dir_require_enmy_kind_table()
     assert!(synth.validate_team(League::Vanilla, &overcap).is_err());
     synth.validate_team(League::Untested, &overcap)?;
 
-    let dir = temp_dir_path("from-dir");
-    std::fs::write(dir.join("DamageTbl.bin"), &dmg)?;
-    std::fs::write(dir.join("TokugiDataTbl.bin"), &tok)?;
-    assert!(LoadedRules::from_dir(&dir).is_err());
+    let folder = Folder::new()?;
+    std::fs::write(folder.path().join("DamageTbl.bin"), &dmg)?;
+    std::fs::write(folder.path().join("TokugiDataTbl.bin"), &tok)?;
+    assert!(LoadedRules::from_dir(folder.path()).is_err());
     let mut ekt = vec![0u8; 8 + 2 * 136];
     ekt[0..4].copy_from_slice(b"EKT\0");
     ekt[4..8].copy_from_slice(&2u32.to_le_bytes());
@@ -102,18 +76,17 @@ fn vanilla_species_validation_and_from_dir_require_enmy_kind_table()
         let off = base + 0x1C + slot * 2;
         ekt[off..off + 2].copy_from_slice(&500u16.to_le_bytes());
     }
-    std::fs::write(dir.join("EnmyKindTbl.bin"), &ekt)?;
-    let loaded = LoadedRules::from_dir(&dir)?;
+    std::fs::write(folder.path().join("EnmyKindTbl.bin"), &ekt)?;
+    let loaded = LoadedRules::from_dir(folder.path())?;
     loaded.validate_team(League::Vanilla, &valid)?;
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[tokio::test]
 async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = temp_dir_path("top500");
-    let db = StorageLocation::File(dir.join("board.sqlite3"));
+    let folder = Folder::new()?;
+    let db = StorageLocation::File(folder.database());
     let storage = StorageHandle::spawn(&db, 4_096, timing(10), 4_096)?;
 
     let ranked = |i: u32| player(i, &format!("P{i}"), 1_750_000_000);
@@ -140,7 +113,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     assert_eq!(snaps.vanilla.ranked_matches, 505);
 
     let (k510, _) = key_for(510);
-    let stored = rusqlite::Connection::open(dir.join("board.sqlite3"))?;
+    let stored = rusqlite::Connection::open(folder.database())?;
     let rating_510 = stored_rating(&stored, k510)?;
     assert!(rating_510 < INITIAL_RATING);
     let record = |match_id| {
@@ -167,15 +140,14 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
     assert!(elo_b.p0_new > elo_a.p0_new);
 
     storage.shutdown().await?;
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[tokio::test]
 async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = temp_dir_path("restart");
-    let db = StorageLocation::File(dir.join("state.sqlite3"));
+    let folder = Folder::new()?;
+    let db = StorageLocation::File(folder.database());
     let first = player(1, "A", 100);
     let second = player(2, "B", 100);
     let k0 = first.key_id;
@@ -209,7 +181,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
     assert_eq!(reopened.initial_next_match_id(), 2);
     reopened.shutdown().await?;
 
-    let conn = rusqlite::Connection::open(dir.join("state.sqlite3"))?;
+    let conn = rusqlite::Connection::open(folder.database())?;
     assert!(stored_rating(&conn, k0)? > INITIAL_RATING);
     let survivors: i64 = conn.query_row(
         "SELECT COUNT(*) FROM players WHERE nickname = 'Survivor'",
@@ -217,15 +189,14 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
         |r| r.get(0),
     )?;
     assert_eq!(survivors, 1);
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
 #[tokio::test]
 async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn std::error::Error>>
 {
-    let dir = temp_dir_path("prune");
-    let path = dir.join("bounded.sqlite3");
+    let folder = Folder::new()?;
+    let path = folder.database();
     let storage = StorageHandle::spawn(&StorageLocation::File(path.clone()), 64, timing(5), 4_096)?;
     storage.protect_connected(ConnectionLimiter::new(1, 1, 1));
     for i in 1u32..=1_200 {
@@ -264,7 +235,6 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
     let freelist_count: u32 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
     assert!(remaining < 1_202);
     assert!(page_count.saturating_sub(freelist_count) <= 64);
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -325,8 +295,8 @@ fn config_validation_and_auth_challenge_boundaries() -> Result<(), Box<dyn std::
 #[tokio::test]
 async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = temp_dir_path("public");
-    let path = dir.join("board.sqlite3");
+    let folder = Folder::new()?;
+    let path = folder.database();
     let location = StorageLocation::File(path.clone());
     let open = || StorageHandle::spawn(&location, 4096, timing(5), 64);
     let store = open()?;
@@ -375,6 +345,5 @@ async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
     assert_eq!(reopened.snapshots().vanilla, current.vanilla);
     assert_eq!(reopened.snapshots().untested, current.untested);
     reopened.shutdown().await?;
-    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

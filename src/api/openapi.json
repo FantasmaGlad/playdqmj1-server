@@ -581,6 +581,7 @@
       "get": {
         "operationId": "getStatistics",
         "summary": "Count all ranked players and confirmed matches per league, including draws.",
+        "description": "When the database is full, absent players are removed with their results: both totals can decrease.",
         "responses": {
           "200": {
             "description": "Successful read.",

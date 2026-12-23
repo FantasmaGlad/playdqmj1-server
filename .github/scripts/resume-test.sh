@@ -1,96 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-scripts=$(dirname "$(realpath "$0")")
-
-# shellcheck source-path=SCRIPTDIR source=install-bench.sh
-source "$scripts/install-bench.sh"
-
-create_failing_commands() {
-  cat > "$work/bin/mv" <<'STUB'
-#!/usr/bin/env bash
-[ ! -e "$WORK/state/no-move" ] || [[ "$*" != *$(cat "$WORK/state/no-move")* ]] || exit 1
-PATH=$REAL_PATH exec mv "$@"
-STUB
-  cat > "$work/bin/rm" <<'STUB'
-#!/usr/bin/env bash
-[ ! -e "$WORK/state/no-remove" ] || [[ "$*" != *$(cat "$WORK/state/no-remove")* ]] || exit 1
-PATH=$REAL_PATH exec rm "$@"
-STUB
-  chmod +x "$work/bin/mv" "$work/bin/rm"
-}
-
-save_world() {
-  mkdir "$work/saved"
-  cp -a "$work"/{root,var,backups,state} "$work/saved/"
-}
-
-restore_world() {
-  find "$work" -mindepth 1 -maxdepth 1 \( -name root -o -name var -o -name backups -o -name state -o -name 'playdqmj1-refused-*' \) \
-    -exec rm -r {} +
-  cp -a "$work"/saved/* "$work/"
-}
-
-cut_during_health_check() {
-  local pid
-  touch "$work/behaviour/$2/unhealthy"
-  rm -f "$work/state/probed"
-  PATH="$work/bin:$PATH" setsid "$work/playdqmj1-install" "$1" "$2" > "$work/first" 2>&1 &
-  pid=$!
-  wait_for "$work/root/pending/$1"
-  if [ "$1" = server ]; then
-    wait_for "$work/state/probed"
-  else
-    sleep 1
-  fi
-  kill -KILL -- "-$pid"
-  wait "$pid" 2> /dev/null || true
-  flock "$work/lock" true
-  rm "$work/behaviour/$2/unhealthy"
-}
-
-power_off() {
-  rm -f "$work/state/running"
-  : > "$work/state/systemctl"
-}
-
-start_server() {
-  PATH="$work/bin:$PATH" systemctl restart playdqmj1-server.service
-}
-
-power_on() {
-  power_off
-  run --resume
-  asked=$(cut -d ' ' -f 1 "$work/state/systemctl" | paste -sd ' ')
-  start_server || true
-}
-
-play() {
-  sqlite3 "$work/var/playdqmj1.sqlite" "INSERT INTO log VALUES('player')"
-}
-
-world_is() {
-  local found
-  found="$(active server), running $(cat "$work/state/running" 2> /dev/null || echo nothing), schema $(rows schema_meta), log $(rows log)"
-  [ "$found" = "$1" ] || { echo "found: $found" && return 1; }
-}
-
-pending_is() {
-  [ "$(find "$work/root/pending" -type f -printf '%f ')" = "$1" ]
-}
-
-seconds_ago() {
-  echo "$(($(date +%s) - $1))"
-}
-
-age_marker() {
-  sed -i "s/^began=.*/began=$(seconds_ago "$1")/" "$work/root/pending/server"
-}
-
-date_writes() {
-  touch --date="@$(seconds_ago "$1")" "$work/var/playdqmj1.sqlite-wal"
-  touch --date="@$(seconds_ago "$2")" "$work/var/playdqmj1.sqlite"
-}
+# shellcheck source-path=SCRIPTDIR source=interruption-bench.sh
+source "$(dirname "$(realpath "$0")")/interruption-bench.sh"
 
 check_power_cut() {
   restore_world
@@ -98,11 +10,29 @@ check_power_cut() {
   power_on
   holds "a power cut is undone before the server starts" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
   holds "the return at start succeeds" test "$status" = 0
-  holds "the return at start asks only for the state of the service" test "$asked" = show
+  holds "the return at start asks only for the state of the service" test "$(cat "$work/state/asked")" = show
   holds "no activation is left" pending_is ""
   play
   accepts "a later installation after a power cut" "server 1.0.0 none web 1.0.0" web 1.0.0
   holds "the writes made since the power cut stay in the database" test "$(rows log)" = "1.0.0 1.0.0 player"
+}
+
+check_full_disk() {
+  local cause
+  for cause in no-room no-directory; do
+    restore_world
+    cut_during_health_check server 2.0.0
+    touch "$work/state/$cause"
+    power_on
+    holds "a return without room for the copy leaves the refused version on its database ($cause)" \
+      world_is "server 2.0.0 1.0.0, running 2.0.0, schema 2 3, log 1.0.0 2.0.0 2.0.0"
+    holds "it is a failure of the start" test "$status" = 1
+    holds "the room that is missing is named in the journal" says "or $work has no room for the whole database"
+    holds "no choice is asked for" test "$(grep -c '^blocked=$' "$work/root/pending/server") $(grep -c 'waits for a choice' <<< "$output")" = "1 0"
+    rm "$work/state/$cause"
+    power_on
+    holds "the next start returns to the former version once there is room" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  done
 }
 
 check_missing_copy() {
@@ -133,17 +63,6 @@ check_missing_copy() {
   refuses "nothing to keep" "no activation of server is interrupted" --accept server
 }
 
-damage_copy() {
-  local copy
-  copy=$(find "$work/backups" -type f)
-  zstd --quiet --decompress "$copy" -o "$work/damaged"
-  sqlite3 -cmd '.dbconfig defensive off' "$work/damaged" "CREATE TABLE pairs(first, second); CREATE INDEX sorted ON pairs(first);
-    INSERT INTO pairs VALUES(1, 2); PRAGMA writable_schema=ON;
-    UPDATE sqlite_schema SET sql='CREATE INDEX sorted ON pairs(second)' WHERE name = 'sorted'" > /dev/null
-  zstd --quiet --force "$work/damaged" -o "$copy"
-  rm "$work/damaged"
-}
-
 check_damaged_copy() {
   restore_world
   cut_during_health_check server 2.0.0
@@ -170,7 +89,37 @@ check_later_writes() {
   start_server
   accepts "a rollback that is asked for returns to the former version" "server 1.0.0 none" --rollback server
   holds "the later writes are kept beside the database" \
-    test "$(sqlite3 "$(kept_databases)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
+    test "$(sqlite3 "$(kept_databases refused)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
+}
+
+check_writes_during_the_return() {
+  restore_world
+  cut_during_health_check server 2.0.0
+  age_marker 3600
+  date_writes 3500 3500
+  touch "$work/state/write-meanwhile"
+  run web 1.0.0
+  holds "a write made while the copy is prepared leaves the choice" \
+    test "$status $(active server) $(rows log) $(grep -c '^blocked=yes$' "$work/root/pending/server")" = "1 server 2.0.0 1.0.0 1.0.0 2.0.0 player 1"
+  holds "the service is not stopped" test "$(cat "$work/state/running") $(grep -c '^stop' "$work/state/systemctl")" = "2.0.0 0"
+  holds "nothing is left of the copy" nothing_is_prepared
+}
+
+check_move_that_did_not_begin() {
+  restore_world
+  cut_during_health_check server 2.0.0
+  echo /current/server > "$work/state/kill-before-removal"
+  run web 1.0.0
+  holds "a return is killed between its record and its first change" \
+    test "$(active server) $(grep -c '^moving=/' "$work/root/pending/server") $(find "$work"/playdqmj1-refused-* -type f -printf '%f')" = "server 2.0.0 1.0.0 1 restored"
+  rm "$work/state/kill-before-removal"
+  start_server
+  play
+  age_marker 5000
+  run web 1.0.0
+  holds "the writes made after it are not taken away" \
+    test "$status $(active server) $(rows log)" = "1 server 2.0.0 1.0.0 1.0.0 2.0.0 2.0.0 player"
+  holds "the return waits for a choice" says "waits for a choice"
 }
 
 check_dates() {
@@ -187,81 +136,29 @@ check_dates() {
 an activation dated in the future|-7200|0|0
 writes dated before the activation|5|100|100
 writes dated in the future|10|-300|-300
+a write just after the ten minutes|900|298|298
 a late write of the journal alone|700|0|690
 a late write of the database alone|700|690|0
 DATES
   restore_world
   cut_during_health_check server 2.0.0
-  age_marker 700
-  date_writes 690 695
+  age_marker 900
+  date_writes 302 895
   power_on
   holds "writes of the activation alone are undone, however old" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
 }
 
-wait_for_a_choice() {
+check_slow_backup() {
   restore_world
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n"$WORK/playdqmj1-backup"\nsleep 2\ndate +%%s > "$WORK/state/saved-at"\n' > "$work/slow-backup"
+  chmod +x "$work/slow-backup"
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" BACKUP="$work/slow-backup"
   cut_during_health_check server 2.0.0
-  play
-  age_marker 700
-  power_on
-}
-
-check_choice() {
-  local marker
-  wait_for_a_choice
-  marker=$(cat "$work/root/pending/server")
-  refuses "a rollback of the site decides nothing for the server" "waits for a choice" --rollback web
-  echo /current/server > "$work/state/no-remove"
-  run --rollback server
-  holds "a rollback that cannot begin leaves the activation as it was" test "$status $(cat "$work/root/pending/server")" = "1 $marker"
-  holds "the refused version runs again after it" test "$(cat "$work/state/running")" = 2.0.0
-  rm "$work/state/no-remove"
-  power_on
-  holds "the next start still waits for the choice" test "$(active server) $(rows log | grep -c player)" = "server 2.0.0 1.0.0 1"
-  mkdir "$work/.playdqmj1-restore.left" "$work/root/releases/server/0.9.0"
-  accepts "the version is kept after a rollback that failed" "server 2.0.0 1.0.0" --accept server
-  holds "a version that is kept leaves no prepared copy" test ! -e "$work/.playdqmj1-restore.left"
-  holds "a version that is kept removes the older releases" releases_are server "1.0.0 2.0.0"
-  restore_world
-  cut_during_health_check server 2.0.0
-  age_marker 700
-  play
-  run --rollback web
-  holds "a rollback of the site takes no late write of the server away" test "$status $(active server) $(rows log)" = "1 server 2.0.0 1.0.0 1.0.0 2.0.0 player"
-}
-
-lose_every_way_back() {
-  wait_for_a_choice
-  find "$work/backups" -type f -delete
-  touch "$work/behaviour/2.0.0/unhealthy"
-}
-
-check_replacement() {
-  local marker version
-  lose_every_way_back
-  marker=$(cat "$work/root/pending/server")
-  refuses "a version that does not answer, without a copy, is not kept" "is not kept" --accept server
-  run --rollback server
-  holds "it has no way back" test "$status $(active server)" = "1 server 2.0.0 1.0.0"
-  for version in "" 1.5.0 2.0.0; do
-    # shellcheck disable=SC2086
-    refuses "it is not replaced by ${version:-the latest version without its number}" "waits for a choice" server $version
-  done
-  refuses "a newer site does not replace it" "waits for a choice" web 3.0.0
-  refuses "it is not replaced by a version that cannot be verified" "could not be downloaded" server 8.8.8
-  holds "the activation still waits after these refusals" test "$(cat "$work/root/pending/server")" = "$marker"
-  run --status
-  holds "the status names the newer version" test "$(grep -c 'server <version> to replace it by a newer version' <<< "$output")" = 1
-  accepts "it is replaced by a newer version" "server 3.0.0 2.0.0" server 3.0.0
-  holds "the newer version runs on the database as it is" world_is "server 3.0.0 2.0.0, running 3.0.0, schema 2 3, log 1.0.0 2.0.0 player 2.0.0 3.0.0"
-  holds "the replaced activation is forgotten" pending_is ""
-  lose_every_way_back
-  touch "$work/behaviour/3.0.0/broken"
-  run server 3.0.0
-  holds "a newer version that is refused gives the place back" test "$status $(active server) $(rows log | grep -c player)" = "1 server 2.0.0 1.0.0 1"
-  rm "$work/behaviour/3.0.0/broken"
-  accepts "the next newer version is accepted" "server 3.0.0 2.0.0" server 3.0.0
-  rm "$work/behaviour/2.0.0/unhealthy"
+  holds "an activation is dated once its copy is made" \
+    test "$(sed -n 's/^began=//p' "$work/root/pending/server")" -ge "$(cat "$work/state/saved-at")"
+  mv "$work/complete" "$work/playdqmj1-install"
 }
 
 check_two_databases() {
@@ -293,6 +190,23 @@ check_unfinished_move() {
   rm "$work/state/no-move"
   power_on
   holds "the next start finishes the move" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  wait_for_a_choice
+  echo /restored > "$work/state/no-move"
+  run --rollback server
+  holds "a rollback that is asked for stops halfway" test "$status $(active server)" = "1 server none 1.0.0"
+  rm "$work/state/no-move"
+  power_on
+  holds "the next start finishes it without asking again" test "$status $(active server) $(cat "$work/state/running")" = "0 server 1.0.0 none 1.0.0"
+  restore_world
+  cut_during_health_check server 2.0.0
+  echo /restored > "$work/state/no-move"
+  run web 1.0.0
+  rm "$work/state/no-move"
+  echo 2.0.0 > "$work/state/running"
+  : > "$work/state/systemctl"
+  accepts "the next command finishes the move" "server 1.0.0 none" web 1.0.0
+  holds "the service is stopped before the move is finished" \
+    test "$(grep -E '^(stop|restart)' "$work/state/systemctl" | cut -d ' ' -f 1 | paste -sd ' ')" = "stop restart"
 }
 
 check_refused_move() {
@@ -322,28 +236,36 @@ check_site_and_state() {
   holds "a file that does not describe an activation is a failure of the start" test "$status" = 1
 }
 
-create_failing_commands
-publish server 1.0.0
-publish web 1.0.0
-publish server 2.0.0
-publish web 1.1.0
-publish web 3.0.0
-publish server 1.5.0
-publish server 3.0.0
-echo 3 > "$work/behaviour/3.0.0/schema"
-echo 3 > "$work/behaviour/2.0.0/schema"
-run server 1.0.0
-run web 1.0.0
-save_world
+check_incomplete_files() {
+  local name edit complete
+  restore_world
+  cut_during_health_check server 2.0.0
+  complete=$(cat "$work/root/pending/server")
+  while IFS='|' read -r name edit; do
+    sed "$edit" <<< "$complete" > "$work/root/pending/server"
+    refuses "a file $name" "does not describe an activation" web 1.0.0
+    holds "the version and its database are left as they are" world_is "server 2.0.0 1.0.0, running 2.0.0, schema 2 3, log 1.0.0 2.0.0"
+  done <<'FILES'
+without its copy|/^copy=/d
+without the schema of its copy|s/^schema=.*/schema=/
+that waits for a choice about no copy|s/^schema=.*/schema=/; s/^copy=.*/copy=/; s/^blocked=.*/blocked=yes/
+whose replaced activation has no copy|s/^replaced=.*/replaced=1.0.0,,2,,1700000000/
+whose replaced activation has another version|s/^replaced=.*/replaced=..,,2,\/copy,1700000000/
+FILES
+}
+
 check_power_cut
+check_full_disk
 check_missing_copy
 check_damaged_copy
 check_later_writes
+check_writes_during_the_return
+check_move_that_did_not_begin
 check_dates
-check_choice
-check_replacement
+check_slow_backup
 check_two_databases
 check_unfinished_move
 check_refused_move
 check_site_and_state
+check_incomplete_files
 [ "$failures" -eq 0 ]

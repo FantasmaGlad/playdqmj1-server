@@ -25,19 +25,24 @@ pub fn configure_and_migrate(conn: &Connection, max_page_count: u32) -> Result<(
         }
     }
     tx.commit()?;
-    create_player_index(conn)
+    create_optional_indexes(conn)
 }
 
-fn create_player_index(conn: &Connection) -> Result<(), ServerError> {
-    let created = conn
-        .execute_batch("CREATE INDEX IF NOT EXISTS idx_ratings_player ON league_ratings (key_id);");
-    match created {
-        Err(err) if err.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
-            tracing::warn!(error = %err, "no room for the player rating index");
-            Ok(())
+fn create_optional_indexes(conn: &Connection) -> Result<(), ServerError> {
+    let indexes = [
+        "CREATE INDEX IF NOT EXISTS idx_ratings_player ON league_ratings (key_id)",
+        "CREATE INDEX IF NOT EXISTS idx_players_passing ON players (last_seen_s ASC)
+         WHERE last_seen_s - first_seen_s < 86400",
+    ];
+    for index in indexes {
+        match conn.execute_batch(index) {
+            Err(err) if err.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
+                tracing::warn!(error = %err, index, "no room for an optional index");
+            }
+            other => other?,
         }
-        other => Ok(other?),
     }
+    Ok(())
 }
 
 fn add_public_ratings(conn: &Connection) -> Result<(), ServerError> {
@@ -132,6 +137,8 @@ fn create_tables(conn: &Connection) -> Result<(), ServerError> {
 mod tests {
     use super::*;
 
+    const OPTIONAL: [&str; 2] = ["idx_ratings_player", "idx_players_passing"];
+
     #[test]
     fn migrates_existing_rows_once_and_preserves_standings() -> Result<(), ServerError> {
         let conn = Connection::open_in_memory()?;
@@ -196,6 +203,16 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_commit_survives_the_loss_of_the_process() -> Result<(), ServerError> {
+        const NORMAL: i64 = 1;
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, 4096)?;
+        let level: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        assert_eq!(level, NORMAL);
+        Ok(())
+    }
+
     fn schema_objects(conn: &Connection) -> Result<Vec<(String, Option<String>)>, ServerError> {
         Ok(conn
             .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")?
@@ -204,15 +221,15 @@ mod tests {
     }
 
     #[test]
-    fn player_index_is_additive_and_keeps_the_schema_version() -> Result<(), ServerError> {
+    fn optional_indexes_are_additive_and_keep_the_schema_version() -> Result<(), ServerError> {
         let conn = Connection::open_in_memory()?;
         configure_and_migrate(&conn, 4096)?;
-        conn.execute_batch("DROP INDEX idx_ratings_player")?;
+        conn.execute_batch("DROP INDEX idx_ratings_player; DROP INDEX idx_players_passing;")?;
         let previous = schema_objects(&conn)?;
         for _ in 0..2 {
             configure_and_migrate(&conn, 4096)?;
             let mut current = schema_objects(&conn)?;
-            current.retain(|(name, _)| name != "idx_ratings_player");
+            current.retain(|(name, _)| !OPTIONAL.contains(&name.as_str()));
             assert_eq!(current, previous);
         }
         let versions: (i64, i64) = conn.query_row(
@@ -231,15 +248,17 @@ mod tests {
     }
 
     #[test]
-    fn full_database_opens_without_the_player_index() -> Result<(), ServerError> {
+    fn full_database_opens_without_the_optional_indexes() -> Result<(), ServerError> {
         let conn = Connection::open_in_memory()?;
         configure_and_migrate(&conn, 4096)?;
-        conn.execute_batch("DROP INDEX idx_ratings_player; VACUUM;")?;
+        conn.execute_batch(
+            "DROP INDEX idx_ratings_player; DROP INDEX idx_players_passing; VACUUM;",
+        )?;
         let pages: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
         configure_and_migrate(&conn, pages)?;
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_ratings_player'",
-            [],
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN (?1, ?2)",
+            OPTIONAL,
             |row| row.get(0),
         )?;
         assert_eq!(count, 0);

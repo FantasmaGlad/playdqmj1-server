@@ -42,7 +42,7 @@ find /var/log/nginx -regextype posix-extended \
 
 The last command removes the logs that the rotation of the Debian package keeps longer than this one, which never reaches them again.
 
-`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run all these commands again from the new release, set the values below again, then run `systemctl daemon-reload` and restart the units whose file changed. An installation is refused while `playdqmj1-resume.service` is not enabled.
+`playdqmj1-install` replaces the server and the site only. It never changes these files, itself included. When the `deploy` directory of a new release differs from the one in `/srv/playdqmj1/current/server/deploy`, run them again as given under "Update of the files". An installation is refused while `playdqmj1-resume.service` is not enabled.
 
 ## Values of the host
 
@@ -63,15 +63,34 @@ Then add three kinds of files that no release holds:
 | `/etc/nginx/certs/cloudflare-origin-pull-ca.pem` | Cloudflare origin pull authority. A client without a certificate of this authority is refused |
 | `/srv/playdqmj1/data/*.bin` | Extracted battle tables |
 
+## Update of the files
+
+On a host that already runs, the commands under "Files" put the documentation values back in `/etc/nftables.conf`. With these values the firewall refuses SSH from the real local network, and the daily refresh of the Cloudflare ranges loads this file. Stop the refresh first:
+
+```bash
+systemctl stop playdqmj1-cloudflare.timer
+systemctl stop playdqmj1-cloudflare.service
+```
+
+Then run the commands under "Files" from the new release and set the values of the host again. Do not restart the host or `nftables.service` in between. Load the firewall with the commands under "Firewall", then start the refresh again:
+
+```bash
+systemctl daemon-reload
+systemctl start playdqmj1-cloudflare.timer
+```
+
+Restart the other units whose file changed.
+
 ## Firewall
 
 A wrong `LAN4` closes SSH. The second command removes the firewall after five minutes unless it is cancelled:
 
 ```bash
-nft --check --file /etc/nftables.conf
-systemd-run --on-active=5min --unit=playdqmj1-firewall-undo \
-  systemctl disable --now nftables.service
-systemctl enable --now nftables.service
+nft --check --file /etc/nftables.conf &&
+  systemd-run --on-active=5min --unit=playdqmj1-firewall-undo \
+    systemctl disable --now nftables.service &&
+  systemctl enable nftables.service &&
+  systemctl reload-or-restart nftables.service
 ```
 
 Open a second SSH session. If it opens, keep the firewall:
@@ -80,7 +99,7 @@ Open a second SSH session. If it opens, keep the firewall:
 systemctl stop playdqmj1-firewall-undo.timer
 ```
 
-After a later change of `/etc/nftables.conf`, run the first two commands again, then `systemctl reload nftables.service`.
+After a later change of `/etc/nftables.conf`, run both blocks again, the second one included: without it, the firewall is removed five minutes later.
 
 ## First installation
 
@@ -109,6 +128,7 @@ systemctl enable --now playdqmj1-backup.timer playdqmj1-cloudflare.timer
 | `playdqmj1-install server\|web 1.2.3` | Install this version; a version older than the active one is refused |
 | `playdqmj1-install --rollback server\|web` | Return to the version active before |
 | `playdqmj1-install --accept server\|web` | Keep the version of an interrupted activation, if it answers |
+| `playdqmj1-install --restore <copy>` | Replace the database by a copy, as given under "Backups" |
 | `playdqmj1-install --resume` | Undo interrupted activations before the services start. Run by `playdqmj1-resume.service` |
 | `playdqmj1-install --status` | Print the active and previous versions, and an activation that is not finished |
 
@@ -116,18 +136,24 @@ A release is installed when `SHA256SUMS` is signed by the release key, the archi
 
 A closed terminal does not stop an activation, and Ctrl-C returns to the former version.
 
+A new version, a return or a restoration of the server stops it. Each match in progress then ends without a winner and changes no rating, and every player receives the close code 1001.
+
 An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
 
 ## Interrupted activation
 
-After a power cut, `playdqmj1-resume.service` returns to the former version before the server and nginx start. After a killed command, the next installation or rollback does it first, and `--rollback` then goes no further.
+After a power cut, `playdqmj1-resume.service` returns to the former version before the server and nginx start. After a killed command, the next installation or rollback does it first, even that of the other component, and `--rollback` then goes no further.
+
+A killed command leaves the server running on the version that was being installed. When this version changed the schema and players write during the ten minutes after its activation began, the return takes these writes out of the active database. To keep them, run `playdqmj1-install --accept server` before any other command.
 
 The return waits for a choice, and the version that was being installed keeps running on its own database, in two cases:
 
 1. The refused version changed the schema, and the copy made before it is missing or damaged.
-2. The refused version changed the schema, and the dates of its database do not show that every write was made in the ten minutes after its activation began. An activation ends sooner than that, so later writes are those of players. A clock that went back gives the same doubt.
+2. The refused version changed the schema, the copy is usable, and the last write is dated before its activation began, more than ten minutes after, or in the future. An activation ends in less than ten minutes, so later writes are those of players. A clock that went back is noticed only when it leaves such a date.
 
-`--status` names this state and the three ways out of it. To keep the version that runs, if it answers:
+A return also needs room for the whole database in `/var/lib/private`. Without it, the refused version stays active on its own database, `playdqmj1-resume.service` fails when this happens at start, and the next installation, rollback or start tries the return again. Free the space first. `--accept` remains possible.
+
+`--status`, run by root, checks the copy, for which it needs the same room, and names what is possible. To keep the version that runs, if it answers:
 
 ```bash
 playdqmj1-install --status
@@ -136,7 +162,18 @@ playdqmj1-install --accept server
 
 To return to the former version and to the copy instead, run `playdqmj1-install --rollback server`. The later writes are then moved with the refused database.
 
-When the version does not answer and its copy is unusable, both commands fail. Install a newer version by its number, for example `playdqmj1-install server 1.2.4`: it starts on the database as it is, saved first, and the refused version becomes the previous one. A version that is not newer than the refused one is not accepted there. Until the newer version is verified and ready, nothing changes.
+A return moves the refused database, with every write that is not in the copy, to `/var/lib/private/playdqmj1-refused-<date>/`. To read the most recent one:
+
+```bash
+kept=$(find /var/lib/private -maxdepth 1 \
+  -name 'playdqmj1-refused-*' -printf '%T@ %p\n' |
+  sort -n | tail -n 1 | cut -d ' ' -f 2)
+sqlite3 -readonly "$kept/playdqmj1.sqlite" .tables
+```
+
+When the copy is missing or damaged, `--rollback` fails. A newer version, given by its number, can then replace the refused one, for example `playdqmj1-install server 1.2.4`. It starts on the database as it is, saved first, and the refused version becomes the previous one. This is refused while the copy is usable, and for a version that is not newer than the refused one. When the newer version does not answer, or when the power is cut before it does, the refused version is active again and waits for the same choice.
+
+When the refused version does not answer either and no newer version exists, return to the former version with another copy, such as an older one: `playdqmj1-install --restore <copy>`. The refused database is moved as above.
 
 A copy that an interrupted activation needs is not removed by the backup.
 
@@ -158,23 +195,14 @@ The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/ngin
 
 `playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest and the copy that an interrupted activation needs.
 
-The directory of the database belongs to the account of the service, so a copy is prepared outside it and only renamed into it. To restore the newest copy, or the one named in `copy`:
+To restore the newest copy, or the one named in `copy`:
 
 ```bash
 copy=$(find /var/backups/playdqmj1 -name '*.sqlite.zst' |
   sort | tail -n 1)
-state=$(realpath /var/lib/playdqmj1)
-work=$(mktemp -d /var/lib/private/playdqmj1-replaced.XXXXXX)
-zstd --decompress "$copy" -o "$work/restored"
-sqlite3 -readonly "file:$work/restored?immutable=1" \
-  'PRAGMA integrity_check'
-chown --reference="$state" "$work/restored"
-chmod 0600 "$work/restored"
-systemctl stop playdqmj1-server.service
-find "$state" -maxdepth 1 -name 'playdqmj1.sqlite*' \
-  -exec mv --target-directory="$work" {} +
-mv --no-target-directory "$work/restored" "$state/playdqmj1.sqlite"
-systemctl start playdqmj1-server.service
+playdqmj1-install --restore "$copy"
 ```
 
-The replaced database stays in the directory that `work` names.
+The copy is decompressed beside the database, then its integrity and its schema are checked, while the server runs. The server is stopped only after that. When the copy is missing, damaged, given by a symbolic link, larger than 256 MiB once decompressed, not a database of the server, or of a schema newer than the current one, and when the disk has no room for it, the command fails, the server keeps running, and its database is unchanged. A current database that is unreadable has no known schema: a copy that is newer than the server is then put in place, the server does not start, and a second restoration with an older copy corrects it.
+
+The replaced database is moved, with every write that is not in the copy, to `/var/lib/private/playdqmj1-replaced-<date>/`, which the journal names and which is never removed automatically. To return to it, `sqlite3 <directory>/playdqmj1.sqlite "VACUUM INTO '<file>'"` then `zstd <file>` make a copy that `--restore` accepts. After a power cut or a killed command, the next start, installation or rollback finishes the replacement if it had begun; the server does not start on an empty database in between. An interrupted activation is undone first; when it waits for a choice, the copy given here is the one the return uses, and the former version is active again.
