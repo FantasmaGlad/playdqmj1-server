@@ -143,7 +143,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands() ->
     }
 
     let reopened = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
-    assert_eq!(reopened.initial_next_match_id(), 2);
+    assert!(reopened.initial_next_match_id() >= 2);
     reopened.shutdown().await?;
 
     let conn = rusqlite::Connection::open(folder.database())?;

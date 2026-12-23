@@ -14,9 +14,9 @@ use crate::storage::expiry::{Expiry, Step};
 use crate::storage::inbox::Inbox;
 use crate::storage::prune::{ScanPosition, prune_if_near_cap};
 use crate::storage::publisher::Publisher;
-use crate::storage::results::next_match_id;
 use crate::storage::retention::Retention;
 use crate::storage::schema::configure_and_migrate;
+use crate::storage::service::{close_service, open_service};
 use crate::storage::snapshots::{LeagueTotals, load_snapshots};
 use crate::storage::{Health, StorageCommand, StorageHandle};
 
@@ -37,10 +37,10 @@ pub fn spawn_writer(
     timing: WriterTiming,
     queue_capacity: usize,
 ) -> Result<StorageHandle, ServerError> {
-    let conn = open_connection(location)?;
+    let mut conn = open_connection(location)?;
     configure_and_migrate(&conn, max_page_count)?;
     conn.busy_timeout(LOCK_WAIT)?;
-    let initial_next_match_id = next_match_id(&conn)?;
+    let initial_next_match_id = open_service(&mut conn)?;
     let (tx, rx) = mpsc::channel(queue_capacity);
     let health = Arc::new(Health::default());
     let retention = Arc::new(Retention::default());
@@ -166,8 +166,14 @@ impl Writer {
             let closing = batch.closing;
             batch.release();
             if closing {
-                break;
+                return self.close();
             }
+        }
+    }
+
+    fn close(&self) {
+        if let Err(err) = close_service(&self.database.conn) {
+            tracing::error!(error = %err, "the end of the service is not recorded");
         }
     }
 

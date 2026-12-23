@@ -8,6 +8,7 @@ mod publisher;
 mod results;
 mod retention;
 pub mod schema;
+mod service;
 mod snapshots;
 pub mod writer;
 

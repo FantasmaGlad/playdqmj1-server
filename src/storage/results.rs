@@ -1,5 +1,4 @@
 use playdqmj1_core::proto::{KeyId, League};
-use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Savepoint, params};
 
 use crate::error::ServerError;
@@ -12,18 +11,16 @@ pub(super) fn sql_integer(value: u64) -> Result<i64, ServerError> {
         .map_err(|err| ServerError::Db(rusqlite::Error::ToSqlConversionFailure(Box::new(err))))
 }
 
-pub(super) fn next_match_id(conn: &Connection) -> Result<u64, ServerError> {
+pub(super) fn next_match_id(conn: &Connection) -> Result<i64, ServerError> {
     let max_id: i64 =
         conn.query_row("SELECT COALESCE(MAX(match_id), 0) FROM matches", [], |r| {
             r.get(0)
         })?;
-    let max_id = u64::try_from(max_id).map_err(|err| {
-        ServerError::Db(rusqlite::Error::FromSqlConversionFailure(
-            0,
-            Type::Integer,
-            Box::new(err),
-        ))
-    })?;
+    if max_id < 0 {
+        return Err(ServerError::Db(rusqlite::Error::IntegralValueOutOfRange(
+            0, max_id,
+        )));
+    }
     Ok(max_id.saturating_add(1))
 }
 
