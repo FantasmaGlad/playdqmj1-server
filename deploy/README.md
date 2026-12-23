@@ -139,7 +139,7 @@ A closed terminal does not stop an activation, and Ctrl-C returns to the former 
 
 A new version, a return or a restoration of the server stops it. No match begins from then on. A match that ends within 30 seconds, the default of `PLAYDQMJ1_DRAIN_TIMEOUT_SECS`, is ranked as usual. The others then end without a winner and change no rating. Every player receives the close code 1001.
 
-An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
+An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, which leaves the database as it is, and the active one is kept. That version runs again only together with a copy of the database made before the migration: neither goes back without the other.
 
 ## Interrupted activation
 
@@ -200,6 +200,16 @@ A clock that is behind the last recorded date, or more than two days ahead of it
 
 The unit is ordered after `time-sync.target`. This target waits for a synchronized clock only when `systemd-time-wait-sync.service` is enabled. The server then does not start before a time server has answered, which the firewall refuses to one of the local network.
 
+## Match seeds
+
+The seed of a match fixes its draws. `/api/v1/matches/<number>/seed` serves it with its commitment, which the players received at the start of the match. It is public 24 hours after the end of the match, and in a room, not before the room closes. Until then, the answer is the one given for a match that does not exist.
+
+The dates of the seeds follow the clock described above: the server reads the date of the host once, when it accepts it, then counts the time by itself. No seed is public before that reading. A correction of the clock while the server runs changes nothing. A server that starts with a clock ahead by up to two days, which it cannot tell from a stop of two days, publishes the seeds of the former service up to two days early. A seed dated further ahead than a day waits a day from the start.
+
+A seed is written at the end of its match. A match that a sudden stop interrupts, such as a power cut or a killed process, has no seed and stays without proof of its draws. The next start writes `the former service was cut` to the journal. The seeds of the finished matches of a room that was open at the cut are public a day after that start. A result or a seed that the storage refuses is lost, and the journal names its match.
+
+A seed is removed 90 days after its publication, beyond one million seeds, or with the oldest matches when the database is nearly full. One million seeds take 51 MB. The journal gives an error when a seed is removed before its publication for lack of place in that million.
+
 ## Cloudflare ranges
 
 `playdqmj1-cloudflare.timer` reads the published ranges once per day and loads them in the firewall and in nginx. The former ranges stay when the firewall is not loaded, when a list holds a range that is not public, or when more than half of the ranges in use are missing from it. Messages are in `journalctl --unit playdqmj1-cloudflare.service`.
@@ -210,7 +220,7 @@ The logs of nginx and the journal hold network addresses. `/etc/logrotate.d/ngin
 
 ## Backups
 
-`playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest and the copy that an interrupted activation needs.
+`playdqmj1-backup.timer` writes one consistent copy per day to `/var/backups/playdqmj1`, readable by the group `playdqmj1-backup`. A copy that fails its integrity check is not kept. Copies older than fourteen days are removed, except the three newest and the copy that an interrupted activation needs. A copy holds the seeds of the matches of the last day, which are [not public yet](#match-seeds): show it to nobody before a day has passed.
 
 To restore the newest copy, or the one named in `copy`:
 
