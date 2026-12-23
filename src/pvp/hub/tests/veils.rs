@@ -192,7 +192,7 @@ fn the_digest_follows_its_own_key_and_not_the_seed() -> TestResult {
         let described = format!("{active:?}");
         for secret in [SEED, key.0] {
             let secret = format!("{:?}", &secret[..4]).replace(['[', ']'], "");
-            assert!(!described.contains(&secret), "{secret} in {described}");
+            assert!(!described.contains(&secret));
         }
         drop(active);
         bench.give(&host, match_id, 0, &[defend(0)], now)?;
