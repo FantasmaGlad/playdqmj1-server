@@ -178,10 +178,10 @@ fn a_viewer_receives_the_same_bytes_whatever_its_opponent_hides() -> TestResult 
 
 #[test]
 fn the_digest_follows_its_own_key_and_not_the_seed() -> TestResult {
-    let bench = Bench::new()?;
     let now = Moment::now();
     let mut digests = Vec::new();
     for key in KEYS {
+        let bench = Bench::new()?;
         let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
         let (_, started) = bench.meet(&mut host, &mut guest, now)?;
         let match_id = started.match_id;
@@ -202,8 +202,7 @@ fn the_digest_follows_its_own_key_and_not_the_seed() -> TestResult {
                 digests.push(resolved.turn_digest);
             }
         }
-        let forfeit = ClientMessage::Forfeit { match_id };
-        bench.hub.handle(&guest.session, &forfeit, now);
+        assert_eq!(match_id, 1);
     }
     assert_eq!(digests.len(), 2);
     assert_ne!(digests[0], digests[1]);
