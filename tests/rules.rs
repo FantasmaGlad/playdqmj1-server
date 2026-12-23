@@ -45,6 +45,20 @@ fn a_missing_or_broken_table_is_named_with_its_cause() -> TestResult {
 }
 
 #[test]
+fn a_table_beyond_four_mebibytes_is_not_read() -> TestResult {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let folder = Folder::new()?;
+    folder.write_tables()?;
+    let path = folder.path().join(TABLE_FILES[0]);
+    let too_large = format!("battle table {}: larger than {LIMIT} bytes", TABLE_FILES[0]);
+    for (size, is_read) in [(LIMIT, true), (LIMIT + 1, false)] {
+        std::fs::write(&path, vec![0; size])?;
+        assert_eq!(refusal(&folder) != too_large, is_read, "{size}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_change_in_any_table_changes_the_digest() -> TestResult {
     let known = rules()?.digest();
     for (table, name) in TABLE_FILES.iter().enumerate() {
