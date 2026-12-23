@@ -11,6 +11,7 @@ const PRUNE_BATCH_SIZE: u16 = 256;
 const URGENT_BATCH_SIZE: u16 = 1_024;
 const URGENT_MATCHES: u16 = 4_096;
 const URGENT_SCAN_SIZE: u16 = 4_096;
+const LONG_ABSENCE: Duration = Duration::from_hours(90 * 24);
 const VACUUM_STEP_PAGES: u32 = 64;
 const PASSING: &str = "p.last_seen_s - p.first_seen_s < 86400 AND";
 const UNRANKED: Scope = Scope {
@@ -74,8 +75,11 @@ pub(super) fn prune_if_near_cap(
         let lacks_room = || Usage::measure(&tx).map(|usage| usage.reaches(95, max_page_count));
         if matches_are_gone && lacks_room()? {
             remove_recent_unranked(&tx, retention, &mut removal)?;
-            if lacks_room()? && !remove_oldest(&tx, retention, PASSING, &mut removal)? {
-                remove_oldest(&tx, retention, "", &mut removal)?;
+            let long_absent = ("", LONG_ABSENCE);
+            for scope in [long_absent, (PASSING, Duration::ZERO), ("", Duration::ZERO)] {
+                if !lacks_room()? || remove_oldest(&tx, retention, scope, &mut removal)? {
+                    break;
+                }
             }
         }
         tx.commit()?;
@@ -213,13 +217,13 @@ fn remove_recent_unranked(
 fn remove_oldest(
     tx: &Transaction<'_>,
     retention: &Retention,
-    filter: &'static str,
+    (filter, absent_for): (&'static str, Duration),
     removal: &mut Removal,
 ) -> Result<bool, ServerError> {
     let scan = Scan {
         filter,
         order: "ASC",
-        absent_for: Duration::ZERO,
+        absent_for,
         limit: URGENT_SCAN_SIZE,
     };
     let mut from = ScanPosition::default();
@@ -361,6 +365,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn unranked_players_leave_a_few_at_a_time() -> Result<(), ServerError> {
+        const UNRANKED_PLAYERS: u32 = 600;
+        let (mut conn, pages) = padded_database()?;
+        conn.execute(
+            "WITH RECURSIVE seed(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seed WHERE n < ?1)
+             INSERT INTO players
+             SELECT CAST(printf('%016d', n) AS BLOB), n, 1, 'P', n, n FROM seed",
+            [UNRANKED_PLAYERS],
+        )?;
+        let retention = Retention::default();
+        retention.track(ConnectionLimiter::new(1, 1, 1));
+        let mut position = ScanPosition::default();
+        let mut totals = LeagueTotals::load(&conn)?;
+        for left in [344, 88, 0] {
+            let cap = pages * 100 / 88;
+            prune_if_near_cap(&mut conn, cap, &retention, &mut position, &mut totals)?;
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM players")?, left);
+        }
+        Ok(())
+    }
+
     fn insert_player(
         conn: &Connection,
         id: u8,
@@ -403,7 +429,8 @@ mod tests {
     }
 
     #[test]
-    fn room_is_made_by_passing_players_then_by_the_oldest_absent() -> Result<(), ServerError> {
+    fn room_is_made_by_long_absent_players_then_passing_ones_then_the_oldest()
+    -> Result<(), ServerError> {
         const ONLINE: u8 = 3;
         let online = ConnectionLimiter::new(1, 1, 1);
         let lease = online.try_acquire_key(KeyId([ONLINE; KEY_ID_LEN]));
@@ -412,10 +439,11 @@ mod tests {
         retention.track(online);
         let (mut conn, pages) = padded_database()?;
         let recent = crate::auth::unix_timestamp_secs() - UNRANKED.absent_for.as_secs() / 2;
-        insert_player(&conn, 1, 100, SETTLED_SECS, 1)?;
-        insert_player(&conn, 2, 100, SETTLED_SECS - 1, 200)?;
+        let long_ago = crate::auth::unix_timestamp_secs() - LONG_ABSENCE.as_secs();
+        insert_player(&conn, 1, long_ago - 60, SETTLED_SECS, 200)?;
+        insert_player(&conn, 2, recent, SETTLED_SECS - 1, 200)?;
         insert_player(&conn, ONLINE, 100, 0, 1)?;
-        insert_player(&conn, 4, recent, 0, 200)?;
+        insert_player(&conn, 4, long_ago + 3_600, SETTLED_SECS, 1)?;
         insert_player(&conn, 5, recent, 0, 0)?;
         insert_player(&conn, 6, 100, SETTLED_SECS, 0)?;
         let mut totals = LeagueTotals::load(&conn)?;
@@ -424,7 +452,8 @@ mod tests {
             (80, false, vec![1, 2, 3, 4, 5, 6]),
             (90, false, vec![1, 2, 3, 4, 5]),
             (90, false, vec![1, 2, 3, 4, 5]),
-            (100, true, vec![1, 3]),
+            (100, true, vec![2, 3, 4]),
+            (100, true, vec![3, 4]),
             (100, true, vec![3]),
         ] {
             let cap = pages * 100 / percent;
@@ -481,6 +510,42 @@ mod tests {
         let cap = (pages + 2) * 100 / 95;
         prune_if_near_cap(&mut conn, cap, &retention, &mut position, &mut totals)?;
         assert_eq!(remaining(&conn)?, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn players_beyond_the_first_window_are_reached() -> Result<(), ServerError> {
+        let mut conn = database(4_096)?;
+        let window = u32::from(URGENT_SCAN_SIZE);
+        let now = crate::auth::unix_timestamp_secs();
+        conn.execute(
+            "WITH RECURSIVE seed(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seed WHERE n <= ?1)
+             INSERT INTO players
+             SELECT CAST(printf('%016d', n) AS BLOB), n, 1, 'P',
+                    unixepoch() - 200000 - ?2 + n, unixepoch() - 200000 + n FROM seed",
+            params![window, SETTLED_SECS],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO league_ratings (league, key_id, rating, wins, losses, draws, updated_at_s, public_id)
+             SELECT 1, key_id, 1000, 1, 0, 0, 1, randomblob(16) FROM players;",
+        )?;
+        insert_player(&conn, 200, now - UNRANKED.absent_for.as_secs() / 2, 0, 0)?;
+        let online = ConnectionLimiter::new(1, 1, 1);
+        let connected = (1..=window).filter_map(|n| {
+            let key = <[u8; KEY_ID_LEN]>::try_from(format!("{n:016}").as_bytes()).ok()?;
+            online.try_acquire_key(KeyId(key))
+        });
+        let connected: Vec<_> = connected.collect();
+        assert_eq!(connected.len(), usize::from(URGENT_SCAN_SIZE));
+        let retention = Retention::default();
+        retention.track(online.clone());
+        let cap = count(&conn, "SELECT page_count FROM pragma_page_count")?;
+        let mut totals = LeagueTotals::load(&conn)?;
+        let mut position = ScanPosition::default();
+        prune_if_near_cap(&mut conn, cap, &retention, &mut position, &mut totals)?;
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM players")?, window);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM league_ratings")?, window);
+        drop(connected);
         Ok(())
     }
 

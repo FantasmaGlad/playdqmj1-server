@@ -322,7 +322,7 @@ async fn throwaway_players_never_fill_the_database() -> TestResult {
     let folder = Folder::new()?;
     let store = open(&folder, 256)?;
     store.protect_connected(ConnectionLimiter::new(8, 8, 1));
-    for seen_at_s in [100, 100 + DAY] {
+    for seen_at_s in [just_now - 3 * DAY, just_now - 2 * DAY] {
         for seed in [1, 2] {
             let login = player(seed);
             store.try_upsert_player(PlayerUpsert { seen_at_s, ..login })?;
@@ -446,6 +446,42 @@ async fn matches_alone_never_remove_a_ranked_player() -> TestResult {
     }
     assert_eq!(store.snapshots().vanilla.ranked_players, 4);
     drop(leases);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_ranked_player_stays_while_long_absent_ones_can_leave() -> TestResult {
+    const DAY: u64 = 86_400;
+    const PAIRS: u16 = 9_000;
+    const NEWCOMERS: u16 = 200;
+    let just_now = playdqmj1_server::auth::unix_timestamp_secs() - 1;
+    let folder = Folder::new()?;
+    let store = open(&folder, 1_024)?;
+    store.protect_connected(ConnectionLimiter::new(8, 8, 1));
+    for pair in 0..PAIRS + NEWCOMERS {
+        let players = [2 * pair + 1, 2 * pair + 2];
+        let long_absent = pair < PAIRS;
+        let seen_at_s = if long_absent { 100 } else { just_now };
+        drop(store.try_record_match(result(u64::from(pair) + 1, players, seen_at_s))?);
+        for seed in players.into_iter().filter(|_| long_absent) {
+            let login = player(seed);
+            let seen_at_s = 100 + DAY;
+            store.try_upsert_player(PlayerUpsert { seen_at_s, ..login })?;
+        }
+        if pair % 100 == 0 {
+            store.flush().await?;
+        }
+    }
+    store.flush().await?;
+    assert_eq!(store.error_count(), 0);
+    let external = rusqlite::Connection::open(folder.database())?;
+    let seen = |since: u64| -> TestResult<u16> {
+        let query = "SELECT COUNT(*) FROM players WHERE last_seen_s >= ?1";
+        Ok(external.query_row(query, [i64::try_from(since)?], |row| row.get(0))?)
+    };
+    assert_eq!(seen(just_now)?, 2 * NEWCOMERS);
+    assert!(seen(0)? < 2 * PAIRS, "the database never lacked room");
     store.shutdown().await?;
     Ok(())
 }
