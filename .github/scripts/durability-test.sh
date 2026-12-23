@@ -51,8 +51,8 @@ if [ "$name" = mv ] && [ -L "${paths[0]}" ]; then
 elif [ "$name" = rm ] && [ ! -e "${paths[0]}" ] && [ ! -L "${paths[0]}" ]; then
   name=
 fi
+PATH=${PATH#"$WORK/watched:"} "${0##*/}" "$@" || exit
 [ -z "$name" ] || (IFS=$'\t' && printf '%s\t%s\n' "$name" "${paths[*]}" >> "$WORK/trace")
-PATH=${PATH#"$WORK/watched:"} exec "${0##*/}" "$@"
 STUB
   chmod +x "$work/watched/witness"
   for name in mv rm sync systemctl; do
@@ -106,9 +106,20 @@ prepare_cloudflare() {
   chmod +x "$work"/cloudflare/*
 }
 
+stop_halfway() {
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\ncase "$*" in *restored*) exit 1 ;; esac\nPATH=$REAL_PATH exec mv "$@"\n' > "$work/bin/mv"
+  chmod +x "$work/bin/mv"
+  PATH="$work/watched:$work/bin:$PATH" "$work/playdqmj1-install" --restore "$(find "$work/backups" -type f)" > "$work/output" 2>&1 || true
+  rm "$work/bin/mv"
+  echo stray > "$work/var/playdqmj1.sqlite-journal"
+}
+
 run_everything() {
   : > "$work/trace"
-  PATH="$work/watched:$work/bin:$PATH" "$work/playdqmj1-install" server 2.0.0 > "$work/output" 2>&1 || true
+  stop_halfway
+  PATH="$work/watched:$work/bin:$PATH" "$work/playdqmj1-install" --resume >> "$work/output" 2>&1
+  PATH="$work/watched:$work/bin:$PATH" "$work/playdqmj1-install" server 2.0.0 >> "$work/output" 2>&1 || true
   PATH="$work/watched:$work/bin:$PATH" "$work/playdqmj1-install" server 1.1.0 >> "$work/output" 2>&1
   PATH="$work/watched:$work/cloudflare:$PATH" "$work/playdqmj1-cloudflare" >> "$work/output" 2>&1
 }
@@ -116,7 +127,7 @@ run_everything() {
 trace_is_complete() {
   local path
   for path in "$work/root/releases/server/2.0.0" "$work/root/current/server" "$work/root/previous/server" "$work/root/pending/server" \
-    "$work/var/playdqmj1.sqlite" "$work/playdqmj1-refused-" "$work/backups/" "$work/ranges/nft/v6" "$work/ranges/nginx/real-ip"; do
+    "$work/var/playdqmj1.sqlite" "$work/playdqmj1-refused-" "$work/playdqmj1-replaced-[^/]*/later\.[^/]*/" "$work/backups/" "$work/ranges/nft/v6" "$work/ranges/nginx/real-ip"; do
     grep -qE "^mv(-link)?"$'\t.*\t'"$path" "$work/trace" || { echo "no renaming to $path" && return 1; }
   done
 }
@@ -129,6 +140,7 @@ publish server 1.1.0
 echo 3 > "$work/behaviour/2.0.0/schema"
 touch "$work/behaviour/2.0.0/unhealthy"
 run server 1.0.0
+"$work/playdqmj1-backup" > /dev/null
 if [ "$without" != none ]; then
   sed -i -E "${line}s/(^|[^-[:alnum:]])sync /\1true /" "$work/$without"
 fi

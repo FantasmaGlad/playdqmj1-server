@@ -121,6 +121,10 @@ nothing_is_prepared() {
   [ -z "$(find "$work" -maxdepth 1 -name '.playdqmj1-restore.*')" ]
 }
 
+nothing_is_left_aside() {
+  [ -z "$(find "$work" -maxdepth 1 \( -name 'playdqmj1-refused-*' -o -name 'playdqmj1-replaced-*' \))" ]
+}
+
 damage_copy() {
   local copy
   copy=$(find "$work/backups" -type f)

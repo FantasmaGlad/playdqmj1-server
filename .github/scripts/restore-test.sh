@@ -132,6 +132,49 @@ check_large_copy() {
   mv "$work/complete" "$work/playdqmj1-install"
 }
 
+fill_database() {
+  sqlite3 -cmd '.dbconfig no_ckpt_on_close on' "$work/var/playdqmj1.sqlite" "PRAGMA wal_autocheckpoint=0;
+    CREATE TABLE more(bytes); INSERT INTO more SELECT randomblob(4000) FROM generate_series(1, $1)" > /dev/null
+}
+
+size_of() {
+  stat --dereference --format=%s "$1"
+}
+
+check_measure_of_the_current_database() {
+  local database="$work/var/playdqmj1.sqlite" shrink="$work/behaviour/2.0.0/after-start" large="$work/large.sqlite.zst"
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES=4096
+  begin
+  fill_database 200
+  "$work/playdqmj1-backup" > /dev/null
+  cp "$(newest_copy)" "$large"
+  holds "most of the database is in its journal" test "$(size_of "$database")" -lt 100000 -a "$(size_of "$database-wal")" -gt 800000
+  accepts "the journal of the database counts in the size that a copy may have" "server 1.0.0 none" --restore "$large"
+  restore_world
+  cp "$large" "$work/backups/"
+  mv "$database" "$work/elsewhere.sqlite"
+  rm -f "$database"-*
+  ln -s "$work/elsewhere.sqlite" "$database"
+  refuses "a copy is not measured by the link to a small database" "holds more than" --restore "$large"
+  fill_database 250
+  sqlite3 "$database" "PRAGMA wal_checkpoint(TRUNCATE)" > /dev/null
+  holds "the database is behind a link" test -L "$database" -a ! -s "$database-wal"
+  accepts "the size of a database behind a link is that of its file" "server 1.0.0 none" --restore "$large"
+  restore_world
+  rm "$work/elsewhere.sqlite"
+  fill_database 200
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nsqlite3 "$WORK/var/playdqmj1.sqlite" "DROP TABLE more; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)" > /dev/null\n' > "$shrink"
+  chmod +x "$shrink"
+  touch "$work/behaviour/2.0.0/unhealthy"
+  run server 2.0.0
+  rm "$shrink" "$work/behaviour/2.0.0/unhealthy"
+  holds "a database that the refused version has shrunk is returned from its larger copy" \
+    test "$status $(active server) $(rows schema_meta) $(sqlite3 "$database" 'SELECT COUNT(*) FROM more')" = "1 server 1.0.0 none 2 200"
+  mv "$work/complete" "$work/playdqmj1-install"
+}
+
 check_other_file_system() {
   local shared
   shared="/dev/shm/playdqmj1-restore-$$.sqlite"
@@ -201,7 +244,7 @@ check_cut_during_the_start() {
   holds "it says that the database is restored" says "the database is restored from $(newest_copy)"
 }
 
-check_unfinished_restoration() {
+check_restoration_that_did_not_begin() {
   begin
   touch "$work/state/no-stop"
   run --restore "$(newest_copy)"
@@ -214,6 +257,14 @@ check_unfinished_restoration() {
   holds "a restoration that cannot begin starts the server again on its database" \
     test "$status $(active server) $(cat "$work/state/running") $(rows log)" = "1 server 1.0.0 none 1.0.0 1.0.0 player 1.0.0"
   holds "it leaves no activation" pending_is ""
+  holds "it leaves no copy" nothing_is_left_aside
+  begin
+  mkdir "$work/playdqmj1-replaced-cut" "$work/playdqmj1-refused-kept"
+  touch "$work/playdqmj1-replaced-cut/restored" "$work"/playdqmj1-refused-kept/{restored,playdqmj1.sqlite}
+  run --status
+  power_on
+  holds "a copy that no activation names is removed, a database that was moved is not" \
+    test "$(find "$work" -maxdepth 1 -name 'playdqmj1-re*-*' -printf '%f ')" = "playdqmj1-refused-kept "
   begin
   echo /current/server > "$work/state/kill-before-removal"
   run --restore "$(newest_copy)"
@@ -223,6 +274,10 @@ check_unfinished_restoration() {
     world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 player 1.0.0"
   holds "the journal says that it did not begin" says "did not begin, the database is kept"
   holds "the next start leaves no activation" pending_is ""
+  holds "it leaves no copy either" nothing_is_left_aside
+}
+
+check_unfinished_restoration() {
   begin
   echo /restored > "$work/state/no-move"
   run --restore "$(newest_copy)"
@@ -290,6 +345,7 @@ check_restoration_of_a_choice() {
   power_on
   holds "a restoration that is cut before its first change leaves the choice and its copy" \
     test "$(active server) $(cat "$work/root/pending/server")" = "server 2.0.0 1.0.0 $marker"
+  holds "it leaves no copy that is not used" nothing_is_left_aside
   holds "the journal says that nothing began" says "the restoration from $older did not begin, the database is kept"
   accepts "the rollback uses the copy of the activation" "server 1.0.0 none" --rollback server
   holds "it names this copy" says "the database is restored from $(newest_copy)"
@@ -299,10 +355,12 @@ check_unusable_copies
 check_restoration
 check_return_to_the_replaced_database
 check_large_copy
+check_measure_of_the_current_database
 check_other_file_system
 check_lost_databases
 check_arguments
 check_cut_during_the_start
+check_restoration_that_did_not_begin
 check_unfinished_restoration
 check_interrupted_activation
 check_restoration_of_a_choice

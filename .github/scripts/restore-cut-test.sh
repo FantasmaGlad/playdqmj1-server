@@ -29,6 +29,14 @@ check_lost_copy() {
   holds "what took its place is kept" test "$(sqlite3 "$work"/playdqmj1-replaced-*/later.*/playdqmj1.sqlite "SELECT name FROM sqlite_master")" = stray
   holds "the replaced database is whole" \
     test "$(sqlite3 "$(kept_databases replaced)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 1
+  begin
+  cp "$(newest_copy)" "$asked"
+  echo /var/playdqmj1.sqlite > "$work/state/no-move"
+  run --restore "$asked"
+  rm "$work/state/no-move" "$asked"
+  power_on
+  holds "a restoration that is cut before its first move is finished without its copy" \
+    world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
 }
 
 check_lost_directory() {
@@ -54,6 +62,12 @@ check_lost_directory() {
   restore_world
   cut_during_health_check server 2.0.0
   cut_before_first_change web 1.0.0
+  power_on
+  holds "a return that is done again leaves no copy that is not used" \
+    test "$(find "$work" -maxdepth 1 -name 'playdqmj1-re*-*' | wc -l) $(find "$work"/playdqmj1-refused-* -name restored | wc -l)" = "1 0"
+  restore_world
+  cut_during_health_check server 2.0.0
+  cut_before_first_change web 1.0.0
   rm "$work"/playdqmj1-refused-*/restored
   power_on
   holds "a return that did not begin is done, even when its prepared copy is removed" \
@@ -70,6 +84,27 @@ check_lost_directory() {
   power_on
   holds "a restoration whose prepared copy is removed uses its copy again" \
     world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+}
+
+check_moved_database() {
+  begin
+  sqlite3 "$work/var/playdqmj1.sqlite" "CREATE TABLE more(bytes); INSERT INTO more SELECT randomblob(4000) FROM generate_series(1, 200); PRAGMA wal_checkpoint(TRUNCATE)" > /dev/null
+  "$work/playdqmj1-backup" > /dev/null
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES=4096
+  stop_halfway --restore "$(newest_copy)"
+  rm "$work"/playdqmj1-replaced-*/restored
+  power_on
+  holds "the size that a copy may have is that of the database already moved" \
+    test "$(active server) $(sqlite3 "$work/var/playdqmj1.sqlite" 'SELECT COUNT(*) FROM more')" = "server 1.0.0 none 200"
+  mv "$work/complete" "$work/playdqmj1-install"
+  begin
+  stop_halfway --restore "$(newest_copy)"
+  echo stray > "$work/var/playdqmj1.sqlite-journal"
+  power_on
+  holds "a journal that appears after the move never joins the replaced database" \
+    test "$(cat "$work"/playdqmj1-replaced-*/later.*/playdqmj1.sqlite-journal) $(find "$work"/playdqmj1-replaced-* -maxdepth 1 -name '*-journal' | wc -l)" = "stray 0"
+  holds "the restoration is finished all the same" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
 }
 
 check_restoration_of_a_replacement() {
@@ -97,5 +132,6 @@ check_restoration_of_a_replacement() {
 
 check_lost_copy
 check_lost_directory
+check_moved_database
 check_restoration_of_a_replacement
 [ "$failures" -eq 0 ]
