@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use super::{HubLimits, PendingResults, PvpHub, Subject};
 use crate::auth::Player;
-use crate::pvp::{Moment, Outcome, Session};
+use crate::pvp::{MAX_MATCH_TURNS, Moment, Outcome, Session};
 use crate::rules::LoadedRules;
 use crate::storage::{StorageCommand, StorageHandle};
 use crate::tables::synthetic;
@@ -101,14 +101,26 @@ impl Bench {
     fn strike(&self, peer: &Peer, match_id: u64, turn: u16, side: u8, now: Moment) -> TestResult {
         let (actor, target) = if side == 0 { (0, 4) } else { (4, 0) };
         let kind = ActionKind::Attack;
+        let strike = BattleOrder {
+            actor,
+            target,
+            kind,
+        };
+        self.give(peer, match_id, turn, strike, now)
+    }
+
+    fn give(
+        &self,
+        peer: &Peer,
+        match_id: u64,
+        turn: u16,
+        order: BattleOrder,
+        now: Moment,
+    ) -> TestResult {
         let submit = ClientMessage::SubmitOrders(SubmitOrders {
             match_id,
             turn,
-            orders: OrderList::new(&[BattleOrder {
-                actor,
-                target,
-                kind,
-            }])?,
+            orders: OrderList::new(&[order])?,
         });
         self.hub.handle(&peer.session, &submit, now);
         Ok(())
@@ -294,6 +306,30 @@ fn each_absence_is_judged_at_its_own_deadline() -> TestResult {
         assert_eq!(end.winner, Some(BattleWinner::Side(0)));
         assert_eq!(end.reason, MatchEndReason::Disconnect);
     }
+    Ok(())
+}
+
+#[test]
+fn a_match_without_a_winner_is_a_draw_at_the_last_turn() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut host, guest, _, started) = bench.private_match(now)?;
+    let defend = |slot| BattleOrder {
+        actor: slot,
+        target: slot,
+        kind: ActionKind::Defend,
+    };
+    for turn in 0..MAX_MATCH_TURNS {
+        assert_eq!(bench.turn_of(started.match_id), turn);
+        bench.give(&host, started.match_id, turn, defend(0), now)?;
+        bench.give(&guest, started.match_id, turn, defend(4), now)?;
+    }
+    let end = host.ended().ok_or("end")?;
+    assert_eq!(end.winner, Some(BattleWinner::Draw));
+    assert_eq!(
+        (end.reason, end.turns),
+        (MatchEndReason::TurnLimit, MAX_MATCH_TURNS)
+    );
     Ok(())
 }
 
