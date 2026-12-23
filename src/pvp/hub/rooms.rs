@@ -233,7 +233,9 @@ impl PvpHub {
         if let Some(player) = player {
             lobby.leave_position(player.key_id(), Position::Room(code));
         }
-        let members = room.spectators.iter().chain(player);
+        let invited = room.invited_player();
+        let free = invited.filter(|invited| lobby.position(invited.key_id()).is_none());
+        let members = room.spectators.iter().chain(player).chain(free);
         let others = members.filter(|member| Some(member.id()) != leaver);
         let cause = lobby.ensure_open().err().unwrap_or(Refusal::RoomClosed);
         broadcast(others, || encode(&cause.answer(0)));

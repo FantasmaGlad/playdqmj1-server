@@ -29,6 +29,7 @@ fn a_player_who_asked_and_leaves_closes_the_room() -> TestResult {
         assert_eq!(hub.lobby()?.kept_room(match_id), Some(code));
         leave(hub, &host.session, now);
         assert_eq!(witness.refusal(), ROOM_CLOSED);
+        assert_eq!(guest.refusal(), ROOM_CLOSED);
         hub.handle(&guest.session, &ClientMessage::Rematch { match_id }, now);
         let refused = guest.refusal().map(|(code, _)| code);
         assert_eq!(refused, Some(ProtocolErrorCode::NotInMatch));
@@ -88,5 +89,26 @@ fn rooms_kept_for_a_rematch_are_limited_and_expire() -> TestResult {
     assert_eq!((lobby.kept_rooms(), lobby.deadlines.next()), (0, None));
     assert_eq!(lobby.position(host.session.key_id()), None);
     drop(lobby);
+    Ok(())
+}
+
+#[test]
+fn a_withdrawn_offer_is_told_only_to_a_player_who_is_free() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
+    for (engaged, told) in [(false, ROOM_CLOSED), (true, None)] {
+        let (_, started) = bench.meet(&mut host, &mut guest, now)?;
+        let match_id = started.match_id;
+        let hub = &bench.hub;
+        hub.handle(&guest.session, &ClientMessage::Forfeit { match_id }, now);
+        hub.handle(&host.session, &ClientMessage::Rematch { match_id }, now);
+        if engaged {
+            hub.handle(&guest.session, &queue_join()?, now);
+        }
+        assert_eq!(guest.offers(), [match_id]);
+        hub.handle(&host.session, &ClientMessage::RoomLeave, now);
+        assert_eq!(guest.refusal(), told);
+    }
     Ok(())
 }

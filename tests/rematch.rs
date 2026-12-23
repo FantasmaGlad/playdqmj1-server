@@ -125,7 +125,7 @@ async fn an_unanswered_rematch_closes_the_room() -> TestResult {
     }
     guest.send(&ClientMessage::Rematch { match_id }).await?;
     assert_eq!(host.rematch_offered().await?, match_id);
-    for member in [&mut guest, &mut spectator] {
+    for member in [&mut guest, &mut spectator, &mut host] {
         let error = member.error().await?;
         assert_eq!(error.code, ProtocolErrorCode::RoomNotFound);
         assert_eq!(error.detail, ErrorDetail::Other(1));

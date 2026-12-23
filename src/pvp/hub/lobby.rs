@@ -297,6 +297,13 @@ impl Room {
             Stage::Over(rematch) => Some(&rematch.sides[rematch.asked?].session),
         }
     }
+
+    pub fn invited_player(&self) -> Option<&Session> {
+        match &self.stage {
+            Stage::Waiting(_) | Stage::Playing(_) => None,
+            Stage::Over(rematch) => Some(&rematch.sides[1 - rematch.asked?].session),
+        }
+    }
 }
 
 #[cfg(test)]
