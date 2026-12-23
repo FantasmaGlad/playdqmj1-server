@@ -1,6 +1,7 @@
 mod admin;
 mod boards;
 mod response;
+mod seeds;
 mod status;
 
 use std::net::{IpAddr, SocketAddr};
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Request, State};
+use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -110,14 +112,14 @@ impl Api {
         }
     }
 
-    fn route(&self, req: &Request) -> Result<Response> {
-        if !matches!(*req.method(), Method::GET | Method::HEAD) {
+    async fn route(&self, req: &Parts) -> Result<Response> {
+        if !matches!(req.method, Method::GET | Method::HEAD) {
             return Err(Problem(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method-not-allowed",
             ));
         }
-        let headers = req.headers();
+        let headers = &req.headers;
         if headers.contains_key(header::TRANSFER_ENCODING)
             || headers
                 .get(header::CONTENT_LENGTH)
@@ -125,14 +127,17 @@ impl Api {
         {
             return Err(Problem(StatusCode::PAYLOAD_TOO_LARGE, "unexpected-body"));
         }
-        let path = req.uri().path();
-        let query = req.uri().query();
+        let path = req.uri.path();
+        let query = req.uri.query();
         if path == "/api/v1/leaderboards" {
             let params = query.and_then(Query::parse).ok_or(Problem::INVALID)?;
             return self.boards.respond(Some(params), headers, &self.storage);
         }
         if query.is_some() {
             return Err(Problem::INVALID);
+        }
+        if let Some(match_id) = seeds::requested_match(path) {
+            return seeds::respond(match_id, headers, &self.storage).await;
         }
         match path {
             "/api/v1" | "/api/v1/" => Ok(Document::new(Bytes::from_static(
@@ -152,8 +157,8 @@ impl Api {
         }
     }
 
-    fn serve(&self, ip: IpAddr, req: &Request) -> Result<Response> {
-        let Ok(ip) = client_ip(ip, self.trusted_proxy, req.headers()) else {
+    async fn serve(&self, ip: IpAddr, req: &Parts) -> Result<Response> {
+        let Ok(ip) = client_ip(ip, self.trusted_proxy, &req.headers) else {
             self.unidentified.increment();
             let mut response =
                 Problem(StatusCode::BAD_REQUEST, "invalid-client-address").into_response();
@@ -162,7 +167,10 @@ impl Api {
         };
         match self.quota.acquire(ip) {
             Ok(permit) => {
-                let mut res = self.route(req).unwrap_or_else(IntoResponse::into_response);
+                let mut res = self
+                    .route(req)
+                    .await
+                    .unwrap_or_else(IntoResponse::into_response);
                 let shared = res
                     .headers()
                     .get(header::CACHE_CONTROL)
@@ -195,8 +203,10 @@ async fn handle(
     req: Request,
 ) -> Response {
     api.requests.increment();
+    let (req, _unread) = req.into_parts();
     let mut response = api
         .serve(peer.ip(), &req)
+        .await
         .unwrap_or_else(IntoResponse::into_response);
     allow_cross_origin(response.headers_mut());
     if response.status().is_server_error() {

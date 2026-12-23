@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use playdqmj1_server::proto::{KeyId, League, MatchEndReason, SignatureAlgorithm};
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert};
+use playdqmj1_server::storage::{MatchRecord, MatchSeed, PlayerUpsert};
 use playdqmj1_server::{ServerConfig, ServerInstance};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -329,6 +329,7 @@ async fn seed(server: &ServerInstance) -> TestResult<MatchRecord> {
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 4,
+            seed: MatchSeed([9; 32]),
             finished_at_s: 1_750_000_001,
             winning_species: [Some(12), Some(7), None],
         };

@@ -9,6 +9,7 @@ pub(super) fn apply_batch(
     conn: &mut Connection,
     batch: &mut [StorageCommand],
     health: &Health,
+    seed_public_from_s: i64,
     last_try: bool,
 ) -> Result<bool, ServerError> {
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -29,7 +30,7 @@ pub(super) fn apply_batch(
                 record, confirmed, ..
             } => {
                 *confirmed = None;
-                record_match(&sp, record).map(|recorded| {
+                record_match(&sp, record, seed_public_from_s).map(|recorded| {
                     *confirmed = Some(recorded);
                     true
                 })
@@ -103,14 +104,14 @@ mod tests {
         let retention = Arc::new(Retention::default());
         let health = Health::default();
         let mut batch = [result(&retention, 1)?, result(&retention, 2)?];
-        assert!(apply_batch(&mut conn, &mut batch, &health, false).is_err());
+        assert!(apply_batch(&mut conn, &mut batch, &health, 0, false).is_err());
         assert_eq!(health.error_count(), 0);
         conn.execute_batch(
             "DROP TRIGGER fill;
              CREATE TRIGGER refuse BEFORE INSERT ON matches WHEN NEW.match_id = 1
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         )?;
-        assert!(apply_batch(&mut conn, &mut batch, &health, false)?);
+        assert!(apply_batch(&mut conn, &mut batch, &health, 0, false)?);
         assert_eq!(health.error_count(), 1);
         let confirmed = batch.map(|command| {
             matches!(

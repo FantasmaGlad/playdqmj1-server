@@ -11,11 +11,15 @@ use crate::error::ServerError;
 use crate::storage::batch::apply_batch;
 use crate::storage::days;
 use crate::storage::expiry::{Expiry, Step};
-use crate::storage::inbox::Inbox;
+use crate::storage::inbox::{Arrival, Inbox};
 use crate::storage::prune::{ScanPosition, prune_if_near_cap};
 use crate::storage::publisher::Publisher;
 use crate::storage::retention::Retention;
 use crate::storage::schema::configure_and_migrate;
+use crate::storage::seeds::{
+    MAX_SEEDS, SEEDS_BETWEEN_COUNTS, SeedQuery, ServiceClock, WAITING_QUERIES, bound_seeds,
+    published_seed,
+};
 use crate::storage::service::{close_service, open_service};
 use crate::storage::snapshots::{LeagueTotals, load_snapshots};
 use crate::storage::{Health, StorageCommand, StorageHandle};
@@ -42,6 +46,7 @@ pub fn spawn_writer(
     conn.busy_timeout(LOCK_WAIT)?;
     let initial_next_match_id = open_service(&mut conn)?;
     let (tx, rx) = mpsc::channel(queue_capacity);
+    let (queries, asked) = mpsc::channel(WAITING_QUERIES);
     let health = Arc::new(Health::default());
     let retention = Arc::new(Retention::default());
     let (publisher, generations) = open_publisher(&conn, Arc::clone(&health))?;
@@ -52,8 +57,9 @@ pub fn spawn_writer(
             max_page_count,
             retention: Arc::clone(&retention),
             pruned_up_to: ScanPosition::default(),
+            uncounted_seeds: SEEDS_BETWEEN_COUNTS,
         },
-        inbox: Inbox::new(rx)?,
+        inbox: Inbox::new(rx, asked)?,
         publisher,
         health: Arc::clone(&health),
         timing,
@@ -68,6 +74,7 @@ pub fn spawn_writer(
         .map_err(ServerError::Io)?;
     Ok(StorageHandle {
         tx,
+        queries,
         health,
         retention,
         snapshots,
@@ -107,6 +114,7 @@ struct Database {
     max_page_count: u32,
     retention: Arc<Retention>,
     pruned_up_to: ScanPosition,
+    uncounted_seeds: usize,
 }
 
 impl Database {
@@ -125,10 +133,18 @@ impl Database {
         writes: &mut [StorageCommand],
         health: &Health,
         totals: &mut LeagueTotals,
+        clock: &ServiceClock,
         last_try: bool,
     ) -> Result<bool, ServerError> {
+        let now = Instant::now();
         let unranked = self.prune(totals)?;
-        let changed = apply_batch(&mut self.conn, writes, health, last_try)?;
+        if self.uncounted_seeds >= SEEDS_BETWEEN_COUNTS {
+            bound_seeds(&self.conn, MAX_SEEDS, clock.date(now))?;
+            self.uncounted_seeds = 0;
+        }
+        let public_from_s = clock.a_day_after(now);
+        let changed = apply_batch(&mut self.conn, writes, health, public_from_s, last_try)?;
+        self.uncounted_seeds += writes.len();
         Ok(unranked || changed)
     }
 
@@ -178,14 +194,25 @@ impl Writer {
     }
 
     fn next_command(&mut self) -> Option<StorageCommand> {
+        for _ in 0..WAITING_QUERIES {
+            let Some(query) = self.inbox.waiting_query() else {
+                break;
+            };
+            self.answer(query);
+        }
         loop {
             self.erase_absent_players();
             let limit = match self.unpublished {
                 Some(_) => self.publish_due,
                 None => Instant::now() + self.timing.recovery,
             };
-            if let Ok(command) = self.inbox.receive_before(limit.min(self.expiry.due())) {
-                return command;
+            match self.inbox.wait_until(limit.min(self.expiry.due())) {
+                Ok(Arrival::Command(command)) => return command,
+                Ok(Arrival::Query(query)) => {
+                    self.answer(query);
+                    continue;
+                }
+                Err(_) => {}
             }
             if Instant::now() < limit {
                 continue;
@@ -195,6 +222,21 @@ impl Writer {
             } else {
                 self.recover();
             }
+        }
+    }
+
+    fn answer(&self, SeedQuery { match_id, reply }: SeedQuery) {
+        let date = self.expiry.service_clock().date(Instant::now());
+        let found = date.map_or(Ok(None), |date| {
+            published_seed(&self.database.conn, match_id, date)
+        });
+        match found {
+            Ok(seed) => {
+                if reply.send(seed).is_err() {
+                    tracing::debug!("seed receiver dropped");
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "seed of a match not read"),
         }
     }
 
@@ -281,7 +323,11 @@ impl Writer {
             let since = self.refused_since.unwrap_or_else(Instant::now);
             let last_try = since.elapsed() >= RETRY_BUDGET;
             let totals = &mut self.publisher.totals;
-            let err = match self.database.apply(writes, &self.health, totals, last_try) {
+            let clock = self.expiry.service_clock();
+            let err = match self
+                .database
+                .apply(writes, &self.health, totals, clock, last_try)
+            {
                 Ok(refresh) => {
                     self.refused_since = None;
                     return Some((refresh, before));

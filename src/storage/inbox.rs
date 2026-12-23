@@ -7,12 +7,19 @@ use tokio::time::timeout_at;
 
 use crate::error::ServerError;
 use crate::storage::StorageCommand;
+use crate::storage::seeds::SeedQuery;
 
 const MAX_BATCH: usize = 128;
 
 pub(super) struct Inbox {
     runtime: Runtime,
     commands: mpsc::Receiver<StorageCommand>,
+    queries: mpsc::Receiver<SeedQuery>,
+}
+
+pub(super) enum Arrival {
+    Command(Option<StorageCommand>),
+    Query(SeedQuery),
 }
 
 #[derive(Debug, Default)]
@@ -24,18 +31,43 @@ pub(super) struct Batch {
 }
 
 impl Inbox {
-    pub(super) fn new(commands: mpsc::Receiver<StorageCommand>) -> Result<Self, ServerError> {
+    pub(super) fn new(
+        commands: mpsc::Receiver<StorageCommand>,
+        queries: mpsc::Receiver<SeedQuery>,
+    ) -> Result<Self, ServerError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .map_err(ServerError::Io)?;
-        Ok(Self { runtime, commands })
+        Ok(Self {
+            runtime,
+            commands,
+            queries,
+        })
     }
 
-    pub(super) fn receive_before(
-        &mut self,
-        limit: Instant,
-    ) -> Result<Option<StorageCommand>, Elapsed> {
+    pub(super) fn wait_until(&mut self, limit: Instant) -> Result<Arrival, Elapsed> {
+        let Self {
+            runtime,
+            commands,
+            queries,
+        } = self;
+        runtime.block_on(async {
+            timeout_at(limit.into(), async {
+                tokio::select! {
+                    command = commands.recv() => Arrival::Command(command),
+                    Some(query) = queries.recv() => Arrival::Query(query),
+                }
+            })
+            .await
+        })
+    }
+
+    pub(super) fn waiting_query(&mut self) -> Option<SeedQuery> {
+        self.queries.try_recv().ok()
+    }
+
+    fn receive_before(&mut self, limit: Instant) -> Result<Option<StorageCommand>, Elapsed> {
         self.runtime
             .block_on(async { timeout_at(limit.into(), self.commands.recv()).await })
     }

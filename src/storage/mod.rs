@@ -8,6 +8,7 @@ mod publisher;
 mod results;
 mod retention;
 pub mod schema;
+mod seeds;
 mod service;
 mod snapshots;
 pub mod writer;
@@ -28,6 +29,8 @@ use crate::net::limits::ConnectionLimiter;
 use crate::pvp::rating::RatingOutcome;
 use results::RecordedMatch;
 use retention::{Hold, Retention};
+pub use seeds::MatchSeed;
+use seeds::SeedQuery;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaderboardEntry {
@@ -96,6 +99,7 @@ pub struct MatchRecord {
     pub turns: u16,
     pub winning_species: [Option<u16>; 3],
     pub finished_at_s: u64,
+    pub seed: MatchSeed,
 }
 
 pub type StoredRatings = [Option<i32>; 2];
@@ -120,6 +124,7 @@ pub(crate) enum StorageCommand {
 #[derive(Debug, Clone)]
 pub struct StorageHandle {
     pub(crate) tx: mpsc::Sender<StorageCommand>,
+    queries: mpsc::Sender<SeedQuery>,
     pub(crate) snapshots: Arc<ArcSwap<LeaderboardSnapshots>>,
     pub(crate) generations: watch::Receiver<u64>,
     health: Arc<Health>,
@@ -177,6 +182,17 @@ impl StorageHandle {
             })
             .map_err(|e| self.health.send_error(&e))?;
         Ok(rx)
+    }
+
+    pub async fn published_seed(&self, match_id: u64) -> Result<Option<MatchSeed>, ServerError> {
+        let (reply, seed) = oneshot::channel();
+        self.queries
+            .try_send(SeedQuery { match_id, reply })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => ServerError::StorageQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ServerError::StorageClosed,
+            })?;
+        seed.await.map_err(|_| ServerError::StorageClosed)
     }
 
     pub async fn flush(&self) -> Result<(), ServerError> {
@@ -312,6 +328,7 @@ impl MatchRecord {
             turns: 3,
             winning_species: [Some(1), None, None],
             finished_at_s,
+            seed: MatchSeed([9; 32]),
         }
     }
 }
@@ -322,6 +339,7 @@ impl StorageHandle {
         let (tx, commands) = mpsc::channel(capacity);
         let handle = Self {
             tx,
+            queries: mpsc::channel(1).0,
             snapshots: Arc::default(),
             generations: watch::channel(0).1,
             health: Arc::default(),
@@ -330,6 +348,12 @@ impl StorageHandle {
             join_handle: Arc::default(),
         };
         (handle, commands)
+    }
+
+    pub(crate) fn silent() -> (Self, impl Sized) {
+        let (queries, unread) = mpsc::channel(1);
+        let (handle, commands) = Self::unserved(1);
+        (Self { queries, ..handle }, (commands, unread))
     }
 }
 

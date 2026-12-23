@@ -14,6 +14,10 @@ const URGENT_MATCHES: u16 = 4_096;
 const URGENT_SCAN_SIZE: u16 = 4_096;
 const LONG_ABSENCE: Duration = Duration::from_hours(90 * 24);
 const VACUUM_STEP_PAGES: u32 = 64;
+const OLDEST_MATCHES: &str = "SELECT COUNT(*), MAX(match_id) FROM (
+    SELECT match_id FROM matches UNION SELECT match_id FROM match_seeds
+    ORDER BY match_id LIMIT ?1
+)";
 const PASSING: &str = "p.last_seen_s - p.first_seen_s < 86400 AND";
 const SHORT_ABSENCE_SECS: i64 = 3_600;
 const ANY_DATE: i64 = i64::MAX;
@@ -117,12 +121,13 @@ fn release_free_pages(conn: &Connection) -> Result<(), ServerError> {
 }
 
 fn delete_oldest_matches(tx: &Transaction<'_>, limit: u16) -> Result<usize, ServerError> {
-    Ok(tx.execute(
-        "DELETE FROM matches WHERE match_id IN (
-            SELECT match_id FROM matches ORDER BY finished_at_s ASC LIMIT ?1
-        )",
-        [limit],
-    )?)
+    let (count, last): (u16, Option<i64>) = tx.query_row(OLDEST_MATCHES, [limit], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    for table in ["matches", "match_seeds"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE match_id <= ?1"), [last])?;
+    }
+    Ok(count.into())
 }
 
 struct Candidate {
@@ -526,6 +531,43 @@ mod tests {
             assert_eq!(count(&conn, "SELECT COUNT(*) FROM matches")?, matches);
             assert_eq!(remaining(&conn)?, kept);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_seed_leaves_with_its_match_and_counts_as_a_match() -> Result<(), ServerError> {
+        let retention = Retention::default();
+        retention.track(ConnectionLimiter::new(1, 1, 1));
+        let (mut conn, pages) = padded_database()?;
+        insert_player(&conn, 1, 100, 0, 1)?;
+        insert_matches(&conn, 2 * PRUNE_BATCH_SIZE)?;
+        conn.execute(
+            "WITH RECURSIVE seed(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seed WHERE n < ?1)
+             INSERT INTO match_seeds SELECT 2 * n, zeroblob(32), 1 FROM seed",
+            [2 * PRUNE_BATCH_SIZE],
+        )?;
+        let mut totals = LeagueTotals::load(&conn)?;
+        let mut position = ScanPosition::default();
+        prune_if_near_cap(
+            &mut conn,
+            pages * 100 / 88,
+            &retention,
+            &mut position,
+            &mut totals,
+        )?;
+        for (table, left) in [("matches", 256), ("match_seeds", 384)] {
+            let first = format!("SELECT MIN(match_id) FROM {table}");
+            assert!(count(&conn, &first)? > 256, "{table}");
+            assert_eq!(
+                count(&conn, &format!("SELECT COUNT(*) FROM {table}"))?,
+                left
+            );
+        }
+        let plan: String = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {OLDEST_MATCHES}"))?
+            .query_map([1], |row| row.get::<_, String>(3))?
+            .collect::<Result<_, _>>()?;
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use playdqmj1_server::StorageLocation;
 use playdqmj1_server::auth::unix_timestamp_secs;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::storage::writer::WriterTiming;
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use playdqmj1_server::storage::{MatchRecord, MatchSeed, PlayerUpsert, StorageHandle};
 
 const MONTH: Duration = Duration::from_hours(30 * 24);
 
@@ -56,6 +56,7 @@ async fn a_player_absent_for_too_long_is_erased_with_its_ratings() -> TestResult
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
+            seed: MatchSeed([9; 32]),
             winning_species: [Some(1), None, None],
             finished_at_s: 1,
         };
@@ -125,6 +126,7 @@ async fn a_wrong_clock_leaves_no_wrong_login_date() -> TestResult {
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
+        seed: MatchSeed([9; 32]),
         winning_species: [Some(1), None, None],
         finished_at_s: 1,
     };
@@ -160,6 +162,7 @@ async fn store_crowd(store: &StorageHandle) -> TestResult {
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
+            seed: MatchSeed([9; 32]),
             winning_species: [Some(1), None, None],
             finished_at_s: 1,
         };

@@ -32,6 +32,7 @@ fn migrate(conn: &Connection, former: i64) -> Result<(), ServerError> {
     if former < 2 {
         add_public_ratings(conn)?;
     }
+    conn.execute_batch("DROP INDEX IF EXISTS idx_matches_finished")?;
     conn.execute(
         "INSERT INTO schema_meta (version, applied_at_s) VALUES (?1, unixepoch())",
         [SCHEMA_VERSION],
@@ -135,8 +136,11 @@ fn create_tables(conn: &Connection) -> Result<(), ServerError> {
             p1_delta INTEGER NOT NULL,
             finished_at_s INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_matches_finished
-            ON matches (finished_at_s ASC);
+        CREATE TABLE IF NOT EXISTS match_seeds (
+            match_id INTEGER PRIMARY KEY,
+            seed BLOB NOT NULL CHECK(typeof(seed)='blob' AND length(seed)=32),
+            public_from_s INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS recorded_days (
             day INTEGER PRIMARY KEY,
             seen_at_s INTEGER NOT NULL

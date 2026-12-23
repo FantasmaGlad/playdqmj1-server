@@ -5,6 +5,7 @@ use crate::error::ServerError;
 use crate::pvp::{INITIAL_RATING, RatingOutcome, compute_elo_update};
 use crate::storage::MatchRecord;
 use crate::storage::players::register_missing;
+use crate::storage::seeds::record_seed;
 
 pub(super) fn sql_integer(value: u64) -> Result<i64, ServerError> {
     i64::try_from(value)
@@ -44,6 +45,7 @@ pub(crate) struct RecordedMatch {
 pub(super) fn record_match(
     sp: &Savepoint<'_>,
     m: &MatchRecord,
+    seed_public_from_s: i64,
 ) -> Result<RecordedMatch, ServerError> {
     let [p0_key, p1_key] = m.players.each_ref().map(|player| player.key_id);
     for player in &m.players {
@@ -76,6 +78,7 @@ pub(super) fn record_match(
             ts
         ],
     )?;
+    record_seed(sp, match_id, m.seed, seed_public_from_s)?;
     let (d0, d1) = build_rating_updates(m, league, ts, elo);
     upsert_rating(sp, &d0)?;
     upsert_rating(sp, &d1)?;
@@ -183,13 +186,37 @@ mod tests {
         ];
         for bad in overflowing {
             let sp = tx.savepoint()?;
-            assert!(record_match(&sp, &bad).is_err());
+            assert!(record_match(&sp, &bad, 0).is_err());
         }
         let sp = tx.savepoint()?;
-        record_match(&sp, &MatchRecord::sample(7, 10))?;
+        record_match(&sp, &MatchRecord::sample(7, 10), 0)?;
         sp.commit()?;
         tx.commit()?;
         assert_eq!(next_match_id(&conn)?, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_is_stored_with_its_seed_or_not_at_all() -> Result<(), ServerError> {
+        let mut conn = database()?;
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON match_seeds WHEN NEW.match_id = 1
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        let mut tx = conn.transaction()?;
+        let refused = record_match(&tx.savepoint()?, &MatchRecord::sample(1, 10), 60);
+        assert!(refused.is_err());
+        let sp = tx.savepoint()?;
+        record_match(&sp, &MatchRecord::sample(2, 10), 60)?;
+        sp.commit()?;
+        tx.commit()?;
+        let stored: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM matches), COUNT(*), match_id, public_from_s
+             FROM match_seeds",
+            [],
+            |row| row.try_into(),
+        )?;
+        assert_eq!(stored, (1, 1, 2, 60));
         Ok(())
     }
 

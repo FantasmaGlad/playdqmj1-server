@@ -14,7 +14,7 @@ use crate::pvp::moment::Moment;
 use crate::pvp::rating::{INITIAL_RATING, displayed};
 use crate::pvp::session::{Session, SessionId, broadcast, encode};
 use crate::rules::Roster;
-use crate::storage::{MatchRecord, PlayerUpsert};
+use crate::storage::{MatchRecord, MatchSeed, PlayerUpsert};
 
 pub(super) const MAX_SILENCES: u8 = 3;
 
@@ -212,6 +212,7 @@ impl ActiveMatch {
             turns: self.battle.turn(),
             winning_species: winner.map_or([None; 3], |side| self.battle.species(side)),
             finished_at_s,
+            seed: MatchSeed(self.battle.seed()),
         }
     }
 }

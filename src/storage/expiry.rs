@@ -10,6 +10,7 @@ use crate::error::ServerError;
 use crate::storage::days::{self, DAY, DAY_SECS, TOLERANCE_SECS, Window, last_credible};
 use crate::storage::prune::{Removal, ScanPosition, Scope, remove_absent};
 use crate::storage::retention::Retention;
+use crate::storage::seeds::{ServiceClock, date_late_seeds, forget_old_seeds};
 use crate::storage::snapshots::LeagueTotals;
 
 const REFUSAL_PAUSE: Duration = Duration::from_hours(1);
@@ -24,6 +25,7 @@ enum Stage {
     Absent { from: ScanPosition, window: Window },
     Future { from: ScanPosition },
     Matches { after: i64 },
+    Seeds,
     Journal,
 }
 
@@ -41,18 +43,20 @@ pub(super) struct Expiry {
     due: Instant,
     next_day: Instant,
     doubted_since: Option<Instant>,
+    clock: ServiceClock,
     stage: Stage,
     erased: u64,
 }
 
 impl Expiry {
-    pub const fn new(max_absence: Duration, retry: Duration, now: Instant) -> Self {
+    pub fn new(max_absence: Duration, retry: Duration, now: Instant) -> Self {
         Self {
             max_absence,
             retry,
             due: now,
             next_day: now,
             doubted_since: None,
+            clock: ServiceClock::default(),
             stage: Stage::Day,
             erased: 0,
         }
@@ -60,6 +64,10 @@ impl Expiry {
 
     pub const fn due(&self) -> Instant {
         self.due
+    }
+
+    pub const fn service_clock(&self) -> &ServiceClock {
+        &self.clock
     }
 
     pub fn retry_later(&mut self, now: Instant) {
@@ -92,7 +100,13 @@ impl Expiry {
             }
             Stage::Matches { after } => {
                 let last = forget_erased_players(conn, after)?;
-                self.stage = last.map_or(Stage::Journal, |after| Stage::Matches { after });
+                self.stage = last.map_or(Stage::Seeds, |after| Stage::Matches { after });
+            }
+            Stage::Seeds => {
+                let date = self.clock.date(now).unwrap_or(i64::MIN);
+                if !forget_old_seeds(conn, date)? {
+                    self.stage = Stage::Journal;
+                }
             }
             Stage::Journal if empty_journal(conn)? => {
                 self.stage = Stage::Day;
@@ -129,6 +143,8 @@ impl Expiry {
             days::record(conn, date)?;
             DAY
         };
+        self.clock.start(now, date);
+        date_late_seeds(conn, self.clock.a_day_after(now))?;
         self.next_day = now + left;
         self.doubted_since = None;
         self.stage = days::window(conn, self.max_absence)?.map_or(
@@ -218,6 +234,7 @@ mod tests {
     use super::*;
     use crate::net::limits::ConnectionLimiter;
     use crate::storage::schema::configure_and_migrate;
+    use crate::storage::seeds::{MatchSeed, record_seed};
 
     const YEAR: Duration = Duration::from_hours(365 * 24);
     const RETRY: Duration = Duration::from_secs(1);
@@ -271,6 +288,61 @@ mod tests {
         };
         assert_eq!(next, start + DAY);
         assert_eq!(count(&conn, "league_ratings")?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_clock_never_makes_a_seed_public_early() -> Result<(), ServerError> {
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, 4_096)?;
+        let retention = Arc::new(Retention::default());
+        let mut totals = LeagueTotals::load(&conn)?;
+        let today = 1_800_000_000;
+        days::record(&conn, today)?;
+        let start = Instant::now();
+        let mut expiry = Expiry::new(YEAR, RETRY, start);
+        let mut first_pass = |expiry: &mut Expiry, now, date| {
+            expiry.stage = Stage::Day;
+            expiry.advance(&mut conn, &retention, &mut totals, (now, date))
+        };
+        for wrong in [today - 1, today + TOLERANCE_SECS + 1] {
+            assert_eq!(first_pass(&mut expiry, start, wrong)?, Step::Refused);
+            assert_eq!(expiry.service_clock().date(start), None);
+        }
+        let ahead = today + TOLERANCE_SECS;
+        assert_eq!(first_pass(&mut expiry, start, ahead)?, Step::Kept);
+        let later = start + Duration::from_hours(3);
+        for moved in [today, ahead + DAY_SECS, ahead + TOLERANCE_SECS] {
+            first_pass(&mut expiry, later, moved)?;
+            assert_eq!(expiry.service_clock().date(later), Some(ahead + 10_800));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_confirmed_clock_set_back_leaves_no_seed_hidden_for_long() -> Result<(), ServerError> {
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn, 4_096)?;
+        let retention = Arc::new(Retention::default());
+        let mut totals = LeagueTotals::load(&conn)?;
+        let today = 1_800_000_000;
+        days::record(&conn, today + 400 * DAY_SECS)?;
+        record_seed(&conn, 1, MatchSeed([1; 32]), today + 401 * DAY_SECS)?;
+        let start = Instant::now();
+        let mut expiry = Expiry::new(YEAR, RETRY, start);
+        for (now, expected) in [
+            (start, Step::Refused),
+            (start + Duration::from_secs(86_399), Step::Refused),
+            (start + DAY, Step::Kept),
+        ] {
+            let step = expiry.advance(&mut conn, &retention, &mut totals, (now, today))?;
+            assert_eq!(step, expected);
+        }
+        let public_from: i64 =
+            conn.query_row("SELECT public_from_s FROM match_seeds", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(public_from, today + DAY_SECS);
         Ok(())
     }
 

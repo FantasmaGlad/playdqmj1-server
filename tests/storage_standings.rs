@@ -12,7 +12,7 @@ use playdqmj1_server::auth::LoginChallenge;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::INITIAL_RATING;
 use playdqmj1_server::storage::writer::WriterTiming;
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use playdqmj1_server::storage::{MatchRecord, MatchSeed, PlayerUpsert, StorageHandle};
 use playdqmj1_server::{ServerConfig, StorageLocation};
 
 fn timing(batch_ms: u64) -> WriterTiming {
@@ -67,6 +67,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 2,
+            seed: MatchSeed([9; 32]),
             winning_species: [Some(1), None, None],
             finished_at_s: 1_750_000_000 + mid,
         })?;
@@ -90,6 +91,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 2,
+            seed: MatchSeed([9; 32]),
             winning_species: [Some(1), None, None],
             finished_at_s: 1_750_000_000 + match_id,
         })
@@ -130,6 +132,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands() ->
             winner_side: 0,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
+            seed: MatchSeed([9; 32]),
             winning_species: [Some(1), None, None],
             finished_at_s,
         };
@@ -185,6 +188,7 @@ async fn active_page_pruning_bounds_file_database_growth() -> TestResult {
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
+        seed: MatchSeed([9; 32]),
         winning_species: [Some(1), None, None],
         finished_at_s: now_s,
     })?;
@@ -273,6 +277,7 @@ async fn public_standings_survive_pruning_and_replace_only_the_winners_party() -
             winning_species,
             end_reason: MatchEndReason::Knockout,
             turns: 1,
+            seed: MatchSeed([9; 32]),
             finished_at_s: id,
         })
     };

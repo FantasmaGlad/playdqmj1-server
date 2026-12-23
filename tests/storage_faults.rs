@@ -9,7 +9,7 @@ use playdqmj1_server::StorageLocation;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::RatingOutcome;
 use playdqmj1_server::storage::writer::{RETRY_BUDGET, WriterTiming};
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use playdqmj1_server::storage::{MatchRecord, MatchSeed, PlayerUpsert, StorageHandle};
 use rusqlite::OptionalExtension;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -63,6 +63,7 @@ fn result(match_id: u64, seeds: [u16; 2], at_s: u64) -> MatchRecord {
         winner_side: 0,
         end_reason: MatchEndReason::Knockout,
         turns: 1,
+        seed: MatchSeed([9; 32]),
         winning_species: [Some(1), None, None],
         finished_at_s: at_s,
     }
