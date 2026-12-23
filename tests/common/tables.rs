@@ -17,6 +17,7 @@ const OWN_GROUP: u8 = 1;
 const GROUP_POINTS: u16 = 100;
 const WITS: usize = 5;
 const INSTINCTS: usize = 3;
+const PATTERN_GROUPS: usize = 2;
 
 struct Skill {
     id: usize,
@@ -187,7 +188,7 @@ pub fn synthetic() -> [Vec<u8>; 16] {
         vec![0; SKILLS],
         vec![0; SKILLS * 8],
         vec![0; 2_560],
-        vec![0xFF; 240],
+        vec![0xFF; PATTERN_GROUPS * 240],
         aims(WITS),
         aims(INSTINCTS),
         vec![0; 32],
