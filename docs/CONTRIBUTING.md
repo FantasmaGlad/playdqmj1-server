@@ -2,7 +2,19 @@
 
 The rules are those of PlayDQMJ1: [FantasmaGlad/playdqmj1-client, CONTRIBUTING.md](https://github.com/FantasmaGlad/playdqmj1-client/blob/main/docs/CONTRIBUTING.md). Contributions are accepted under the [MIT license](../LICENSE). Vulnerabilities: [SECURITY.md](SECURITY.md).
 
-The checks a pull request must pass here:
+## Build
+
+```bash
+cargo install --locked --git \
+  https://github.com/FantasmaGlad/playdqmj1-server \
+  playdqmj1-server
+dqmj1-extract tables game.nds tables
+playdqmj1-server --data-dir tables --server-name localhost:8080
+```
+
+[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes the battle tables from your own ROM. `playdqmj1-server --help` lists the settings. The server listens on the loopback interface: a reverse proxy with TLS goes in front of `/ws` and `/api/v1/`, named by `--trusted-proxy`.
+
+## Checks
 
 ```bash
 cargo fmt --all --check
@@ -12,8 +24,10 @@ cargo deny check
 shellcheck --external-sources .github/scripts/*.sh deploy/playdqmj1-*
 ```
 
-CI also runs the scripts of `deploy/` in containers and on a virtual host.
+CI also runs the scripts of `deploy/` and the commands of its [guide](../deploy/README.md) on a disposable host.
 
-`cargo test --release --test hub_load -- --ignored --nocapture` measures the server under load, from 16 to 2,000 connections: turns per second and per second of processor, delay of a turn, results written, and memory of the server. `HUB_LOAD_CONNECTIONS` and `HUB_LOAD_TURNS` change the load. Run it before and after a change of the hub or of the transport.
+A change of the hub or of the transport is measured before and after:
 
-The bench is a single program, whose path `cargo test --release --test hub_load --no-run` prints. Copied to another Linux machine with the same architecture and a C library at least as recent, it runs there with `./hub_load --ignored --nocapture`: it starts its own server on the loopback interface, with a database in the temporary directory, and removes both.
+```bash
+cargo test --release --test hub_load -- --ignored --nocapture
+```

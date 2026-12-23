@@ -9,17 +9,7 @@
 
 The battle tables are not part of the release.
 
-## Update
-
-```bash
-playdqmj1-install server @VERSION@
-```
-
-`playdqmj1-install --rollback server` returns to the former version.
-
-## First installation
-
-Verify the archive as below, extract it, then follow `deploy/README.md`.
+Verify the archive as below. Then `deploy/README.md`, in the archive, gives the commands that install, update and check a host.
 
 ## Verification
 
