@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use common::client::Client;
 use common::{Folder, TestResult};
-use playdqmj1_server::rules::TABLE_FILES;
 
 const PLAYERS: u16 = 400;
 const KIB_PER_PLAYER: u64 = 16;
@@ -25,9 +24,7 @@ impl Drop for Server {
 
 impl Server {
     fn start(folder: &Folder) -> TestResult<(Self, std::net::SocketAddr)> {
-        for (name, bytes) in TABLE_FILES.iter().zip(common::tables::synthetic()) {
-            std::fs::write(folder.path().join(name), bytes)?;
-        }
+        folder.write_tables()?;
         let mut process = Command::new(env!("CARGO_BIN_EXE_playdqmj1-server"))
             .env_clear()
             .args(["--server-name", common::SERVER_NAME])
