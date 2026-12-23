@@ -78,75 +78,6 @@ request() {
     --write-out '%{http_code}' "$@" "https://play.example.org$path" || true
 }
 
-server_tree() {
-  tar --extract --file "$archive" --directory .
-  sed -i "s/\"version\": *\"[0-9.]*\"/\"version\": \"$1\"/" version.json
-}
-
-unhealthy_server_tree() {
-  server_tree "$1"
-  printf '#!/bin/sh\n%s\n' "$2" > playdqmj1-server
-}
-
-crashing_server_tree() {
-  # shellcheck disable=SC2016
-  unhealthy_server_tree "$1" 'exec perl -MIO::Socket::UNIX -e '"'"'
-    my $address = $ENV{NOTIFY_SOCKET};
-    $address =~ s/^@/\0/;
-    IO::Socket::UNIX->new(Type => SOCK_DGRAM, Peer => $address)->send("READY=1");
-    exit 1;
-  '"'"
-}
-
-migrating_server_tree() {
-  unhealthy_server_tree "$1" "sqlite3 $database 'INSERT INTO schema_meta VALUES (99, 0)' 2> /dev/null
-exec perl \"\$(dirname \"\$0\")/answer.pl\" $1"
-  cat > answer.pl <<'PERL'
-use strict;
-use IO::Socket::INET;
-use IO::Socket::UNIX;
-my ($version) = @ARGV;
-my ($revision) = do { local (@ARGV, $/) = '/srv/playdqmj1/current/server/version.json'; <> } =~ /"revision": *"(.{7})/;
-my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1:9090', Listen => 16, ReuseAddr => 1, Timeout => 5) or die $!;
-(my $address = $ENV{NOTIFY_SOCKET}) =~ s/^@/\0/;
-my $systemd = IO::Socket::UNIX->new(Type => SOCK_DGRAM, Peer => $address) or die $!;
-$systemd->send('READY=1');
-while (1) {
-  my $client = $server->accept;
-  $systemd->send('WATCHDOG=1');
-  next unless $client;
-  <$client>;
-  my $status = -e '/srv/playdqmj1/data/answers' ? '200 OK' : '503 Service Unavailable';
-  print $client "HTTP/1.0 $status\r\n\r\nplaydqmj1_build_info{version=\"$version\",revision=\"$revision\"} 1\n";
-  shutdown $client, 1;
-  1 while <$client>;
-}
-PERL
-}
-
-site_tree() {
-  echo "add_header Content-Security-Policy \"default-src 'self'\" always;" > headers.conf
-  echo "<p>page</p>" > site/index.html
-}
-
-publish_releases() {
-  apt-get install --no-install-recommends gpg-agent > /dev/null
-  mkdir -m 0700 "$GNUPGHOME"
-  release=$(new_key release sign never)
-  gpg --batch --armor --export "$release" > "$WORK/remote/key.asc"
-  adapt "$WORK/release/deploy/playdqmj1-install" RELEASE_FINGERPRINT="$release"
-  publish server 103.0.0 migrating_server_tree 103.0.0
-  publish server 102.0.0 crashing_server_tree 102.0.0
-  publish server 101.0.0 unhealthy_server_tree 101.0.0 "sqlite3 $database 'INSERT INTO schema_meta VALUES (99, 0)'; exit 1"
-  publish server 100.0.0 unhealthy_server_tree 100.0.0 'exit 1'
-  publish_with_another_identity 105.0.0
-  publish server "$version" server_tree "$version"
-  publish web 1.0.0 site_tree
-  apt-get purge gpg-agent > /dev/null
-  sed 's/^elements = { //; s/ }$//; s/,/\n/g' "$scripts/../../deploy/nftables/cloudflare-ipv4.nft" > "$WORK/remote/ips-v4"
-  sed 's/^elements = { //; s/ }$//; s/,/\n/g' "$scripts/../../deploy/nftables/cloudflare-ipv6.nft" > "$WORK/remote/ips-v6"
-}
-
 firewall_is_loaded() {
   nft list table inet playdqmj1 > /dev/null
 }
@@ -317,6 +248,7 @@ check_first_installation() {
     "server: active $version, previous none"$'\n'"web: active 1.0.0, previous none"
   check "the backup unit writes a copy" test "$(find /var/backups/playdqmj1 -name '*.zst' | wc -l)" -ge 1
   check "the ranges unit loads the ranges" journal_says playdqmj1-cloudflare.service "the ranges have not changed, they are loaded again"
+  check "the commands that check the host succeed" follow Check
   check "nothing listens on port 80" test -z "$(ss -Hltn 'sport = :80')"
 }
 
@@ -364,6 +296,20 @@ check_restoration() {
   check "the replaced database is kept" test "$(find /var/lib/private -path '*playdqmj1-replaced-*/playdqmj1.sqlite' | wc -l)" = 1
 }
 
+check_versions() {
+  echo 104.0.0 > "$WORK/remote/server/latest"
+  echo 1.1.0 > "$WORK/remote/web/latest"
+  touch /srv/playdqmj1/data/answers
+  follow Update
+  check "the update installs the latest versions" test "$(playdqmj1-install --status)" = \
+    "server: active 104.0.0, previous $version"$'\n'"web: active 1.1.0, previous 1.0.0"
+  follow Rollback
+  check "the rollback returns to the former versions" test "$(playdqmj1-install --status)" = \
+    "server: active $version, previous 104.0.0"$'\n'"web: active 1.0.0, previous 1.1.0"
+  check "the server answers after the rollback" server_answers
+  rm /srv/playdqmj1/data/answers /srv/playdqmj1/previous/server /srv/playdqmj1/previous/web
+}
+
 mkdir -p "$WORK/remote" "$WORK/behaviour" "$WORK/release"
 tar --extract --file "$archive" --directory "$WORK/release"
 cp -r "$scripts/../../deploy/." "$WORK/release/deploy/"
@@ -374,6 +320,8 @@ export DEBIAN_FRONTEND=noninteractive
 
 # shellcheck source-path=SCRIPTDIR source=fake-release.sh
 WORK="$WORK" source "$scripts/fake-release.sh"
+# shellcheck source-path=SCRIPTDIR source=guide-releases.sh
+source "$scripts/guide-releases.sh"
 
 follow Packages
 create_remote_commands
@@ -393,4 +341,5 @@ check_update
 check_order
 check_refused_versions
 check_restoration
+check_versions
 [ "$failures" -eq 0 ]

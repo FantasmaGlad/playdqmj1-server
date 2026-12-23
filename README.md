@@ -29,31 +29,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
 </p>
 
-## Install
+No released client plays a match online yet. No game data is included: the server reads battle tables taken from your own ROM.
 
-Each [release](https://github.com/FantasmaGlad/playdqmj1-server/releases) holds one Linux archive for `x86_64` and one for `aarch64`, for glibc 2.36 or later. Its notes give the commands that check the signature, the checksum and the provenance with the [release key](https://security.dqmj1.wiki). On Debian 13, follow `deploy/README.md` in the archive, then run `playdqmj1-install server`.
-
-From source, `playdqmj1-server --help` lists the settings:
-
-```sh
-cargo install --locked --git \
-  https://github.com/FantasmaGlad/playdqmj1-server \
-  playdqmj1-server
-```
-
-The server reads sixteen battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM. No game data is part of a release. `--server-name` is required: it is the host of the address that players open, and every login is signed for it.
-
-```sh
-dqmj1-extract tables game.nds tables
-playdqmj1-server --data-dir tables \
-  --server-name localhost:8080
-```
-
-By default it listens on the loopback interface only. Put a reverse proxy with TLS in front of `/ws` and `/api/v1/`, and name it with `--trusted-proxy`.
-
-## Security
-
-Report a vulnerability privately: [security policy](docs/SECURITY.md).
+Each [release](https://github.com/FantasmaGlad/playdqmj1-server/releases/latest) holds one Linux archive for `x86_64` and one for `aarch64`. The commands that install a host are in [deploy/README.md](deploy/README.md).
 
 ## Contributing
 
@@ -67,6 +45,7 @@ Read the [contributing guide](docs/CONTRIBUTING.md) and the [code of conduct](do
 | [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | [play.dqmj1.wiki](https://play.dqmj1.wiki) |
 | [playdqmj1-core](https://github.com/FantasmaGlad/playdqmj1-core) | Formats, battles and protocol |
 | [playdqmj1-reverse](https://github.com/FantasmaGlad/playdqmj1-reverse) | ROM tools and verification |
+| [playdqmj1-decomp](https://github.com/FantasmaGlad/playdqmj1-decomp) | [reverse.dqmj1.wiki](https://reverse.dqmj1.wiki) |
 | [playdqmj1-security](https://github.com/FantasmaGlad/playdqmj1-security) | Vulnerability reports and release keys |
 | [playdqmj1-wiki](https://github.com/FantasmaGlad/playdqmj1-wiki) | [dqmj1.wiki](https://dqmj1.wiki) |
 

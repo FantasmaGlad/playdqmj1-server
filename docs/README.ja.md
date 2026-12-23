@@ -29,31 +29,9 @@
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="ライセンス：MIT"></a>
 </p>
 
-## インストール
+オンライン対戦に対応したクライアントは、まだ公開されていません。ゲームのデータは含まれていません。サーバーは、ご自身の ROM から取り出したバトル用テーブルを読み込みます。
 
-各[リリース](https://github.com/FantasmaGlad/playdqmj1-server/releases)には、`x86_64` 用と `aarch64` 用の Linux アーカイブが 1 つずつあります（glibc 2.36 以降）。[リリース鍵](https://security.dqmj1.wiki/ja/)で署名、チェックサム、来歴を確認するコマンドは、リリースノートにあります。Debian 13 では、アーカイブ内の `deploy/README.md` に従ったあと、`playdqmj1-install server` を実行してください。
-
-ソースからビルドする場合は次のとおりです。設定は `playdqmj1-server --help` で確認できます。
-
-```sh
-cargo install --locked --git \
-  https://github.com/FantasmaGlad/playdqmj1-server \
-  playdqmj1-server
-```
-
-サーバーは、[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) がご自身の ROM から取り出した 16 個のバトル用テーブルを読み込みます。リリースにゲームのデータは含まれていません。`--server-name` は必須です。プレイヤーが開くアドレスのホスト名を指定します。ログインはすべて、この名前に対して署名されます。
-
-```sh
-dqmj1-extract tables game.nds tables
-playdqmj1-server --data-dir tables \
-  --server-name localhost:8080
-```
-
-既定では、ループバックインターフェースだけで待ち受けます。`/ws` と `/api/v1/` の前に TLS 対応のリバースプロキシを置き、`--trusted-proxy` で指定してください。
-
-## セキュリティ
-
-脆弱性は非公開で報告してください：[報告ページ](https://security.dqmj1.wiki/ja/)
+各[リリース](https://github.com/FantasmaGlad/playdqmj1-server/releases/latest)には、`x86_64` 用と `aarch64` 用の Linux アーカイブが 1 つずつあります。サーバー機に設置するコマンドは [deploy/README.md](../deploy/README.md)（英語）にあります。
 
 ## 開発に参加する
 
@@ -67,6 +45,7 @@ playdqmj1-server --data-dir tables \
 | [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | [play.dqmj1.wiki](https://play.dqmj1.wiki) |
 | [playdqmj1-core](https://github.com/FantasmaGlad/playdqmj1-core) | データ形式、バトル、通信プロトコル |
 | [playdqmj1-reverse](https://github.com/FantasmaGlad/playdqmj1-reverse) | ROM 用ツールと検証 |
+| [playdqmj1-decomp](https://github.com/FantasmaGlad/playdqmj1-decomp) | [reverse.dqmj1.wiki](https://reverse.dqmj1.wiki) |
 | [playdqmj1-security](https://github.com/FantasmaGlad/playdqmj1-security) | 脆弱性の報告とリリース鍵 |
 | [playdqmj1-wiki](https://github.com/FantasmaGlad/playdqmj1-wiki) | [dqmj1.wiki](https://dqmj1.wiki) |
 
