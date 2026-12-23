@@ -119,7 +119,14 @@ pub(super) fn broadcast<'s>(
         return;
     }
     match encode() {
-        Ok(frame) => recipients.for_each(|session| session.forward(frame.clone())),
+        Ok(frame) => {
+            while let Some(session) = recipients.next() {
+                if recipients.peek().is_none() {
+                    return session.forward(frame);
+                }
+                session.forward(frame.clone());
+            }
+        }
         Err(err) => {
             tracing::error!(error = %err, "server frame cannot be encoded");
             recipients.for_each(|session| session.evict(Eviction::Unsendable));
