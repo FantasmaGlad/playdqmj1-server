@@ -1,6 +1,6 @@
 # Deployment
 
-These files run `playdqmj1-server` and the site of `playdqmj1-web` on one Debian 13 host behind Cloudflare. Root runs the commands in this order, from the directory that holds `deploy`. The notes of each release give the commands that verify its archive first.
+These files run `playdqmj1-server` and the site of `playdqmj1-web` on one Debian 13 host behind Cloudflare. Root runs the commands, from the directory that holds `deploy`. A new host takes the sections from "Packages" to "Check", in this order. The notes of each release give the commands that verify its archive first.
 
 ## Packages
 
@@ -104,7 +104,7 @@ playdqmj1-install web
 
 A version after the name installs that version: `playdqmj1-install server 1.2.3`. A release without a valid signature, checksum or provenance is refused. A version that does not answer is undone. The server stops during its update: a match that takes more than 30 seconds to end has no winner.
 
-When the `deploy` directory of the new release differs from the former one, follow "Update of the files".
+The files of the version that runs are in `/srv/playdqmj1/current/server/deploy`. When those of the new version differ from the former ones, follow "Update of the files".
 
 ## Rollback
 
@@ -124,7 +124,7 @@ systemctl stop playdqmj1-cloudflare.timer
 systemctl stop playdqmj1-cloudflare.service
 ```
 
-Run the commands under "Files" from the new release, set the values of the host again, then run those under "Firewall". Do not restart the host in between. Then:
+Run the commands under "Files" from `/srv/playdqmj1/current/server`, set the values of the host again, then run those under "Firewall". Do not restart the host in between. Then:
 
 ```bash
 systemctl daemon-reload
@@ -144,9 +144,11 @@ playdqmj1-install --accept server
 
 `playdqmj1-install --rollback server` returns to the former version and to its copy instead. The writes made since are moved to `/var/lib/private/playdqmj1-refused-<date>/`.
 
+A killed installation can leave the new version running. If that version changed the schema of the database, run `playdqmj1-install --accept server` before any other command: a return takes the writes of the players out of the active database.
+
 ## Backups
 
-One copy per day goes to `/var/backups/playdqmj1`, for fourteen days. A copy holds the secret keys of the matches in progress: show it to nobody before the server has run for 67 hours after it. The same holds for a database moved to `/var/lib/private`.
+One copy per day goes to `/var/backups/playdqmj1`, for fourteen days. A copy holds the secret keys of the matches in progress: show it to nobody before the server has run for 67 hours after it, with the default timeouts, and longer with longer ones. The same holds for a database moved to `/var/lib/private`.
 
 To restore the newest copy, or the one named in `copy`:
 
