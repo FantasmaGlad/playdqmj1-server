@@ -51,12 +51,16 @@ impl PvpHub {
         if lobby.position(player) != Some(here) {
             lobby.ensure_free(session)?;
         }
+        let Some(Stage::Over(rematch)) = lobby.room(code).map(|room| &room.stage) else {
+            return Err(Refusal::NotInMatch);
+        };
+        let side = rematch.players().iter().position(|&key| key == player);
+        let side = side.ok_or(Refusal::NotInMatch)?;
+        let other = 1 - side;
+        self.stop_watching(&mut lobby, session);
         let Some(Stage::Over(rematch)) = lobby.room_mut(code).map(|room| &mut room.stage) else {
             return Err(Refusal::NotInMatch);
         };
-        let is_player = |side: &usize| rematch.sides[*side].session.key_id() == player;
-        let side = (0..2).find(is_player).ok_or(Refusal::NotInMatch)?;
-        let other = 1 - side;
         rematch.sides[side].session = session.clone();
         if rematch.asked == Some(other) {
             let swapped = [1, 0].map(|former: usize| rematch.sides[former].clone());

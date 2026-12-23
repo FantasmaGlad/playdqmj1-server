@@ -498,6 +498,29 @@ fn a_player_who_asked_and_leaves_closes_the_room() -> TestResult {
 }
 
 #[test]
+fn a_player_who_answers_a_rematch_no_longer_watches() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (host, guest, code, started) = bench.private_match(now)?;
+    let match_id = started.match_id;
+    let hub = &bench.hub;
+    hub.handle(&guest.session, &ClientMessage::Forfeit { match_id }, now);
+    let mut second = bench.enter(1)?;
+    let watch = ClientMessage::RoomJoin(RoomJoin { code, team: None });
+    hub.handle(&second.session, &watch, now);
+    for peer in [&host, &second, &guest] {
+        hub.handle(&peer.session, &ClientMessage::Rematch { match_id }, now);
+    }
+    assert_eq!(second.started()?.your_side, 1);
+    assert!(
+        second.started().is_err(),
+        "the player is told as a spectator"
+    );
+    assert!(hub.lobby()?.watching.is_empty());
+    Ok(())
+}
+
+#[test]
 fn rooms_kept_for_a_rematch_are_limited_and_expire() -> TestResult {
     let bench = Bench::new()?;
     let now = Moment::now();
