@@ -319,3 +319,22 @@ async fn a_dead_connection_is_pinged_then_evicted() -> TestResult {
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn fragments_over_the_limit_together_end_the_session() -> TestResult {
+    const UNFINISHED: [u8; 2] = [0x02, 0x00];
+    const MASKED_WITH_A_16_BIT_LENGTH: u8 = 0xFE;
+    let length = u16::try_from(MAX_CLIENT_FRAME / 2 + 1)?;
+    let server = start(|_| {}).await?;
+    let mut player = Client::connect(server.local_addr(), 85).await?;
+    for kind in UNFINISHED {
+        assert_eq!(server.hub().session_count(), 1);
+        let mut fragment = vec![kind, MASKED_WITH_A_16_BIT_LENGTH];
+        fragment.extend(length.to_be_bytes());
+        fragment.resize(fragment.len() + 4 + usize::from(length), 0);
+        player.ws.get_mut().write_all(&fragment).await?;
+    }
+    wait_until(|| server.hub().session_count() == 0).await?;
+    server.shutdown().await?;
+    Ok(())
+}
