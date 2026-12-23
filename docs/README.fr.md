@@ -29,31 +29,9 @@
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="Licence : MIT"></a>
 </p>
 
-## Installer
+Aucun client publié ne joue encore de match en ligne. Aucune donnée du jeu n'est incluse : le serveur lit des tables de combat tirées de votre propre ROM.
 
-Chaque [version](https://github.com/FantasmaGlad/playdqmj1-server/releases) contient une archive Linux pour `x86_64` et une pour `aarch64`, pour glibc 2.36 ou plus récente. Ses notes donnent les commandes qui contrôlent la signature, la somme et la provenance avec la [clé des versions](https://security.dqmj1.wiki/fr/). Sous Debian 13, suivez `deploy/README.md` dans l'archive, puis lancez `playdqmj1-install server`.
-
-Depuis les sources, `playdqmj1-server --help` liste les réglages :
-
-```sh
-cargo install --locked --git \
-  https://github.com/FantasmaGlad/playdqmj1-server \
-  playdqmj1-server
-```
-
-Le serveur lit seize tables de combat que [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) tire de votre propre ROM. Aucune version ne contient de données du jeu. `--server-name` est obligatoire : c’est l’hôte de l’adresse que les joueurs ouvrent, et chaque connexion est signée pour lui.
-
-```sh
-dqmj1-extract tables game.nds tables
-playdqmj1-server --data-dir tables \
-  --server-name localhost:8080
-```
-
-Par défaut, il n'écoute que sur l'interface locale. Placez un proxy inverse avec TLS devant `/ws` et `/api/v1/`, et indiquez-le par `--trusted-proxy`.
-
-## Sécurité
-
-Signaler une faille en privé : [page de signalement](https://security.dqmj1.wiki/fr/).
+Chaque [version](https://github.com/FantasmaGlad/playdqmj1-server/releases/latest) contient une archive Linux pour `x86_64` et une pour `aarch64`. Les commandes qui installent un hôte sont dans [deploy/README.md](../deploy/README.md), en anglais.
 
 ## Contribuer
 
@@ -67,6 +45,7 @@ Lisez d'abord le [guide de contribution](CONTRIBUTING.md) et le [code de conduit
 | [playdqmj1-web](https://github.com/FantasmaGlad/playdqmj1-web) | [play.dqmj1.wiki](https://play.dqmj1.wiki) |
 | [playdqmj1-core](https://github.com/FantasmaGlad/playdqmj1-core) | Formats, combats et protocole |
 | [playdqmj1-reverse](https://github.com/FantasmaGlad/playdqmj1-reverse) | Outils pour la ROM et vérification |
+| [playdqmj1-decomp](https://github.com/FantasmaGlad/playdqmj1-decomp) | [reverse.dqmj1.wiki](https://reverse.dqmj1.wiki) |
 | [playdqmj1-security](https://github.com/FantasmaGlad/playdqmj1-security) | Signalement des failles et clés des versions |
 | [playdqmj1-wiki](https://github.com/FantasmaGlad/playdqmj1-wiki) | [dqmj1.wiki](https://dqmj1.wiki) |
 
