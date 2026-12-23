@@ -137,7 +137,7 @@ A release is installed when `SHA256SUMS` is signed by the release key, the archi
 
 A closed terminal does not stop an activation, and Ctrl-C returns to the former version.
 
-A new version, a return or a restoration of the server stops it. Each match in progress then ends without a winner and changes no rating, and every player receives the close code 1001.
+A new version, a return or a restoration of the server stops it. No match begins from then on. A match that ends within 30 seconds, the default of `PLAYDQMJ1_DRAIN_TIMEOUT_SECS`, is ranked as usual. The others then end without a winner and change no rating. Every player receives the close code 1001.
 
 An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
 
@@ -182,12 +182,13 @@ If a database is half moved and the move cannot be finished, no version is activ
 
 ## Settings
 
-`/etc/playdqmj1/server.env` holds the environment variables that `playdqmj1-server --help` lists. Only the first of these two is required:
+`/etc/playdqmj1/server.env` holds the environment variables that `playdqmj1-server --help` lists. Only the first of these is required:
 
 | Variable | Value |
 | :--- | :--- |
 | `PLAYDQMJ1_SERVER_NAME` | Required, without a default. Host of the address that players open, in lowercase, followed by `:` and the port when it is neither 80 nor 443. A login signed for another name is refused. `playdqmj1-install server` refuses a host where it is missing, before it stops the running version |
-| `PLAYDQMJ1_RETENTION_DAYS` | Optional, 365 by default, from 30 to 3650. Days without a login after which a player is erased with its ratings, and its key replaced in its matches, as given under [Clock](#clock). The copies in `/var/backups/playdqmj1` made before keep it until they are removed |
+| `PLAYDQMJ1_RETENTION_DAYS` | Optional, 365 by default, from 30 to 3650. Days without a login after which a player is erased with its ratings, and its key replaced in its matches, as given under [Clock](#clock). The copies in `/var/backups/playdqmj1` made before keep it until they are removed. So do the databases in `/var/lib/private/playdqmj1-refused-<date>/` and `/var/lib/private/playdqmj1-replaced-<date>/`, which are never removed automatically: remove them once they are no longer needed |
+| `PLAYDQMJ1_DRAIN_TIMEOUT_SECS`, `PLAYDQMJ1_SHUTDOWN_TIMEOUT_SECS` | Optional, 30 and 10 by default. A stop can take the first plus twice the second, then the time to write the last results. Keep the sum well under `TimeoutStopSec` of the unit, 90 seconds: past it, systemd kills the server, and the matches in progress end without a message to their players. For a longer stop, raise `TimeoutStopSec` in a drop-in |
 
 The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
 
