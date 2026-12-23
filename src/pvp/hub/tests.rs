@@ -209,6 +209,28 @@ fn a_pending_ending_wins_over_a_later_disconnection() -> TestResult {
 }
 
 #[test]
+fn an_ending_seen_by_two_callers_is_announced_once() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (host, mut guest, _, started) = bench.private_match(now)?;
+    let match_id = started.match_id;
+    let shared = bench.hub.lobby()?.matches[&match_id].clone();
+    let forfeit = ClientMessage::Forfeit { match_id };
+    bench.hub.handle(&host.session, &forfeit, now);
+    let late = |_: &_| Some(Outcome::CANCELLED);
+    let mut lobby = bench.hub.lobby()?;
+    bench.hub.conclude(&mut lobby, &shared, now, late)?;
+    assert_eq!(lobby.deadlines.take_due(now.instant), None);
+    drop(lobby);
+    assert!(guest.ended().is_some());
+    assert!(guest.ended().is_none());
+    let rematch = ClientMessage::Rematch { match_id };
+    bench.hub.handle(&guest.session, &rematch, now);
+    assert_eq!(guest.refusal(), None);
+    Ok(())
+}
+
+#[test]
 fn an_outdated_deadline_leaves_the_match_running() -> TestResult {
     let bench = Bench::new()?;
     let start = Moment::now();

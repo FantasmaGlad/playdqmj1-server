@@ -55,6 +55,9 @@ impl PvpHub {
         decide: impl FnOnce(&ActiveMatch) -> Option<Outcome>,
     ) -> Result<(), ServerError> {
         let mut active = self.lock(shared)?;
+        if !lobby.matches.contains_key(&active.match_id) {
+            return Ok(());
+        }
         let subject = Subject::Match(active.match_id);
         let Some(outcome) = active.ending.or_else(|| decide(&active)) else {
             let next = active.next_deadline(now.instant);
