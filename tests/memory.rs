@@ -10,7 +10,7 @@ use common::client::Client;
 use common::{Folder, TestResult};
 
 const PLAYERS: u16 = 400;
-const KIB_PER_PLAYER: u64 = 16;
+const KIB_PER_PLAYER: u64 = 11;
 
 struct Server(Child);
 
@@ -53,7 +53,7 @@ impl Server {
 }
 
 #[tokio::test]
-async fn a_player_at_rest_costs_at_most_sixteen_kib() -> TestResult {
+async fn a_player_at_rest_costs_at_most_eleven_kib() -> TestResult {
     let folder = Folder::new()?;
     let (server, address) = Server::start(&folder)?;
     let before = server.resident_kib()?;
