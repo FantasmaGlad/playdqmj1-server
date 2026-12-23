@@ -85,6 +85,11 @@ impl Scene {
 
     fn open(&mut self, opening: u8) {
         if opening.is_multiple_of(4) {
+            for at in [0, 1] {
+                let team = duel::team(u16::from(opening), 0);
+                let league = LEAGUES[usize::from(opening / 8) % 2];
+                self.send(at, &ClientMessage::QueueJoin(QueueJoin { league, team }));
+            }
             return;
         }
         let team = duel::team(u16::from(opening), opening / 64);
