@@ -10,7 +10,7 @@ use playdqmj1_server::StorageLocation;
 use playdqmj1_server::auth::unix_timestamp_secs;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::storage::writer::WriterTiming;
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use playdqmj1_server::storage::{LongestPlay, MatchRecord, PlayerUpsert, StorageHandle};
 
 const MONTH: Duration = Duration::from_hours(30 * 24);
 
@@ -19,6 +19,10 @@ fn open(folder: &Folder) -> TestResult<StorageHandle> {
         batch: Duration::from_millis(5),
         recovery: Duration::from_millis(20),
         retention: MONTH,
+        longest_play: LongestPlay {
+            queue: Duration::from_mins(150),
+            room: Duration::from_mins(2_416),
+        },
     };
     let location = StorageLocation::File(folder.database());
     Ok(StorageHandle::spawn(&location, 4_096, timing, 64)?)
@@ -225,6 +229,39 @@ async fn an_erased_player_leaves_no_trace_and_its_opponents_keep_their_matches()
         matches += 1;
     }
     assert_eq!(matches, CROWD);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_erasure_that_always_fails_does_not_delay_the_recovery() -> TestResult {
+    let folder = Folder::new()?;
+    let store = open(&folder)?;
+    let [absent, recent] = [(1, 31), (2, 29)].map(|(seed, days)| player(seed, days));
+    let record = MatchRecord {
+        match_id: 1,
+        league: League::Vanilla,
+        players: [absent, recent],
+        winner_side: 0,
+        end_reason: MatchEndReason::Knockout,
+        turns: 1,
+        winning_species: [Some(1), None, None],
+        finished_at_s: 1,
+    };
+    store.try_record_match(record.clone())?.await?;
+    rusqlite::Connection::open(folder.database())?.execute_batch(
+        "CREATE TRIGGER refuse BEFORE DELETE ON league_ratings
+         BEGIN SELECT length(hex(randomblob(4000000))); SELECT RAISE(ABORT, 'refused'); END;",
+    )?;
+    folder.record_days(30, unix_timestamp_secs())?;
+    store.protect_connected(ConnectionLimiter::new(8, 8, 1));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(store.try_record_match(record)?.await.is_err());
+    assert!(store.is_stale());
+    common::wait_until(|| !store.is_stale()).await?;
+    let database = rusqlite::Connection::open(folder.database())?;
+    let players: i64 = database.query_row("SELECT COUNT(*) FROM players", [], |row| row.get(0))?;
+    assert_eq!(players, 2);
     store.shutdown().await?;
     Ok(())
 }

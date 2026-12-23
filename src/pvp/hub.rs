@@ -8,13 +8,14 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::auth::Player;
 use crate::error::ServerError;
 use crate::integrity::Integrity;
+use crate::pvp::MAX_MATCH_TURNS;
 use crate::pvp::metrics::PvpMetrics;
 use crate::pvp::moment::Moment;
 use crate::pvp::rating::RatingOutcome;
 use crate::pvp::refusal::Refusal;
 use crate::pvp::session::Session;
 use crate::rules::LoadedRules;
-use crate::storage::StorageHandle;
+use crate::storage::{LongestPlay, StorageHandle};
 
 mod deadlines;
 mod drain;
@@ -23,13 +24,13 @@ mod matchmaking;
 mod play;
 mod rematch;
 mod rooms;
-mod series;
 mod settlement;
 #[cfg(test)]
 mod tests;
 
 use deadlines::Subject;
 use lobby::{Lobby, Position};
+use rematch::MAX_SERIES;
 pub use settlement::PendingResults;
 
 const LEAGUES: [League; 2] = [League::Vanilla, League::Untested];
@@ -44,6 +45,16 @@ pub struct HubLimits {
     pub resume_timeout: Duration,
     pub room_timeout: Duration,
     pub rematch_timeout: Duration,
+}
+
+impl HubLimits {
+    pub fn longest_play(&self) -> LongestPlay {
+        let queue = self.turn_timeout * u32::from(MAX_MATCH_TURNS);
+        LongestPlay {
+            queue,
+            room: (queue + self.rematch_timeout) * u32::from(MAX_SERIES),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -77,10 +88,7 @@ impl PvpHub {
     ) -> (Self, PendingResults) {
         let (results, pending) = mpsc::unbounded_channel();
         let sooner_deadline = Arc::new(Notify::new());
-        let lobby = Lobby::new(
-            storage.initial_next_match_id(),
-            Arc::clone(&sooner_deadline),
-        );
+        let lobby = Lobby::new(Arc::clone(&sooner_deadline));
         let hub = Self {
             lobby: Arc::new(Mutex::new(lobby)),
             sooner_deadline,

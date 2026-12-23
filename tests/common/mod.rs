@@ -8,9 +8,9 @@ pub mod tables;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use playdqmj1_core::proto::{ClientMessage, OrderList, ServerName, SubmitOrders, Team};
+use playdqmj1_core::proto::{ClientMessage, OrderList, SEED_LEN, ServerName, SubmitOrders, Team};
 use playdqmj1_core::sim::{
     ActionKind, BattleOrder, FighterStats, Inventory, MonsterOrigin, SkillGroup, TeamMember, Traits,
 };
@@ -166,6 +166,21 @@ impl Folder {
             rusqlite::params![days, i64::try_from(newest_s)?],
         )?;
         Ok(())
+    }
+
+    pub async fn published_seeds(&self, matches: &[u64]) -> TestResult<Vec<[u8; SEED_LEN]>> {
+        let database = rusqlite::Connection::open(self.database())?;
+        database.execute("UPDATE service_time SET served_s = 1000000", [])?;
+        let storage = StorageLocation::File(self.database());
+        let server = start(|config| config.storage = storage).await?;
+        let mut seeds = Vec::new();
+        for &match_id in matches {
+            let published = server.storage().seed_keys();
+            let seed = published.published(match_id, Instant::now())?;
+            seeds.push(seed.ok_or("a seed still secret")?);
+        }
+        server.shutdown().await?;
+        Ok(seeds)
     }
 
     pub fn lock_database(&self) -> TestResult<rusqlite::Connection> {

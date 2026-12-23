@@ -2,7 +2,7 @@ use std::fmt;
 
 use playdqmj1_core::proto::{
     ActionFault, Board, COMMITMENT_LEN, MAX_FOES, MAX_TEAM_SIZE, MatchEndReason, OrderList,
-    ProtoError, SEED_LEN, TURN_DIGEST_LEN, seed_commitment, seed_turn, turn_digest,
+    ProtoError, TURN_DIGEST_LEN, seed_commitment, seed_turn, turn_digest,
 };
 use playdqmj1_core::sim::{
     ActionKind, BattleLog, BattleMode, BattleOrder, BattlePrng, BattleRules, BattleState,
@@ -96,10 +96,6 @@ impl Battle {
 
     pub const fn turn(&self) -> u16 {
         self.state.turn()
-    }
-
-    pub(super) const fn seed(&self) -> [u8; SEED_LEN] {
-        self.secrets.seed
     }
 
     pub const fn state(&self) -> &BattleState {
@@ -218,6 +214,10 @@ fn store<T>(views: &mut [T], at: usize, view: Option<T>) -> usize {
 
 #[cfg(test)]
 impl Battle {
+    pub(super) const fn seed(&self) -> [u8; playdqmj1_core::proto::SEED_LEN] {
+        self.secrets.seed
+    }
+
     pub(super) const fn force_secrets(&mut self, secrets: MatchSecrets) {
         self.secrets = secrets;
     }
@@ -229,7 +229,7 @@ impl Battle {
 
 #[cfg(test)]
 mod tests {
-    use playdqmj1_core::proto::{DigestKey, League, Team};
+    use playdqmj1_core::proto::{DigestKey, League, SEED_LEN, Team};
     use playdqmj1_core::sim::{FighterStats, Inventory, MonsterOrigin, TeamMember};
 
     use super::*;

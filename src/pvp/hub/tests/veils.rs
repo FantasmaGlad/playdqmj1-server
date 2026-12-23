@@ -65,7 +65,7 @@ fn masked(frame: &Bytes) -> TestResult<Bytes> {
                 ..started
             }))?
         }
-        ServerMessage::SeedPublished { .. } => return Err("a seed before the end".into()),
+        ServerMessage::SeedPublished { .. } => return Err("a seed".into()),
         _ => frame.clone(),
     })
 }
@@ -179,7 +179,7 @@ fn a_viewer_receives_the_same_bytes_whatever_its_opponent_hides() -> TestResult 
 #[test]
 fn the_digest_follows_its_own_key_and_not_the_seed() -> TestResult {
     let now = Moment::now();
-    let mut digests = Vec::new();
+    let (mut digests, mut numbers) = (Vec::new(), Vec::new());
     for key in KEYS {
         let bench = Bench::new()?;
         let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
@@ -202,9 +202,10 @@ fn the_digest_follows_its_own_key_and_not_the_seed() -> TestResult {
                 digests.push(resolved.turn_digest);
             }
         }
-        assert_eq!(match_id, 1);
+        numbers.push(match_id);
     }
     assert_eq!(digests.len(), 2);
+    assert_eq!(numbers[0], numbers[1]);
     assert_ne!(digests[0], digests[1]);
     Ok(())
 }

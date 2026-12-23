@@ -75,7 +75,7 @@ fn a_result_names_the_species_of_the_winner() -> TestResult {
     for loser in 0..2 {
         let mut bench = Bench::new()?;
         let now = Moment::now();
-        let players = [bench.enter(3)?, bench.enter(4)?];
+        let mut players = [bench.enter(3)?, bench.enter(4)?];
         for (species_id, peer) in (1..).zip(&players) {
             let mut member = team()?.members()[0];
             member.origin.species_id = species_id;
@@ -85,7 +85,9 @@ fn a_result_names_the_species_of_the_winner() -> TestResult {
             });
             bench.hub.handle(&peer.session, &join, now);
         }
-        let forfeit = ClientMessage::Forfeit { match_id: 1 };
+        let forfeit = ClientMessage::Forfeit {
+            match_id: players[loser].started()?.match_id,
+        };
         bench.hub.handle(&players[loser].session, &forfeit, now);
         let StorageCommand::RecordMatch { record, .. } = bench.stored.try_recv()? else {
             return Err("expected a result".into());

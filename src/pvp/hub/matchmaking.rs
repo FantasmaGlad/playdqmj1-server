@@ -11,6 +11,7 @@ use crate::pvp::moment::Moment;
 use crate::pvp::refusal::Refusal;
 use crate::pvp::secrets::MatchSecrets;
 use crate::pvp::session::Session;
+use crate::storage::MatchOrigin;
 
 pub(super) struct Pairing {
     pub league: League,
@@ -78,8 +79,12 @@ impl PvpHub {
         if lobby.matches.len() >= self.limits.max_matches {
             return Err(Refusal::ServerFull);
         }
-        let secrets = MatchSecrets::draw()?;
-        let match_id = lobby.take_match_id();
+        let origin = pairing
+            .room
+            .map_or(MatchOrigin::Queue, |_| MatchOrigin::Room);
+        let digest_key = MatchSecrets::draw_digest_key()?;
+        let (match_id, seed) = self.storage.seed_keys().start_match(origin, now.instant)?;
+        let secrets = MatchSecrets::new(seed, digest_key);
         let rosters = pairing.contenders.each_ref().map(|side| &side.roster);
         let battle = Battle::start(match_id, secrets, rosters).map_err(ServerError::from)?;
         let turn_deadline = now.after(self.limits.turn_timeout);

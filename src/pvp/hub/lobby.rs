@@ -5,7 +5,6 @@ use playdqmj1_core::proto::{KeyId, League, RoomCode};
 use tokio::sync::Notify;
 
 use super::deadlines::{Deadlines, Subject};
-use super::series::Series;
 use crate::pvp::match_state::{Contender, SharedMatch};
 use crate::pvp::refusal::Refusal;
 use crate::pvp::session::{Session, SessionId};
@@ -28,7 +27,7 @@ pub(super) enum Position {
 
 #[derive(Debug, Default)]
 struct PlayerEntry {
-    sessions: Vec<SessionId>,
+    sessions: usize,
     position: Option<Position>,
     last_room: Option<RoomCode>,
     ratings: KnownRatings,
@@ -60,13 +59,12 @@ pub(super) struct Room {
     pub allow_spectators: bool,
     pub spectators: Vec<Session>,
     pub stage: Stage,
-    pub series: Series,
+    pub ended_matches: u8,
 }
 
 #[derive(Debug)]
 pub(super) struct Lobby {
     next_session_id: SessionId,
-    next_match_id: u64,
     pub sessions: BTreeMap<SessionId, Session>,
     players: BTreeMap<KeyId, PlayerEntry>,
     pub watching: BTreeMap<SessionId, RoomCode>,
@@ -80,10 +78,9 @@ pub(super) struct Lobby {
 }
 
 impl Lobby {
-    pub fn new(next_match_id: u64, sooner_deadline: Arc<Notify>) -> Self {
+    pub fn new(sooner_deadline: Arc<Notify>) -> Self {
         Self {
             next_session_id: 1,
-            next_match_id,
             sessions: BTreeMap::new(),
             players: BTreeMap::new(),
             watching: BTreeMap::new(),
@@ -103,31 +100,19 @@ impl Lobby {
         id
     }
 
-    pub fn take_match_id(&mut self) -> u64 {
-        let id = self.next_match_id;
-        self.next_match_id = id.wrapping_add(1).max(1);
-        id
-    }
-
     pub fn enter(&mut self, session: &Session) {
         self.sessions.insert(session.id(), session.clone());
         let entry = self.players.entry(session.key_id()).or_default();
-        entry.sessions.push(session.id());
+        entry.sessions += 1;
     }
 
     pub fn exit(&mut self, session: &Session) {
         if self.sessions.remove(&session.id()).is_some()
             && let Some(entry) = self.players.get_mut(&session.key_id())
         {
-            entry.sessions.retain(|&id| id != session.id());
+            entry.sessions -= 1;
         }
         self.forget_if_unused(session.key_id());
-    }
-
-    pub fn sessions_of(&self, player: KeyId) -> impl Iterator<Item = &Session> {
-        let entry = self.players.get(&player);
-        let ids = entry.map_or(&[][..], |entry| &entry.sessions);
-        ids.iter().filter_map(|id| self.sessions.get(id))
     }
 
     pub fn last_room(&self, player: KeyId) -> Option<RoomCode> {
@@ -162,7 +147,7 @@ impl Lobby {
 
     fn forget_if_unused(&mut self, player: KeyId) {
         let unused = |entry: &PlayerEntry| {
-            entry.sessions.is_empty() && entry.position.is_none() && entry.last_room.is_none()
+            entry.sessions == 0 && entry.position.is_none() && entry.last_room.is_none()
         };
         if self.players.get(&player).is_some_and(unused) {
             self.players.remove(&player);

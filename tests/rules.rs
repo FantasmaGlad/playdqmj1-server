@@ -100,6 +100,11 @@ fn tables_outside_the_rules_of_the_game_are_refused() {
         );
         assert_eq!(unknown_routine, Err(known));
     }
+    assert!(alter(9, 7, 1).is_ok());
+    let without_group = alter(9, 7, 2).map(|_| ());
+    let known =
+        "battle table AI_ActionTBL.bin: row 7 of battle catalog AI_ActionTBL is missing or unknown";
+    assert_eq!(without_group, Err(known.to_owned()));
     let without_rule = alter(damage, 233 * 8, 250).map(|_| ());
     let known = "battle table DamageTbl.bin: ";
     assert!(without_rule.is_err_and(|cause| cause.starts_with(known)));

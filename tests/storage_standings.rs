@@ -1,6 +1,6 @@
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::client::sign_login;
 use common::{Folder, SERVER_NAME, TestResult, test_config};
@@ -12,7 +12,9 @@ use playdqmj1_server::auth::LoginChallenge;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::INITIAL_RATING;
 use playdqmj1_server::storage::writer::WriterTiming;
-use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
+use playdqmj1_server::storage::{
+    LongestPlay, MatchOrigin, MatchRecord, PlayerUpsert, StorageHandle,
+};
 use playdqmj1_server::{ServerConfig, StorageLocation};
 
 fn timing(batch_ms: u64) -> WriterTiming {
@@ -20,6 +22,10 @@ fn timing(batch_ms: u64) -> WriterTiming {
         batch: Duration::from_millis(batch_ms),
         recovery: Duration::from_secs(1),
         retention: Duration::MAX,
+        longest_play: LongestPlay {
+            queue: Duration::from_mins(150),
+            room: Duration::from_mins(2_416),
+        },
     }
 }
 
@@ -119,7 +125,6 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands() ->
 
     {
         let storage = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
-        assert_eq!(storage.initial_next_match_id(), 1);
         for login in [&first, &second] {
             storage.try_upsert_player(login.clone())?;
         }
@@ -143,7 +148,9 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands() ->
     }
 
     let reopened = StorageHandle::spawn(&db, 4_096, timing(10), 256)?;
-    assert_eq!(reopened.initial_next_match_id(), 2);
+    let keys = reopened.seed_keys();
+    let (next, _) = keys.start_match(MatchOrigin::Queue, Instant::now())?;
+    assert!(next > 102);
     reopened.shutdown().await?;
 
     let conn = rusqlite::Connection::open(folder.database())?;

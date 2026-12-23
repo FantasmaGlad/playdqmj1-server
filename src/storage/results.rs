@@ -1,6 +1,5 @@
 use playdqmj1_core::proto::{KeyId, League};
-use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Savepoint, params};
+use rusqlite::{OptionalExtension, Savepoint, params};
 
 use crate::error::ServerError;
 use crate::pvp::{INITIAL_RATING, RatingOutcome, compute_elo_update};
@@ -10,21 +9,6 @@ use crate::storage::players::register_missing;
 pub(super) fn sql_integer(value: u64) -> Result<i64, ServerError> {
     i64::try_from(value)
         .map_err(|err| ServerError::Db(rusqlite::Error::ToSqlConversionFailure(Box::new(err))))
-}
-
-pub(super) fn next_match_id(conn: &Connection) -> Result<u64, ServerError> {
-    let max_id: i64 =
-        conn.query_row("SELECT COALESCE(MAX(match_id), 0) FROM matches", [], |r| {
-            r.get(0)
-        })?;
-    let max_id = u64::try_from(max_id).map_err(|err| {
-        ServerError::Db(rusqlite::Error::FromSqlConversionFailure(
-            0,
-            Type::Integer,
-            Box::new(err),
-        ))
-    })?;
-    Ok(max_id.saturating_add(1))
 }
 
 pub(super) fn stored_rating(
@@ -167,6 +151,8 @@ fn upsert_rating(sp: &Savepoint<'_>, u: &RatingUpdate) -> Result<(), ServerError
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::Connection;
+
     use super::*;
     use crate::storage::schema::configure_and_migrate;
 
@@ -192,15 +178,9 @@ mod tests {
         record_match(&sp, &MatchRecord::sample(7, 10))?;
         sp.commit()?;
         tx.commit()?;
-        assert_eq!(next_match_id(&conn)?, 8);
-        Ok(())
-    }
-
-    #[test]
-    fn negative_stored_match_identifier_stops_startup() -> Result<(), ServerError> {
-        let conn = database()?;
-        conn.execute_batch("INSERT INTO matches VALUES (-5, 1, x'01', x'02', 0, 0, 1, 0, 0, 1);")?;
-        assert!(next_match_id(&conn).is_err());
+        let stored: i64 =
+            conn.query_row("SELECT SUM(match_id) FROM matches", [], |row| row.get(0))?;
+        assert_eq!(stored, 7);
         Ok(())
     }
 }

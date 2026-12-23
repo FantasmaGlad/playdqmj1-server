@@ -1,11 +1,12 @@
 mod common;
 
 use common::client::{Client, private_match, ranked_match};
-use common::{FRAGILE, STURDY, TestResult, attack, start, team, wait_until};
+use common::{FRAGILE, Folder, STURDY, TestResult, attack, start, team, wait_until};
 use playdqmj1_core::proto::{
     ClientMessage, ErrorDetail, League, MatchEndReason, ProtocolErrorCode,
 };
 use playdqmj1_core::sim::BattleWinner;
+use playdqmj1_server::StorageLocation;
 
 #[tokio::test]
 async fn a_rematch_swaps_the_sides_and_keeps_teams_and_spectators() -> TestResult {
@@ -107,6 +108,27 @@ async fn a_player_who_lost_by_absence_can_return_for_the_rematch() -> TestResult
     assert_eq!(back.started().await?.your_side, 0);
     assert_eq!(host.started().await?.your_side, 1);
     server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_match_never_takes_the_number_of_a_match_of_the_former_service() -> TestResult {
+    let folder = Folder::new()?;
+    let mut numbers = Vec::new();
+    for is_ended in [false, true, true] {
+        let storage = StorageLocation::File(folder.database());
+        let server = start(|config| config.storage = storage).await?;
+        let addr = server.local_addr();
+        let (mut host, _guest, _, started) = private_match(addr, [13, 14], team(STURDY)?).await?;
+        let match_id = started.match_id;
+        if is_ended {
+            host.send(&ClientMessage::Forfeit { match_id }).await?;
+            host.ended().await?;
+        }
+        assert!(!numbers.contains(&match_id), "{match_id} in {numbers:?}");
+        numbers.push(match_id);
+        server.shutdown().await?;
+    }
     Ok(())
 }
 

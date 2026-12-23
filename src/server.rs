@@ -209,6 +209,7 @@ pub(crate) fn build_state(
 ) -> Result<(WsState, PendingResults), ServerError> {
     let server_name = config.public_name()?;
     let rules_digest = rules.digest();
+    let limits = hub_limits(config);
     let storage = StorageHandle::spawn(
         &config.storage,
         config.db_max_page_count,
@@ -216,10 +217,11 @@ pub(crate) fn build_state(
             batch: Duration::from_millis(config.db_batch_ms),
             recovery: Duration::from_millis(config.db_recovery_ms),
             retention: Duration::from_hours(24 * config.retention_days),
+            longest_play: limits.longest_play(),
         },
         config.db_queue_capacity,
     )?;
-    let (hub, results) = PvpHub::new(Arc::new(rules), storage.clone(), hub_limits(config));
+    let (hub, results) = PvpHub::new(Arc::new(rules), storage.clone(), limits);
     let limiter = ConnectionLimiter::new(
         config.max_connections,
         config.max_per_ip,

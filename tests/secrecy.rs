@@ -1,20 +1,23 @@
 mod common;
 
+use std::collections::BTreeMap;
+
 use axum::body::Bytes;
-use common::client::{Client, message, private_match};
+use common::client::{Client, message, private_match, ranked_match};
 use common::tables::HERB;
-use common::{STURDY, TestResult, member, order, start, submit, team};
+use common::{Folder, STURDY, TestResult, member, order, start, submit, team};
 use playdqmj1_core::proto::{
-    ClientMessage, MAX_SERVER_FRAME, MatchEndReason, MatchStarted, OpponentState, OpponentStatus,
-    RoomCode, ServerMessage, ShownEvent, Team, TurnResolved, encode_server_frame, verify_seed,
+    ClientMessage, MAX_SERVER_FRAME, MatchStarted, OpponentState, OpponentStatus, RoomCode,
+    ServerMessage, ShownEvent, Team, TurnResolved, encode_server_frame, verify_seed,
 };
 use playdqmj1_core::sim::{ActionKind, Inventory, ItemStack, item_slot};
+use playdqmj1_server::StorageLocation;
 
 const TURNS: u16 = 6;
 const FAST: u16 = 900;
 const SLOW: u16 = 1;
 
-fn masked(frame: &Bytes) -> TestResult<Vec<u8>> {
+fn masked(frame: &Bytes, match_id: u64) -> TestResult<Vec<u8>> {
     let shown = match message(frame)? {
         ServerMessage::MatchStarted(started) => ServerMessage::MatchStarted(MatchStarted {
             seed_commitment: [0; 32],
@@ -39,19 +42,35 @@ fn masked(frame: &Bytes) -> TestResult<Vec<u8>> {
     };
     let mut buffer = [0; MAX_SERVER_FRAME];
     let length = encode_server_frame(&shown, &mut buffer)?;
-    Ok(buffer[..length].to_vec())
+    let mut shown = buffer[..length].to_vec();
+    let number = match_id.to_le_bytes();
+    while let Some(at) = shown.windows(8).position(|bytes| bytes == number) {
+        shown[at..at + 8].fill(0);
+    }
+    Ok(shown)
 }
 
 async fn watch_until(
     client: &mut Client,
     screen: &mut Vec<Vec<u8>>,
+    match_id: u64,
     reached: impl Fn(&ServerMessage<'_>) -> bool,
 ) -> TestResult {
     loop {
         let frame = client.receive().await?;
-        screen.push(masked(&frame)?);
+        screen.push(masked(&frame, match_id)?);
         if reached(&message(&frame)?) {
             return Ok(());
+        }
+    }
+}
+
+async fn first_of_match(client: &mut Client, match_id: &mut u64) -> TestResult<Bytes> {
+    loop {
+        let frame = client.receive().await?;
+        if let ServerMessage::MatchStarted(started) = message(&frame)? {
+            *match_id = started.match_id;
+            return Ok(frame);
         }
     }
 }
@@ -84,25 +103,33 @@ async fn screens_against(opponent: Team) -> TestResult<[Vec<Vec<u8>>; 3]> {
     witness.room_created().await?;
     other.join_room(code, Some(opponent)).await?;
     let mut screens = [Vec::new(), Vec::new(), Vec::new()];
+    let mut match_id = 0;
+    for (client, screen) in [&mut viewer, &mut witness, &mut other]
+        .into_iter()
+        .zip(&mut screens)
+    {
+        let frame = first_of_match(client, &mut match_id).await?;
+        screen.push(masked(&frame, match_id)?);
+    }
     for turn in 0..TURNS {
         if turn == TURNS / 2 {
             drop(viewer);
             other.opponent().await?;
             viewer = Client::connect(addr, 1).await?;
-            viewer.send(&ClientMessage::Resume { match_id: 1 }).await?;
+            viewer.send(&ClientMessage::Resume { match_id }).await?;
             other.opponent().await?;
         }
-        give(&mut viewer, 1, turn, 0).await?;
+        give(&mut viewer, match_id, turn, 0).await?;
         let accepted =
             |message: &ServerMessage<'_>| matches!(message, ServerMessage::OrdersAccepted { .. });
-        watch_until(&mut viewer, &mut screens[0], accepted).await?;
-        give(&mut other, 1, turn, 1).await?;
+        watch_until(&mut viewer, &mut screens[0], match_id, accepted).await?;
+        give(&mut other, match_id, turn, 1).await?;
         for (client, screen) in [&mut viewer, &mut witness, &mut other]
             .into_iter()
             .zip(&mut screens)
         {
             let played = |message: &ServerMessage<'_>| matches!(message, ServerMessage::TurnResolved(resolved) if resolved.turn == turn);
-            watch_until(client, screen, played).await?;
+            watch_until(client, screen, match_id, played).await?;
         }
     }
     server.shutdown().await?;
@@ -134,42 +161,68 @@ async fn a_connection_receives_the_same_bytes_whatever_its_opponent_hides() -> T
 }
 
 #[tokio::test]
-async fn a_stop_delivers_the_seeds_before_the_connections_close() -> TestResult {
-    let server = start(|_| {}).await?;
+async fn no_connection_receives_a_seed() -> TestResult {
+    let folder = Folder::new()?;
+    let storage = StorageLocation::File(folder.database());
+    let server = start(|config| config.storage = storage).await?;
     let addr = server.local_addr();
     let (mut host, mut guest, code, first) = private_match(addr, [4, 5], team(STURDY)?).await?;
     let mut witness = Client::connect(addr, 6).await?;
     witness.join_room(code, None).await?;
-    witness.started().await?;
     let match_id = first.match_id;
     guest.send(&ClientMessage::Forfeit { match_id }).await?;
-    for client in [&mut host, &mut guest, &mut witness] {
-        assert_eq!(client.ended().await?.reason, MatchEndReason::Forfeit);
+    for client in [&mut guest, &mut host] {
+        client.send(&ClientMessage::Rematch { match_id }).await?;
     }
-    guest.send(&ClientMessage::Rematch { match_id }).await?;
-    assert_eq!(host.rematch_offered().await?, match_id);
-    host.send(&ClientMessage::Rematch { match_id }).await?;
-    let second = host.started().await?;
+    let mut screens = [Vec::new(), Vec::new(), Vec::new()];
+    let started = |message: &ServerMessage<'_>| matches!(message, ServerMessage::MatchStarted(started) if started.match_id != match_id);
+    let mut members = [host, guest, witness];
+    for (client, screen) in members.iter_mut().zip(&mut screens) {
+        read_until(client, screen, started).await?;
+    }
+    let teams = [team(STURDY)?; 2];
+    let (first, second, ranked) = ranked_match(addr, [7, 8], teams).await?;
     server.shutdown().await?;
-    let mut published = Vec::new();
-    for client in [&mut host, &mut guest, &mut witness] {
-        let mut seeds = Vec::new();
+    let mut frames: Vec<Bytes> = screens.concat();
+    for mut client in members.into_iter().chain([first, second]) {
         while let Ok(frame) = client.receive().await {
-            if let ServerMessage::SeedPublished { match_id, seed } = message(&frame)? {
-                seeds.push((match_id, seed));
-            } else {
-                assert_eq!(seeds, []);
-            }
+            frames.push(frame);
         }
-        published.push(seeds);
     }
-    assert_eq!(published[1], published[0]);
-    assert_eq!(published[2], published[0]);
-    let [(former, seed), (last, other)] = published[0][..] else {
-        return Err("two seeds".into());
-    };
-    assert_eq!((former, last), (first.match_id, second.match_id));
-    verify_seed(former, &seed, &first.seed_commitment)?;
-    verify_seed(last, &other, &second.seed_commitment)?;
+    let mut started = BTreeMap::new();
+    for frame in &frames {
+        if let ServerMessage::MatchStarted(shown) = message(frame)? {
+            started.insert(shown.match_id, shown.seed_commitment);
+        }
+    }
+    started.insert(ranked.match_id, ranked.seed_commitment);
+    assert_eq!(started.len(), 3);
+    let matches: Vec<_> = started.keys().copied().collect();
+    for (seed, (match_id, commitment)) in
+        folder.published_seeds(&matches).await?.iter().zip(&started)
+    {
+        verify_seed(*match_id, seed, commitment)?;
+        for part in seed.as_chunks::<8>().0 {
+            let told = |frame: &Bytes| frame.windows(8).any(|bytes| bytes == part);
+            assert!(!frames.iter().any(told), "{match_id}");
+        }
+    }
+    let ends = frames.iter().map(|frame| message(frame));
+    let ends = ends.filter(|told| matches!(told, Ok(ServerMessage::MatchEnded(_))));
+    assert_eq!(ends.count(), 8);
     Ok(())
+}
+
+async fn read_until(
+    client: &mut Client,
+    screen: &mut Vec<Bytes>,
+    reached: impl Fn(&ServerMessage<'_>) -> bool,
+) -> TestResult {
+    loop {
+        let frame = client.receive().await?;
+        screen.push(frame.clone());
+        if reached(&message(&frame)?) {
+            return Ok(());
+        }
+    }
 }
