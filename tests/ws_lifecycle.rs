@@ -6,7 +6,7 @@ use common::client::{
     Anonymous, Client, close_frame, message, next_frame, send_message, sign_login,
 };
 use common::{PATIENCE, TestResult, metric, start, wait_until};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use playdqmj1_core::proto::{
     ClientMessage, ErrorDetail, MAX_CLIENT_FRAME, PROTO_VERSION, ProtocolErrorCode, ServerMessage,
 };
@@ -268,11 +268,15 @@ fn slow_key() -> playdqmj1_core::proto::KeyId {
 }
 
 #[tokio::test]
-async fn an_idle_player_stays_connected() -> TestResult {
-    let server = start(|_| {}).await?;
+async fn a_player_who_answers_the_pings_stays_connected() -> TestResult {
+    let server = start(|config| {
+        config.ping_interval_secs = 1;
+        config.idle_timeout_secs = 2;
+    })
+    .await?;
     let mut player = Client::connect(server.local_addr(), 82).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    player.stays_silent().await?;
+    let quiet = timeout(Duration::from_secs(3), player.receive()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
     assert_eq!(server.hub().session_count(), 1);
     server.shutdown().await?;
     Ok(())
@@ -283,12 +287,35 @@ async fn a_frame_over_the_limit_is_refused_by_its_header() -> TestResult {
     const FINAL_BINARY: u8 = 0x82;
     const MASKED_WITH_A_64_BIT_LENGTH: u8 = 0xFF;
     let server = start(|_| {}).await?;
-    let mut player = Client::connect(server.local_addr(), 83).await?;
+    let mut player = Client::connect(server.local_addr(), 84).await?;
     let mut header = vec![FINAL_BINARY, MASKED_WITH_A_64_BIT_LENGTH];
     header.extend((MAX_CLIENT_FRAME as u64 + 1).to_be_bytes());
     header.extend([0; 4]);
     player.ws.get_mut().write_all(&header).await?;
     wait_until(|| server.hub().session_count() == 0).await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dead_connection_is_pinged_then_evicted() -> TestResult {
+    let server = start(|config| {
+        config.ping_interval_secs = 1;
+        config.idle_timeout_secs = 2;
+    })
+    .await?;
+    let mut frozen = Client::connect(server.local_addr(), 83).await?;
+    wait_until(|| server.hub().session_count() == 0).await?;
+    let received = timeout(PATIENCE, frozen.ws.next()).await?;
+    let pinged = received.ok_or("ping")??;
+    assert!(matches!(pinged, Message::Ping(_)), "{pinged:?}");
+    let closed = frozen.closed().await?.ok_or("close frame")?;
+    assert_eq!(
+        (closed.code, closed.reason.as_str()),
+        (CloseCode::Policy, "idle connection")
+    );
+    let evicted = "playdqmj1_websocket_evictions_total{cause=\"idle\"}";
+    assert_eq!(metric(server.admin_addr(), evicted).await?, 1);
     server.shutdown().await?;
     Ok(())
 }

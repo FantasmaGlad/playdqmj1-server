@@ -1,7 +1,8 @@
 use std::error::Error;
 use std::io;
+use std::pin::pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
@@ -11,9 +12,10 @@ use playdqmj1_core::proto::{
     decode_client_frame,
 };
 use tokio::sync::{mpsc, watch};
-use tokio::time::timeout;
+use tokio::time::{sleep_until, timeout};
 
 use crate::net::handshake::{Opened, log_in};
+use crate::net::heartbeat::{Beat, Heartbeat};
 use crate::net::limits::{FrameRateLimiter, IpLease};
 use crate::net::ws::WsState;
 use crate::pvp::{Eviction, Moment, Session};
@@ -47,6 +49,7 @@ impl Ending {
                 (SERVER_ERROR, "server error")
             }
             Self::Evicted(Eviction::FrameRate) => (POLICY, "too many frames"),
+            Self::Evicted(Eviction::Idle) => (POLICY, "idle connection"),
             Self::Evicted(Eviction::Replaced) => (POLICY, "session replaced"),
             Self::Evicted(Eviction::QueueFull | Eviction::Stalled) => (POLICY, "slow reader"),
         };
@@ -123,14 +126,16 @@ async fn exchange(
 ) -> Ending {
     let session = opened.session.clone();
     let mut ratings_unknown = true;
+    let mut heartbeat = Heartbeat::new(state.rhythm, Moment::now().instant);
+    let mut alarm = pin!(sleep_until(heartbeat.next().into()));
     loop {
         tokio::select! {
             biased;
             cause = session.evicted() => return Ending::Evicted(cause),
             _ = stopped.changed() => return Ending::Stopping,
             Some(frame) = opened.frames.recv() => {
-                if let Err(err) = socket.send(Message::Binary(frame)).await {
-                    return lost(&err);
+                if let Err(ending) = send(socket, Message::Binary(frame)).await {
+                    return ending;
                 }
             }
             stored = &mut opened.ratings, if ratings_unknown => {
@@ -143,12 +148,32 @@ async fn exchange(
                 let Some(Ok(message)) = received else {
                     return Ending::PeerGone;
                 };
-                if let Err(ending) = receive(state, &session, message, limiter) {
+                let now = Moment::now();
+                heartbeat.frame_received(now.instant);
+                if let Err(ending) = receive(state, &session, message, limiter, now) {
                     return ending;
                 }
             }
+            () = &mut alarm => {
+                if let Err(ending) = beat(socket, &mut heartbeat).await {
+                    return ending;
+                }
+                alarm.as_mut().reset(heartbeat.next().into());
+            }
         }
     }
+}
+
+async fn beat(socket: &mut WebSocket, heartbeat: &mut Heartbeat) -> Result<(), Ending> {
+    match heartbeat.beat(Moment::now().instant) {
+        Beat::Dead => Err(Ending::Evicted(Eviction::Idle)),
+        Beat::Wait => Ok(()),
+        Beat::Ping => send(socket, Message::Ping(Bytes::new())).await,
+    }
+}
+
+async fn send(socket: &mut WebSocket, message: Message) -> Result<(), Ending> {
+    socket.send(message).await.map_err(|err| lost(&err))
 }
 
 fn receive(
@@ -156,8 +181,9 @@ fn receive(
     session: &Session,
     message: Message,
     limiter: &mut FrameRateLimiter,
+    now: Moment,
 ) -> Result<(), Ending> {
-    if !limiter.allow(Instant::now()) {
+    if !limiter.allow(now.instant) {
         session.send(&ServerMessage::Error(ProtocolErrorFrame {
             code: ProtocolErrorCode::RateLimited,
             detail: ErrorDetail::Other(3),
@@ -173,7 +199,7 @@ fn receive(
         Message::Text(_) => return Err(Ending::Unreadable),
     };
     match decode_client_frame(&frame) {
-        Ok(Incoming::Message(message)) => state.hub.handle(session, &message, Moment::now()),
+        Ok(Incoming::Message(message)) => state.hub.handle(session, &message, now),
         Ok(Incoming::Ignorable { .. }) => {}
         Err(err) => {
             session.send(&unreadable(err, &frame));

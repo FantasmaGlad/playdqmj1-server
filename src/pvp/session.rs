@@ -16,15 +16,17 @@ pub enum Eviction {
     QueueFull,
     Stalled,
     FrameRate,
+    Idle,
     Replaced,
     Unsendable,
 }
 
 impl Eviction {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::QueueFull,
         Self::Stalled,
         Self::FrameRate,
+        Self::Idle,
         Self::Replaced,
         Self::Unsendable,
     ];
@@ -34,6 +36,7 @@ impl Eviction {
             Self::QueueFull => "queue_full",
             Self::Stalled => "stalled",
             Self::FrameRate => "frame_rate",
+            Self::Idle => "idle",
             Self::Replaced => "replaced",
             Self::Unsendable => "unsendable",
         }

@@ -15,6 +15,7 @@ use tokio::time::timeout;
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
+use crate::net::heartbeat::Rhythm;
 use crate::net::limits::ConnectionLimiter;
 use crate::net::ws::{WsState, ws_upgrade};
 use crate::pvp::{HubLimits, Moment, PendingResults, PvpHub};
@@ -214,6 +215,10 @@ pub(crate) fn build_state(
         limiter,
         pow_difficulty: config.pow_difficulty,
         auth_timeout: Duration::from_secs(config.auth_timeout_secs),
+        rhythm: Rhythm {
+            ping_interval: Duration::from_secs(config.ping_interval_secs),
+            idle_timeout: Duration::from_secs(config.idle_timeout_secs),
+        },
         max_frames_per_sec: config.max_frames_per_sec,
         frame_burst: config.frame_burst,
         shutdown_rx,

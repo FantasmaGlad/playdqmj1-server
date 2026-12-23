@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use playdqmj1_core::proto::{MAX_CLIENT_FRAME, MAX_SERVER_FRAME, RULES_DIGEST_LEN, ServerName};
 use tokio::sync::watch;
 
+use crate::net::heartbeat::Rhythm;
 use crate::net::limits::ConnectionLimiter;
 use crate::net::peer::client_ip;
 use crate::net::session::serve;
@@ -29,6 +30,7 @@ pub struct WsState {
     pub limiter: ConnectionLimiter,
     pub pow_difficulty: u8,
     pub auth_timeout: Duration,
+    pub rhythm: Rhythm,
     pub max_frames_per_sec: u32,
     pub frame_burst: u32,
     pub shutdown_rx: watch::Receiver<bool>,

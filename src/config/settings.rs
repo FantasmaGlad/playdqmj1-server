@@ -221,6 +221,8 @@ static SETTINGS: &[Setting] = &[
 
 static FIXED: &[Number] = &[
     number!(max_spectators_per_room, 0, PROCESS_DESCRIPTORS),
+    number!(ping_interval_secs, 1, 300),
+    number!(idle_timeout_secs, 2, 600),
     number!(max_frames_per_sec, 1, MAX_FRAMES),
     number!(frame_burst, 1, MAX_FRAMES),
     number!(db_max_page_count, MIN_PAGES, SQLITE_MAX_PAGES),

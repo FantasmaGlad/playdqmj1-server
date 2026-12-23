@@ -26,6 +26,8 @@ pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 45;
 pub const DEFAULT_RESUME_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_ROOM_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_SEND_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_PING_INTERVAL_SECS: u64 = 20;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 45;
 pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_MAX_FRAMES_PER_SEC: u32 = 30;
@@ -65,6 +67,8 @@ pub struct ServerConfig {
     pub resume_timeout_secs: u64,
     pub room_timeout_secs: u64,
     pub send_timeout_secs: u64,
+    pub ping_interval_secs: u64,
+    pub idle_timeout_secs: u64,
     pub header_timeout_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub max_frames_per_sec: u32,
@@ -101,6 +105,8 @@ impl Default for ServerConfig {
             resume_timeout_secs: DEFAULT_RESUME_TIMEOUT_SECS,
             room_timeout_secs: DEFAULT_ROOM_TIMEOUT_SECS,
             send_timeout_secs: DEFAULT_SEND_TIMEOUT_SECS,
+            ping_interval_secs: DEFAULT_PING_INTERVAL_SECS,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             header_timeout_secs: DEFAULT_HEADER_TIMEOUT_SECS,
             shutdown_timeout_secs: DEFAULT_SHUTDOWN_TIMEOUT_SECS,
             max_frames_per_sec: DEFAULT_MAX_FRAMES_PER_SEC,
@@ -130,6 +136,11 @@ impl ServerConfig {
         if usize::try_from(self.max_tcp_connections).is_ok_and(|tcp| tcp < self.max_connections) {
             return Err(ServerError::Config(
                 "max_tcp_connections must cover max_connections".to_string(),
+            ));
+        }
+        if self.idle_timeout_secs <= self.ping_interval_secs {
+            return Err(ServerError::Config(
+                "idle_timeout_secs must exceed ping_interval_secs".to_string(),
             ));
         }
         Ok(())
@@ -305,6 +316,16 @@ mod tests {
         }
         assert!(configured(&["--unknown", "1"]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn an_idle_connection_is_pinged_before_it_is_closed() {
+        let config = |ping_interval_secs| ServerConfig {
+            ping_interval_secs,
+            ..named()
+        };
+        assert!(config(DEFAULT_IDLE_TIMEOUT_SECS - 1).validate().is_ok());
+        assert!(config(DEFAULT_IDLE_TIMEOUT_SECS).validate().is_err());
     }
 
     #[test]
