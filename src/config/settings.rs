@@ -211,6 +211,13 @@ static SETTINGS: &[Setting] = &[
         kind: Kind::Number(number!(header_timeout_secs, 1, 60)),
     },
     Setting {
+        flag: "--drain-timeout",
+        variable: "PLAYDQMJ1_DRAIN_TIMEOUT_SECS",
+        value: "<secs>",
+        role: "Delay for running matches to end on shutdown, before they are cancelled",
+        kind: Kind::Number(number!(drain_timeout_secs, 0, 3_600)),
+    },
+    Setting {
         flag: "--shutdown-timeout",
         variable: "PLAYDQMJ1_SHUTDOWN_TIMEOUT_SECS",
         value: "<secs>",

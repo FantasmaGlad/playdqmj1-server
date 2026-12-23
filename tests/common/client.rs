@@ -7,8 +7,8 @@ use playdqmj1_core::proto::{
     AuthAccepted, AuthClaims, Board, ClientAuth, ClientMessage, Incoming, KeyId, League,
     MAX_CLIENT_FRAME, MatchEnded, MatchStarted, Nickname, OPTIONAL_KIND, OpponentState,
     ProtocolErrorFrame, QueueJoin, RoomCode, RoomCreate, RoomJoin, ServerHello, ServerMessage,
-    ServerName, SignatureAlgorithm, TURN_DIGEST_LEN, Team, Version, build_auth_transcript,
-    decode_server_frame, encode_client_frame, solve_pow,
+    ServerName, SignatureAlgorithm, TURN_DIGEST_LEN, Team, TurnResolved, Version,
+    build_auth_transcript, decode_server_frame, encode_client_frame, solve_pow,
 };
 use playdqmj1_core::sim::LogEvent;
 use tokio::net::TcpStream;
@@ -36,6 +36,19 @@ pub struct Turn {
     pub next_deadline_ms: Option<u64>,
     pub board: Board,
     pub events: Vec<LogEvent>,
+}
+
+impl From<&TurnResolved<'_>> for Turn {
+    fn from(resolved: &TurnResolved<'_>) -> Self {
+        Self {
+            match_id: resolved.match_id,
+            number: resolved.turn,
+            digest: resolved.turn_digest,
+            next_deadline_ms: resolved.next_deadline_ms.map(std::num::NonZeroU64::get),
+            board: resolved.board,
+            events: resolved.events.iter().collect(),
+        }
+    }
 }
 
 pub struct Anonymous {
@@ -172,14 +185,24 @@ impl Client {
 
     pub async fn turn(&mut self) -> TestResult<Turn> {
         self.expect("TurnResolved", |message| match message {
-            ServerMessage::TurnResolved(resolved) => Some(Turn {
-                match_id: resolved.match_id,
-                number: resolved.turn,
-                digest: resolved.turn_digest,
-                next_deadline_ms: resolved.next_deadline_ms.map(std::num::NonZeroU64::get),
-                board: resolved.board,
-                events: resolved.events.iter().collect(),
-            }),
+            ServerMessage::TurnResolved(resolved) => Some(Turn::from(resolved)),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn turn_or_end(&mut self) -> TestResult<Result<Turn, MatchEnded>> {
+        self.expect("TurnResolved or MatchEnded", |message| match message {
+            ServerMessage::TurnResolved(resolved) => Some(Ok(Turn::from(resolved))),
+            ServerMessage::MatchEnded(ended) => Some(Err(*ended)),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn notice(&mut self) -> TestResult<u64> {
+        self.expect("Notice", |message| match message {
+            ServerMessage::Notice(notice) => Some(notice.at_ms),
             _ => None,
         })
         .await

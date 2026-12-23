@@ -1,5 +1,6 @@
 use playdqmj1_core::proto::{
-    MAX_ROOM_PLAYERS, RoomCode, RoomCreate, RoomCreated, RoomJoin, RoomStatus, ServerMessage,
+    League, MAX_ROOM_PLAYERS, RoomCode, RoomCreate, RoomCreated, RoomJoin, RoomStatus,
+    ServerMessage,
 };
 
 use super::lobby::{Lobby, Position, Room, Stage};
@@ -40,6 +41,12 @@ impl Room {
 }
 
 impl Lobby {
+    fn league_of(&self, code: RoomCode) -> Result<League, Refusal> {
+        self.ensure_open()?;
+        let room = self.room(code).ok_or(Refusal::RoomNotFound)?;
+        Ok(room.league)
+    }
+
     pub(super) fn announce_room(&self, code: RoomCode) {
         if let Some(room) = self.room(code) {
             room.announce();
@@ -95,8 +102,7 @@ impl PvpHub {
         let Some(team) = &join.team else {
             return self.watch(session, code);
         };
-        let league = self.lobby()?.room(code).map(|room| room.league);
-        let league = league.ok_or(Refusal::RoomNotFound)?;
+        let league = self.lobby()?.league_of(code)?;
         let guest = Contender {
             session: session.clone(),
             roster: self.rules.admit(league, team)?,
@@ -220,6 +226,7 @@ impl PvpHub {
         }
         let members = room.spectators.iter().chain(player);
         let others = members.filter(|member| Some(member.id()) != leaver);
-        broadcast(others, || encode(&Refusal::RoomClosed.answer(0)));
+        let cause = lobby.ensure_open().err().unwrap_or(Refusal::RoomClosed);
+        broadcast(others, || encode(&cause.answer(0)));
     }
 }

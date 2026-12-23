@@ -22,7 +22,7 @@ impl PvpHub {
         };
         let spectators = std::mem::take(&mut ended.spectators);
         lobby.change_stage(code, Stage::Over(Box::new(rematch)), spectators);
-        if lobby.kept_rooms() > self.limits.max_rooms {
+        if lobby.ensure_open().is_err() || lobby.kept_rooms() > self.limits.max_rooms {
             return Self::close_room(lobby, code, None);
         }
         let until = now.after(self.limits.rematch_timeout).instant;

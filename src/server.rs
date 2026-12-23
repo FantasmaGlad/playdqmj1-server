@@ -41,7 +41,13 @@ pub struct ServerInstance {
     results_task: JoinHandle<()>,
     task: JoinHandle<()>,
     sockets: Arc<TcpSlots>,
-    shutdown_timeout: Duration,
+    limits: StopLimits,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StopLimits {
+    pub drain: Duration,
+    pub results: Duration,
 }
 
 impl ServerInstance {
@@ -100,7 +106,7 @@ impl ServerInstance {
             results_task,
             task,
             sockets,
-            shutdown_timeout: timing.shutdown,
+            limits: stop_limits(config),
         })
     }
 
@@ -128,16 +134,8 @@ impl ServerInstance {
         self.sockets.open()
     }
 
-    async fn end_matches(&self) {
-        self.hub.cancel_matches(Moment::now());
-        let ended = timeout(self.shutdown_timeout, self.hub.matches_over()).await;
-        if ended.is_err() {
-            tracing::error!("ranked results still unwritten when stopping");
-        }
-    }
-
     pub async fn shutdown(self) -> Result<(), ServerError> {
-        self.end_matches().await;
+        end_matches(&self.hub, self.limits).await;
         let _ = self.shutdown_tx.send(true);
         let ended = tokio::join!(
             self.deadlines_task,
@@ -151,6 +149,25 @@ impl ServerInstance {
             task.map_err(std::io::Error::other)?;
         }
         result
+    }
+}
+
+pub(crate) async fn end_matches(hub: &PvpHub, limits: StopLimits) {
+    hub.drain(Moment::now().after(limits.drain));
+    if timeout(limits.drain, hub.matches_over()).await.is_err() {
+        let matches = hub.active_match_count();
+        tracing::info!(matches, "drain ended with open matches");
+    }
+    hub.cancel_matches(Moment::now());
+    if timeout(limits.results, hub.matches_over()).await.is_err() {
+        tracing::error!("ranked results still unwritten when stopping");
+    }
+}
+
+const fn stop_limits(config: &ServerConfig) -> StopLimits {
+    StopLimits {
+        drain: Duration::from_secs(config.drain_timeout_secs),
+        results: Duration::from_secs(config.shutdown_timeout_secs),
     }
 }
 

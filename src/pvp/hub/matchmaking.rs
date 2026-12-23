@@ -59,7 +59,7 @@ impl PvpHub {
             return Ok(());
         };
         lobby.leave_position(session.key_id(), Position::Queue(league));
-        let waiting = lobby.queues[league_index(league)].take();
+        let waiting = lobby.take_waiting(league);
         if let Some(other) = waiting.filter(|waiting| waiting.session.id() != session.id()) {
             other.session.send(&ServerMessage::QueueStatus(QueueStatus {
                 league,

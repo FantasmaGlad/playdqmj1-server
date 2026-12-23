@@ -30,6 +30,7 @@ pub const DEFAULT_SEND_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_PING_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 45;
 pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_MAX_FRAMES_PER_SEC: u32 = 30;
 pub const DEFAULT_FRAME_BURST: u32 = 60;
@@ -72,6 +73,7 @@ pub struct ServerConfig {
     pub ping_interval_secs: u64,
     pub idle_timeout_secs: u64,
     pub header_timeout_secs: u64,
+    pub drain_timeout_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub max_frames_per_sec: u32,
     pub frame_burst: u32,
@@ -111,6 +113,7 @@ impl Default for ServerConfig {
             ping_interval_secs: DEFAULT_PING_INTERVAL_SECS,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             header_timeout_secs: DEFAULT_HEADER_TIMEOUT_SECS,
+            drain_timeout_secs: DEFAULT_DRAIN_TIMEOUT_SECS,
             shutdown_timeout_secs: DEFAULT_SHUTDOWN_TIMEOUT_SECS,
             max_frames_per_sec: DEFAULT_MAX_FRAMES_PER_SEC,
             frame_burst: DEFAULT_FRAME_BURST,

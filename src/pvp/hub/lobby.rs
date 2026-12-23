@@ -67,7 +67,7 @@ pub(super) struct Lobby {
     kept_rooms: BTreeMap<u64, RoomCode>,
     pub matches: BTreeMap<u64, SharedMatch>,
     pub deadlines: Deadlines,
-    pub stopping: bool,
+    pub stop_at_ms: Option<u64>,
 }
 
 impl Lobby {
@@ -84,7 +84,7 @@ impl Lobby {
             kept_rooms: BTreeMap::new(),
             matches: BTreeMap::new(),
             deadlines: Deadlines::new(sooner_deadline),
-            stopping: false,
+            stop_at_ms: None,
         }
     }
 
@@ -139,10 +139,10 @@ impl Lobby {
     }
 
     pub fn ensure_open(&self) -> Result<(), Refusal> {
-        if self.stopping {
-            return Err(Refusal::Draining);
+        match self.stop_at_ms {
+            Some(_) => Err(Refusal::Draining),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn ensure_free(&self, session: &Session) -> Result<(), Refusal> {
@@ -172,6 +172,10 @@ impl Lobby {
         }
     }
 
+    pub const fn take_waiting(&mut self, league: League) -> Option<Contender> {
+        self.queues[league_index(league)].take()
+    }
+
     pub fn leave_queue_held_by(&mut self, session: &Session, league: League) {
         let queue = &mut self.queues[league_index(league)];
         if queue
@@ -193,6 +197,14 @@ impl Lobby {
 
     pub fn kept_room(&self, match_id: u64) -> Option<RoomCode> {
         self.kept_rooms.get(&match_id).copied()
+    }
+
+    pub fn idle_rooms(&self) -> Vec<RoomCode> {
+        let idle = |room: &Room| !matches!(room.stage, Stage::Playing(_));
+        let rooms = self.rooms.iter();
+        rooms
+            .filter_map(|(code, room)| idle(room).then_some(*code))
+            .collect()
     }
 
     pub fn room(&self, code: RoomCode) -> Option<&Room> {

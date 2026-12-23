@@ -91,6 +91,7 @@ pub fn test_config() -> ServerConfig {
         storage: StorageLocation::InMemory,
         pow_difficulty: 4,
         db_batch_ms: 10,
+        drain_timeout_secs: 0,
         ..ServerConfig::default()
     }
 }

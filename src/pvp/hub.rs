@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use playdqmj1_core::proto::{AuthAccepted, ClientMessage, ServerMessage};
+use playdqmj1_core::proto::{AuthAccepted, ClientMessage, League, ServerMessage};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::auth::Player;
@@ -16,19 +16,21 @@ use crate::rules::LoadedRules;
 use crate::storage::StorageHandle;
 
 mod deadlines;
+mod drain;
 mod lobby;
 mod matchmaking;
 mod play;
 mod rematch;
 mod rooms;
 mod settlement;
-mod stop;
 #[cfg(test)]
 mod tests;
 
 use deadlines::Subject;
 use lobby::{Lobby, Position};
 pub use settlement::PendingResults;
+
+const LEAGUES: [League; 2] = [League::Vanilla, League::Untested];
 
 #[derive(Debug, Clone, Copy)]
 pub struct HubLimits {
@@ -127,6 +129,7 @@ impl PvpHub {
             turn_duration_ms: millis(self.limits.turn_timeout),
             resume_window_ms: millis(self.limits.resume_timeout),
         }));
+        lobby.tell_stop([&session]);
         lobby.enter(&session);
         Ok((session, frames))
     }

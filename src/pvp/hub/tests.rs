@@ -470,3 +470,54 @@ fn rooms_kept_for_a_rematch_are_limited_and_expire() -> TestResult {
     drop(lobby);
     Ok(())
 }
+
+#[test]
+fn a_stop_refuses_every_entry_and_leaves_the_matches_to_their_players() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut host, mut guest, code, started) = bench.private_match(now)?;
+    let match_id = started.match_id;
+    let (mut visitor, mut waiting) = (bench.enter(3)?, bench.enter(4)?);
+    let team = team()?;
+    let create = ClientMessage::RoomCreate(RoomCreate {
+        league: League::Untested,
+        allow_spectators: true,
+        team,
+    });
+    bench.hub.handle(&waiting.session, &create, now);
+    let closed = waiting.room_created()?;
+    bench.hub.drain(now.after(TURN));
+    assert!(bench.hub.is_draining());
+    let join = |code, team| ClientMessage::RoomJoin(RoomJoin { code, team });
+    let entries = [
+        ClientMessage::QueueJoin(QueueJoin {
+            league: League::Untested,
+            team,
+        }),
+        create,
+        join(code, None),
+        join(code, Some(team)),
+        join(closed, None),
+        join(closed, Some(team)),
+        ClientMessage::Rematch { match_id },
+    ];
+    let refused = Some((ProtocolErrorCode::Draining, ErrorDetail::Other(0)));
+    for entry in &entries {
+        bench.hub.handle(&visitor.session, entry, now);
+        assert_eq!(visitor.refusal(), refused, "{entry:?}");
+    }
+    bench.strike(&host, match_id, 0, 0, now)?;
+    bench.strike(&guest, match_id, 0, 1, now)?;
+    assert_eq!(bench.turn_of(match_id), 1);
+    bench.hub.cancel_matches(now);
+    for player in [&mut host, &mut guest] {
+        let end = player.ended().ok_or("end")?;
+        assert_eq!((end.winner, end.turns), (None, 1));
+        assert_eq!(end.reason, MatchEndReason::Cancelled);
+    }
+    let rematch = ClientMessage::Rematch { match_id };
+    bench.hub.handle(&host.session, &rematch, now);
+    assert_eq!(host.refusal(), refused);
+    assert_eq!(bench.hub.lobby()?.kept_rooms(), 0);
+    Ok(())
+}

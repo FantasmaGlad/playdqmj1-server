@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 impl Api {
     pub(super) fn ready(&self) -> bool {
-        !self.storage.is_stale() && !self.boards.failed() && self.storage.tx.capacity() > 0
+        !self.storage.is_stale()
+            && !self.boards.failed()
+            && self.storage.tx.capacity() > 0
+            && !self.hub.is_draining()
     }
 
     pub(crate) fn internal(self: &Arc<Self>) -> Router {
