@@ -30,10 +30,7 @@ impl Api {
             "playdqmj1_websocket_connections",
             self.limiter.active_connections(),
         )?;
-        page.gauge(
-            "playdqmj1_authenticated_sessions",
-            self.hub.active_location_count(),
-        )?;
+        page.gauge("playdqmj1_authenticated_sessions", self.hub.session_count())?;
         page.gauge("playdqmj1_players_online", self.limiter.active_players())?;
         page.gauge("playdqmj1_active_matches", self.hub.active_match_count())?;
         page.gauge("playdqmj1_storage_queue_depth", self.storage.queue_depth())?;
@@ -41,7 +38,8 @@ impl Api {
         page.counter("playdqmj1_api_requests", self.requests.value())?;
         page.counter("playdqmj1_api_limited", self.limited.value())?;
         page.counter("playdqmj1_api_failures", self.failures.value())?;
-        page.counter("playdqmj1_websocket_evictions", self.registry.evictions())?;
+        let pvp = self.hub.metrics();
+        page.causes("playdqmj1_websocket_evictions", &pvp.evictions())?;
         page.causes("playdqmj1_rejections", &self.rejections())?;
         self.durations(&mut page)?;
         Ok(page.finish())
@@ -108,6 +106,8 @@ async fn metrics(State(api): State<Arc<Api>>) -> Response {
 mod tests {
     use std::time::Duration;
 
+    use playdqmj1_core::proto::ServerName;
+
     use super::*;
     use crate::config::{ServerConfig, StorageLocation};
     use crate::rules::LoadedRules;
@@ -117,12 +117,14 @@ mod tests {
     async fn readiness_needs_room_in_the_queue_and_a_built_leaderboard()
     -> Result<(), Box<dyn std::error::Error>> {
         let config = ServerConfig {
+            server_name: Some(ServerName::parse("play.example.test")?),
             storage: StorageLocation::InMemory,
             db_queue_capacity: 4,
             ..ServerConfig::default()
         };
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let state = build_state(&config, LoadedRules::synthetic()?, stopped)?;
+        let rules = LoadedRules::from_files(crate::tables::synthetic())?;
+        let (state, _results) = build_state(&config, rules, stopped)?;
         let api = Api::new(&state, Arc::new(TcpSlots::new(1, Duration::from_secs(1))))?;
         assert!(api.ready());
         let permits = state.storage.tx.try_reserve_many(4)?;

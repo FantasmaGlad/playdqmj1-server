@@ -1,4 +1,4 @@
-use playdqmj1_core::proto::KeyId;
+use playdqmj1_core::proto::{KeyId, League};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Savepoint, params};
 
@@ -27,6 +27,17 @@ pub(super) fn next_match_id(conn: &Connection) -> Result<u64, ServerError> {
     Ok(max_id.saturating_add(1))
 }
 
+pub(super) fn stored_rating(
+    sp: &Savepoint<'_>,
+    league: League,
+    player: KeyId,
+) -> Result<Option<i32>, ServerError> {
+    let mut stmt =
+        sp.prepare_cached("SELECT rating FROM league_ratings WHERE league = ?1 AND key_id = ?2")?;
+    let key = params![league.as_u8(), player.as_bytes().as_slice()];
+    Ok(stmt.query_row(key, |row| row.get(0)).optional()?)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RecordedMatch {
     pub(super) elo: RatingOutcome,
@@ -37,22 +48,14 @@ pub(super) fn record_match(
     sp: &Savepoint<'_>,
     m: &MatchRecord,
 ) -> Result<RecordedMatch, ServerError> {
-    let rating = |key: KeyId| -> Result<Option<i32>, ServerError> {
-        let mut stmt = sp.prepare_cached(
-            "SELECT rating FROM league_ratings WHERE league = ?1 AND key_id = ?2",
-        )?;
-        Ok(stmt
-            .query_row(
-                params![m.league.as_u8(), key.as_bytes().as_slice()],
-                |row| row.get(0),
-            )
-            .optional()?)
-    };
     let [p0_key, p1_key] = m.players.each_ref().map(|player| player.key_id);
     for player in &m.players {
         register_missing(sp, player)?;
     }
-    let ratings = [rating(p0_key)?, rating(p1_key)?];
+    let ratings = [
+        stored_rating(sp, m.league, p0_key)?,
+        stored_rating(sp, m.league, p1_key)?,
+    ];
     let new_players = ratings.iter().filter(|known| known.is_none()).count() as u64;
     let [p0, p1] = ratings.map(|known| known.unwrap_or(INITIAL_RATING));
     let elo = compute_elo_update(p0, p1, m.winner_side);

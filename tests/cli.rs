@@ -2,7 +2,7 @@ mod common;
 
 use std::process::Command;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+use common::TestResult;
 
 fn server() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_playdqmj1-server"));
@@ -27,6 +27,23 @@ fn values_outside_utf8_are_refused_by_name() -> TestResult {
         refused(server().env(name, broken), name)?;
     }
     refused(server().arg("--db").arg(broken), "--db")
+}
+
+#[test]
+fn the_server_does_not_start_without_a_valid_public_name() -> TestResult {
+    for (args, cause) in [
+        (vec![], "missing --server-name or PLAYDQMJ1_SERVER_NAME"),
+        (
+            vec!["--server-name", "https://play.example.test"],
+            "invalid value for --server-name",
+        ),
+    ] {
+        let output = server().args(args).output()?;
+        assert!(!output.status.success());
+        let log = String::from_utf8(output.stdout)?;
+        assert!(log.contains(cause), "{log}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -94,6 +111,7 @@ mod service_manager {
 
         fn spawn(&self) -> TestResult<Child> {
             Ok(server()
+                .args(["--server-name", "play.example.test"])
                 .args(["--bind", "127.0.0.1:0", "--admin-bind", "127.0.0.1:0"])
                 .args(["--db", ":memory:", "--data-dir"])
                 .arg(self.folder.path())

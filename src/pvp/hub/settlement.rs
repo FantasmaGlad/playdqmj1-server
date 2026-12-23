@@ -1,48 +1,48 @@
 use playdqmj1_core::proto::{
-    MatchEndReason, MatchEnded, ProtocolErrorCode, ProtocolErrorFrame, ServerMessage,
+    ErrorDetail, MatchEndReason, MatchEnded, ProtocolErrorCode, ProtocolErrorFrame, RatingChange,
+    ServerMessage,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, watch};
 
-use super::{Lobby, PvpHub, SessionId, lock};
-use crate::auth::unix_timestamp_secs;
-use crate::pvp::RatingOutcome;
-use crate::pvp::match_state::ActiveMatch;
-use crate::storage::{MatchRecord, PlayerUpsert};
+use super::lobby::{Lobby, Position};
+use super::{PendingResult, PvpHub, lock};
+use crate::error::ServerError;
+use crate::pvp::battle::Outcome;
+use crate::pvp::match_state::{ActiveMatch, SharedMatch};
+use crate::pvp::moment::Moment;
+use crate::pvp::rating::{RatingOutcome, displayed};
 
-#[derive(Debug)]
-pub struct Delivery {
-    pub recipients: Vec<SessionId>,
-    pub message: ServerMessage,
-    rating: Option<oneshot::Receiver<RatingOutcome>>,
-    settling: Option<watch::Receiver<()>>,
+const UNWRITTEN_RATING: ServerMessage<'static> = ServerMessage::Error(ProtocolErrorFrame {
+    code: ProtocolErrorCode::InternalError,
+    detail: ErrorDetail::Other(3),
+    frame_kind: 0,
+    retry_after_ms: 0,
+});
+
+enum Rating {
+    Unranked,
+    Written(RatingOutcome),
+    Unwritten,
 }
 
-impl Delivery {
-    pub fn single(session_id: SessionId, message: ServerMessage) -> Self {
-        Self::broadcast(vec![session_id], message)
+#[derive(Debug)]
+pub struct PendingResults(mpsc::UnboundedReceiver<PendingResult>);
+
+impl PendingResults {
+    pub(super) const fn new(pending: mpsc::UnboundedReceiver<PendingResult>) -> Self {
+        Self(pending)
     }
 
-    pub const fn broadcast(recipients: Vec<SessionId>, message: ServerMessage) -> Self {
-        Self {
-            recipients,
-            message,
-            rating: None,
-            settling: None,
+    pub async fn settle(mut self, hub: PvpHub, mut stopped: watch::Receiver<bool>) {
+        loop {
+            let pending = tokio::select! {
+                biased;
+                Some(pending) = self.0.recv() => pending,
+                _ = stopped.changed() => return,
+            };
+            let written = pending.receipt.await.ok();
+            hub.settle(pending.match_id, written);
         }
-    }
-
-    pub(crate) const fn awaits_rating(&self) -> bool {
-        self.rating.is_some()
-    }
-
-    fn failed_rating(&self) -> Self {
-        Self::broadcast(
-            self.recipients.clone(),
-            ServerMessage::Error(ProtocolErrorFrame {
-                code: ProtocolErrorCode::InternalError,
-                detail_code: 3,
-            }),
-        )
     }
 }
 
@@ -50,92 +50,99 @@ impl PvpHub {
     pub(super) fn conclude(
         &self,
         lobby: &mut Lobby,
-        match_id: u64,
-        decide: impl FnOnce(&ActiveMatch) -> Option<(u8, MatchEndReason)>,
-    ) -> Vec<Delivery> {
+        shared: &SharedMatch,
+        now: Moment,
+        decide: impl FnOnce(&ActiveMatch) -> Option<Outcome>,
+    ) -> Result<(), ServerError> {
+        let mut active = lock(shared)?;
+        let ending = active.ending.or_else(|| decide(&active));
+        let Some(outcome) = ending.filter(|_| !active.recorded) else {
+            return Ok(());
+        };
+        active.ending = Some(outcome);
+        let rating = if active.ranked && outcome.reason != MatchEndReason::Cancelled {
+            let record = active.record(outcome, now.unix_ms / 1_000);
+            let match_id = active.match_id;
+            let sent = self.storage.try_record_match(record).and_then(|receipt| {
+                let pending = PendingResult { match_id, receipt };
+                self.results
+                    .send(pending)
+                    .map_err(|_| ServerError::StorageClosed)
+            });
+            match sent {
+                Ok(()) => {
+                    active.recorded = true;
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::error!(match_id, error = %err, "ranked result refused by storage");
+                    Rating::Unwritten
+                }
+            }
+        } else {
+            Rating::Unranked
+        };
+        self.finish(lobby, &active, outcome, &rating);
+        Ok(())
+    }
+
+    pub(super) fn settle(&self, match_id: u64, written: Option<RatingOutcome>) {
+        let Ok(mut lobby) = self.lobby() else {
+            return;
+        };
         let Some(shared) = lobby.matches.get(&match_id).cloned() else {
-            return Vec::new();
+            return;
         };
         let Ok(active) = lock(&shared) else {
-            return Vec::new();
+            return;
         };
-        let Some((winner_side, reason)) = active.ending.or_else(|| decide(&active)) else {
-            return Vec::new();
-        };
-        lobby.matches.remove(&match_id);
-        if let Some(code) = active.room_code {
-            lobby.room_to_match.remove(&code);
+        let rating = written.map_or(Rating::Unwritten, Rating::Written);
+        if matches!(rating, Rating::Unwritten) {
+            tracing::error!(match_id, "ranked result not confirmed by storage");
         }
-        let delivery = Delivery::broadcast(
-            active.all_recipients(),
-            ServerMessage::MatchEnded(MatchEnded {
-                match_id,
-                winner_side,
-                reason,
-                rating_delta_p0: 0,
-                rating_delta_p1: 0,
-            }),
-        );
-        if active.ranked {
-            return self.record_ranked(lobby, &active, delivery, winner_side, reason);
+        if let Some(outcome) = active.ending {
+            self.finish(&mut lobby, &active, outcome, &rating);
         }
-        lobby.release(&delivery.recipients);
-        vec![delivery]
     }
 
-    fn record_ranked(
-        &self,
-        lobby: &mut Lobby,
-        active: &ActiveMatch,
-        mut delivery: Delivery,
-        winner_side: u8,
-        reason: MatchEndReason,
-    ) -> Vec<Delivery> {
-        let finished_at_s = unix_timestamp_secs();
-        let players = active.players;
-        let result = self.storage.try_record_match(MatchRecord {
+    fn finish(&self, lobby: &mut Lobby, active: &ActiveMatch, outcome: Outcome, rating: &Rating) {
+        lobby.matches.remove(&active.match_id);
+        if lobby.matches.is_empty() {
+            self.last_match_ended.notify_one();
+        }
+        let change = |new: i32, delta: i16| RatingChange {
+            before: displayed(new - i32::from(delta)),
+            after: displayed(new),
+        };
+        let ratings = match rating {
+            Rating::Written(elo) => {
+                for (side, new) in [elo.p0_new, elo.p1_new].into_iter().enumerate() {
+                    lobby.update_rating(active.session(side).key_id(), active.league, new);
+                }
+                Some([
+                    change(elo.p0_new, elo.p0_delta),
+                    change(elo.p1_new, elo.p1_delta),
+                ])
+            }
+            Rating::Unranked | Rating::Unwritten => None,
+        };
+        active.send_to_all(&ServerMessage::MatchEnded(MatchEnded {
             match_id: active.match_id,
-            league: active.league,
-            players: players.map(|seat| PlayerUpsert::new(&seat.player, finished_at_s)),
-            winner_side,
-            end_reason: reason,
-            turns: active.state.turn,
-            winning_species: active.winning_species(winner_side),
-            finished_at_s,
-        });
-        match result {
-            Ok(rx) => {
-                delivery.rating = Some(rx);
-                delivery.settling = Some(self.settling.subscribe());
-                vec![delivery]
-            }
-            Err(err) => {
-                tracing::error!(match_id = active.match_id, error = %err, "failed to enqueue match record");
-                lobby.release(&delivery.recipients);
-                let error = delivery.failed_rating();
-                vec![delivery, error]
-            }
+            winner: outcome.winner,
+            reason: outcome.reason,
+            turns: active.battle.turn(),
+            seed: *active.battle.seed(),
+            ratings,
+        }));
+        if matches!(rating, Rating::Unwritten) {
+            active.send_to_all(&UNWRITTEN_RATING);
         }
-    }
-
-    pub(crate) async fn confirm(&self, mut delivery: Delivery) -> Vec<Delivery> {
-        let Some(rating) = delivery.rating.take() else {
-            return vec![delivery];
-        };
-        let outcome = rating.await;
-        if let Ok(mut lobby) = lock(&self.lobby) {
-            lobby.release(&delivery.recipients);
+        for side in 0..2 {
+            let player = active.session(side).key_id();
+            lobby.leave_position(player, Position::Match(active.match_id));
         }
-        let ServerMessage::MatchEnded(ref mut end) = delivery.message else {
-            return vec![delivery];
-        };
-        if let Ok(elo) = outcome {
-            end.rating_delta_p0 = elo.p0_delta;
-            end.rating_delta_p1 = elo.p1_delta;
-            return vec![delivery];
+        if let Some(code) = active.room {
+            Self::leave_played_room(lobby, code, active);
         }
-        tracing::error!(match_id = end.match_id, "ranked match commit unconfirmed");
-        let error = delivery.failed_rating();
-        vec![delivery, error]
     }
 }

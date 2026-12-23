@@ -1,56 +1,55 @@
 #![no_main]
 
-mod duel;
+#[path = "../../tests/common/tables.rs"]
+mod tables;
 
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use playdqmj1_server::auth::AuthChallenge;
-use playdqmj1_server::proto::{ClientMessage, League, decode_client_frame};
+use playdqmj1_server::auth::LoginChallenge;
+use playdqmj1_server::proto::{
+    AuthChallenge, ClientMessage, Incoming, League, ServerName, decode_client_frame,
+    encode_client_frame,
+};
 use playdqmj1_server::rules::LoadedRules;
 
-static RULES: OnceLock<LoadedRules> = OnceLock::new();
+static SHARED: OnceLock<(ServerName, LoadedRules)> = OnceLock::new();
 
-fn shared_rules() -> &'static LoadedRules {
-    RULES.get_or_init(|| {
-        let Ok(rules) = LoadedRules::synthetic() else {
-            panic!("the synthetic rules must load");
-        };
-        assert!(duel::resolves_a_turn(&rules), "no turn is played");
-        rules
-    })
-}
+const CHALLENGE: LoginChallenge = LoginChallenge {
+    terms: AuthChallenge {
+        nonce: [0x5A; 32],
+        expires_at_ms: 1_750_000_030_000,
+        pow_difficulty: 4,
+    },
+    server_time_ms: 1_750_000_000_000,
+};
 
 fuzz_target!(|data: &[u8]| {
-    let rules = shared_rules();
-    let challenge = AuthChallenge {
-        nonce: [0x5Au8; 32],
-        server_time_s: 1_750_000_000,
-        expires_at_s: 1_750_000_030,
-        pow_difficulty: 4,
+    let Ok(Incoming::Message(message)) = decode_client_frame(data) else {
+        return;
     };
-    if let Ok(msg) = decode_client_frame(data) {
-        match msg {
-            ClientMessage::Auth(auth) => {
-                let _ = challenge.verify_response(1_750_000_010, &auth);
-            }
-            ClientMessage::QueueJoin(q) => {
-                let _ = rules.validate_team(q.league, &q.team);
-            }
-            ClientMessage::RoomCreate(c) => {
-                let _ = rules.validate_team(c.league, &c.team);
-            }
-            ClientMessage::RoomJoin(j) => {
-                if let Some(team) = j.team {
-                    let _ = rules.validate_team(League::Vanilla, &team);
-                }
-            }
-            ClientMessage::SubmitTurnOrders(_)
-            | ClientMessage::Forfeit { .. }
-            | ClientMessage::Ping { .. }
-            | ClientMessage::QueueLeave
-            | ClientMessage::RoomLeave => {}
+    let mut frame = vec![0; data.len()];
+    assert_eq!(encode_client_frame(&message, &mut frame), Ok(data.len()));
+    assert_eq!(frame, data);
+    let (server_name, rules) = SHARED.get_or_init(|| {
+        let name = ServerName::parse("play.example.test").unwrap_or_else(|err| panic!("{err}"));
+        let rules = LoadedRules::from_files(tables::synthetic());
+        (name, rules.unwrap_or_else(|err| panic!("{err}")))
+    });
+    let team = match &message {
+        ClientMessage::Auth(auth) => {
+            let _ = CHALLENGE.verify(server_name, 1_750_000_010_000, auth);
+            return;
         }
-    }
-    duel::play(rules, data);
+        ClientMessage::QueueJoin(join) => &join.team,
+        ClientMessage::RoomCreate(create) => &create.team,
+        ClientMessage::RoomJoin(join) => match &join.team {
+            Some(team) => team,
+            None => return,
+        },
+        _ => return,
+    };
+    let vanilla = rules.admit(League::Vanilla, team);
+    let untested = rules.admit(League::Untested, team);
+    assert!(vanilla.is_err() || vanilla.ok() == untested.ok());
 });

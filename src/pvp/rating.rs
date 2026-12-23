@@ -3,6 +3,10 @@ pub const MIN_RATING: i32 = 100;
 pub const MAX_RATING: i32 = 4_000;
 const K_FACTOR: i32 = 32;
 
+pub(crate) fn displayed(rating: i32) -> i16 {
+    i16::try_from(rating).unwrap_or(i16::MAX)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RatingOutcome {
     pub p0_new: i32,

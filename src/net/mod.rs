@@ -1,5 +1,6 @@
+mod handshake;
 pub mod limits;
 pub mod peer;
 pub mod quota;
-pub mod registry;
+mod session;
 pub mod ws;

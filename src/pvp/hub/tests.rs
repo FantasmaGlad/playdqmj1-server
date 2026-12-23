@@ -1,290 +1,334 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
+use futures_util::FutureExt;
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, ClientAction, ClientMessage, KeyId, League, MAX_TEAM_SIZE, MatchEndReason,
-    Nickname, ProtocolErrorCode, QueueJoin, RoomCreate, RoomJoin, RoomRole, ServerMessage,
-    SignatureAlgorithm, SubmitTurnOrders, TeamMonster,
+    ClientMessage, Incoming, KeyId, League, MatchEndReason, MatchEnded, MatchStarted, Nickname,
+    OrderList, QueueJoin, RoomCode, RoomCreate, RoomJoin, ServerMessage, SignatureAlgorithm,
+    SubmitOrders, Team, decode_server_frame,
 };
-use playdqmj1_core::sim::ActionKind;
+use playdqmj1_core::sim::{
+    ActionKind, BattleOrder, BattleWinner, FighterStats, Inventory, MonsterOrigin, TeamMember,
+};
+use tokio::sync::mpsc;
 
-use super::deadlines::{Deadlines, TurnDeadline};
-use super::{Delivery, PvpHub, SessionIdentity, lock};
+use super::deadlines::{Deadlines, Subject};
+use super::{HubLimits, PendingResults, PvpHub, lock};
 use crate::auth::Player;
-use crate::config::StorageLocation;
+use crate::pvp::{Moment, Outcome, Session};
 use crate::rules::LoadedRules;
-use crate::storage::StorageHandle;
-use crate::storage::writer::WriterTiming;
+use crate::storage::{StorageCommand, StorageHandle};
+use crate::tables::synthetic;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn hub(turn_timeout: Duration) -> Result<PvpHub, Box<dyn std::error::Error>> {
-    let timing = WriterTiming {
-        batch: Duration::from_millis(5),
-        recovery: Duration::from_millis(5),
-    };
-    let storage = StorageHandle::spawn(&StorageLocation::InMemory, 4096, timing, 16)?;
-    Ok(PvpHub::new(
-        Arc::new(LoadedRules::synthetic()?),
-        storage,
-        8,
-        8,
-        4,
-        turn_timeout,
-    ))
+const TURN: Duration = Duration::from_secs(45);
+const RESUME: Duration = Duration::from_secs(60);
+
+struct Bench {
+    hub: PvpHub,
+    _results: PendingResults,
+    _storage: mpsc::Receiver<StorageCommand>,
 }
 
-fn identity(hub: &PvpHub, seed: u8) -> Result<SessionIdentity, Box<dyn std::error::Error>> {
-    let session_id = hub.allocate_session_id()?;
-    hub.register_session(session_id)?;
-    let alg = SignatureAlgorithm::Ed25519;
-    let player = Player {
-        key_id: KeyId::derive(alg, &[seed; 32]),
-        public_key: [seed; 32],
-        alg,
-        nickname: Nickname::from_str_checked("Tester")?,
-    };
-    Ok(SessionIdentity { session_id, player })
-}
-
-fn team() -> Result<BattleTeamSnapshot, Box<dyn std::error::Error>> {
-    Ok(BattleTeamSnapshot::new(&[TeamMonster {
-        species_id: 1,
-        level: 20,
-        max_hp: 500,
-        max_mp: 30,
-        attack: 50,
-        defense: 50,
-        agility: 50,
-        wisdom: 50,
-        resistances: [1; 20],
-        evasion_tier: 0,
-        crit_denom: 32,
-    }])?)
-}
-
-fn private_match(
-    hub: &PvpHub,
-) -> Result<(SessionIdentity, SessionIdentity, u64), Box<dyn std::error::Error>> {
-    let (host, guest) = (identity(hub, 1)?, identity(hub, 2)?);
-    let create = ClientMessage::RoomCreate(RoomCreate {
-        league: League::Untested,
-        allow_spectators: false,
-        team: team()?,
-    });
-    let [created] = hub
-        .handle_client_message(host, &create)
-        .try_into()
-        .map_err(|_| "one reply")?;
-    let ServerMessage::RoomCreated(room) = created.message else {
-        return Err("expected RoomCreated".into());
-    };
-    let join = ClientMessage::RoomJoin(RoomJoin {
-        code: room.code,
-        role: RoomRole::Player,
-        team: Some(team()?),
-    });
-    let started = hub.handle_client_message(guest, &join);
-    let Some(ServerMessage::MatchStarted(start)) = started.first().map(|d| &d.message) else {
-        return Err("expected MatchStarted".into());
-    };
-    Ok((host, guest, start.match_id))
-}
-
-fn ended(deliveries: &[Delivery]) -> Option<(u8, MatchEndReason)> {
-    deliveries
-        .iter()
-        .find_map(|delivery| match delivery.message {
-            ServerMessage::MatchEnded(end) => Some((end.winner_side, end.reason)),
-            _ => None,
+impl Bench {
+    fn new() -> TestResult<Self> {
+        let limits = HubLimits {
+            max_rooms: 8,
+            max_matches: 8,
+            max_spectators: 4,
+            waiting_frames: 4_096,
+            turn_timeout: TURN,
+            resume_timeout: RESUME,
+            room_timeout: Duration::from_secs(600),
+        };
+        let (storage, commands) = StorageHandle::unserved(16);
+        let rules = Arc::new(LoadedRules::from_files(synthetic())?);
+        let (hub, results) = PvpHub::new(rules, storage, limits);
+        Ok(Self {
+            hub,
+            _results: results,
+            _storage: commands,
         })
-}
-
-#[tokio::test]
-async fn a_pending_ending_wins_over_a_later_disconnect() -> TestResult {
-    let hub = hub(Duration::from_secs(45))?;
-    let (host, _, match_id) = private_match(&hub)?;
-    let shared = lock(&hub.lobby)?
-        .matches
-        .get(&match_id)
-        .cloned()
-        .ok_or("match")?;
-    lock(&shared)?.ending = Some((0, MatchEndReason::Knockout));
-    let deliveries = hub.handle_disconnect(host.session_id);
-    assert_eq!(ended(&deliveries), Some((0, MatchEndReason::Knockout)));
-    assert_eq!(hub.active_match_count(), 0);
-    assert!(hub.handle_disconnect(host.session_id).is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_stale_turn_deadline_leaves_the_match_running() -> TestResult {
-    let hub = hub(Duration::ZERO)?;
-    let (_, _, match_id) = private_match(&hub)?;
-    let shared = lock(&hub.lobby)?
-        .matches
-        .get(&match_id)
-        .cloned()
-        .ok_or("match")?;
-    lock(&shared)?.state.turn = 1;
-    assert!(hub.expire_timed_out_turns(Instant::now()).is_empty());
-    assert_eq!(hub.active_match_count(), 1);
-    let deadline = lock(&shared)?.turn_deadline(Duration::ZERO);
-    hub.deadlines.schedule(TurnDeadline {
-        at: deadline,
-        match_id,
-        turn: 1,
-    })?;
-    let deliveries = hub.expire_timed_out_turns(Instant::now());
-    assert_eq!(ended(&deliveries), Some((2, MatchEndReason::Timeout)));
-    assert_eq!(hub.active_match_count(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn deadlines_are_taken_in_order_and_wake_the_waiter() -> TestResult {
-    let deadlines = Arc::new(Deadlines::default());
-    let now = Instant::now();
-    let waiter = tokio::spawn({
-        let deadlines = Arc::clone(&deadlines);
-        async move { deadlines.wait().await }
-    });
-    let later = TurnDeadline {
-        at: now + Duration::from_secs(60),
-        match_id: 1,
-        turn: 0,
-    };
-    let sooner = TurnDeadline {
-        at: now,
-        match_id: 2,
-        turn: 3,
-    };
-    deadlines.schedule(later)?;
-    tokio::time::timeout(Duration::from_secs(1), waiter).await??;
-    deadlines.schedule(sooner)?;
-    assert_eq!(deadlines.take_due(now)?, vec![sooner]);
-    assert_eq!(deadlines.take_due(now)?, Vec::new());
-    assert_eq!(deadlines.take_due(later.at)?, vec![later]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_stop_keeps_an_acquired_result_and_starts_no_other_match() -> TestResult {
-    let hub = hub(Duration::from_secs(45))?;
-    let (host, guest, match_id) = private_match(&hub)?;
-    let shared = lock(&hub.lobby)?
-        .matches
-        .get(&match_id)
-        .cloned()
-        .ok_or("match")?;
-    {
-        let mut active = lock(&shared)?;
-        active.ending = Some((1, MatchEndReason::Knockout));
-        active.ranked = true;
     }
-    let [acquired] = hub.stop().try_into().map_err(|_| "one delivery")?;
-    assert!(acquired.awaits_rating());
-    let [confirmed] = hub
-        .confirm(acquired)
-        .await
-        .try_into()
-        .map_err(|_| "one delivery")?;
-    let ServerMessage::MatchEnded(end) = confirmed.message else {
-        return Err("expected MatchEnded".into());
-    };
-    assert_eq!((end.winner_side, end.rating_delta_p1), (1, 16));
-    let (league, team) = (League::Vanilla, team()?);
-    for player in [host, guest] {
-        let join = ClientMessage::QueueJoin(QueueJoin { league, team });
-        let refused = hub.handle_client_message(player, &join);
-        let Some(ServerMessage::Error(error)) = refused.first().map(|d| &d.message) else {
-            return Err("expected a refusal".into());
-        };
-        assert_eq!(error.code, ProtocolErrorCode::InternalError);
-        assert_eq!(error.detail_code, 4);
-    }
-    assert!(hub.stop().is_empty());
-    Ok(())
-}
 
-#[tokio::test]
-async fn the_turn_after_a_resolved_one_expires_too() -> TestResult {
-    let hub = hub(Duration::from_secs(45))?;
-    let (host, guest, match_id) = private_match(&hub)?;
-    for (player, actor, target) in [(host, 0, 4), (guest, 4, 0)] {
-        let mut actions = [ClientAction::default(); MAX_TEAM_SIZE];
-        actions[0] = ClientAction {
-            actor,
-            target,
-            kind: ActionKind::Defend,
+    fn enter(&self, seed: u8) -> TestResult<Peer> {
+        let alg = SignatureAlgorithm::Ed25519;
+        let player = Player {
+            key_id: KeyId::derive(alg, &[seed; 32]),
+            public_key: [seed; 32],
+            alg,
+            nickname: Nickname::from_str_checked("Tester")?,
         };
-        let orders = ClientMessage::SubmitTurnOrders(SubmitTurnOrders {
-            match_id,
-            turn: 0,
-            count: 1,
-            actions,
+        let (session, frames) = self.hub.admit(player, Moment::now())?;
+        let mut peer = Peer { session, frames };
+        peer.next()?;
+        Ok(peer)
+    }
+
+    fn private_match(&self, now: Moment) -> TestResult<(Peer, Peer, RoomCode, MatchStarted)> {
+        let (mut host, mut guest) = (self.enter(1)?, self.enter(2)?);
+        let create = ClientMessage::RoomCreate(RoomCreate {
+            league: League::Untested,
+            allow_spectators: true,
+            team: team()?,
         });
-        let resolved = hub.handle_client_message(player, &orders);
-        assert_eq!(resolved.len(), usize::from(actor == 4));
+        self.hub.handle(&host.session, &create, now);
+        let created = host.next()?;
+        let ServerMessage::RoomCreated(room) = message(&created)? else {
+            return Err("expected RoomCreated".into());
+        };
+        let team = Some(team()?);
+        let join = ClientMessage::RoomJoin(RoomJoin {
+            code: room.code,
+            team,
+        });
+        self.hub.handle(&guest.session, &join, now);
+        let started = host.started()?;
+        guest.started()?;
+        Ok((host, guest, room.code, started))
     }
-    let later = Instant::now() + Duration::from_secs(46);
-    let deliveries = hub.expire_timed_out_turns(later);
-    assert_eq!(ended(&deliveries), Some((2, MatchEndReason::Timeout)));
+
+    fn strike(&self, peer: &Peer, match_id: u64, turn: u16, side: u8, now: Moment) -> TestResult {
+        let (actor, target) = if side == 0 { (0, 4) } else { (4, 0) };
+        let kind = ActionKind::Attack;
+        let submit = ClientMessage::SubmitOrders(SubmitOrders {
+            match_id,
+            turn,
+            orders: OrderList::new(&[BattleOrder {
+                actor,
+                target,
+                kind,
+            }])?,
+        });
+        self.hub.handle(&peer.session, &submit, now);
+        Ok(())
+    }
+}
+
+struct Peer {
+    session: Session,
+    frames: mpsc::Receiver<Bytes>,
+}
+
+impl Peer {
+    fn next(&mut self) -> TestResult<Bytes> {
+        Ok(self.frames.try_recv()?)
+    }
+
+    fn started(&mut self) -> TestResult<MatchStarted> {
+        loop {
+            let frame = self.next()?;
+            if let ServerMessage::MatchStarted(started) = message(&frame)? {
+                return Ok(started);
+            }
+        }
+    }
+
+    fn ended(&mut self) -> Option<MatchEnded> {
+        while let Ok(frame) = self.frames.try_recv() {
+            if let Ok(ServerMessage::MatchEnded(end)) = message(&frame) {
+                return Some(end);
+            }
+        }
+        None
+    }
+}
+
+fn message(frame: &[u8]) -> TestResult<ServerMessage<'_>> {
+    match decode_server_frame(frame)? {
+        Incoming::Message(message) => Ok(message),
+        Incoming::Ignorable { kind } => Err(format!("unknown frame {kind}").into()),
+    }
+}
+
+fn team() -> TestResult<Team> {
+    let member = TeamMember {
+        origin: MonsterOrigin {
+            species_id: 1,
+            level: 20,
+            ..MonsterOrigin::default()
+        },
+        stats: FighterStats::from_array([999, 30, 1, 999, 50, 50]),
+        ..TeamMember::default()
+    };
+    Ok(Team::new(&[member], Inventory::default())?)
+}
+
+#[test]
+fn a_pending_ending_wins_over_a_later_disconnection() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (host, mut guest, _, started) = bench.private_match(now)?;
+    let won = Outcome::won_by(0, MatchEndReason::Knockout);
+    let shared = bench.hub.lobby()?.matches[&started.match_id].clone();
+    lock(&shared)?.ending = Some(won);
+    bench.hub.disconnect(&host.session, now);
+    bench.hub.expire(now.after(RESUME));
+    let end = guest.ended().ok_or("end")?;
+    assert_eq!((end.winner, end.reason), (won.winner, won.reason));
+    assert_eq!(bench.hub.active_match_count(), 0);
     Ok(())
 }
 
-#[tokio::test]
-async fn players_are_free_after_a_result_that_storage_refuses() -> TestResult {
-    let hub = hub(Duration::from_secs(45))?;
-    let (host, guest, match_id) = private_match(&hub)?;
-    let shared = lock(&hub.lobby)?
-        .matches
-        .get(&match_id)
-        .cloned()
-        .ok_or("match")?;
-    lock(&shared)?.ranked = true;
-    hub.storage.shutdown().await?;
-    let deliveries = hub.handle_client_message(host, &ClientMessage::Forfeit { match_id });
-    assert_eq!(ended(&deliveries), Some((1, MatchEndReason::Forfeit)));
-    assert_eq!(deliveries.len(), 2);
-    let (league, team) = (League::Vanilla, team()?);
-    let join = ClientMessage::QueueJoin(QueueJoin { league, team });
-    for player in [host, guest] {
-        let accepted = hub.handle_client_message(player, &join);
-        assert!(!matches!(accepted[0].message, ServerMessage::Error(_)));
-    }
-    assert_eq!(hub.active_match_count(), 1);
+#[test]
+fn an_outdated_deadline_leaves_the_match_running() -> TestResult {
+    let bench = Bench::new()?;
+    let start = Moment::now();
+    let (host, mut guest, _, started) = bench.private_match(start)?;
+    let later = start.after(Duration::from_secs(44));
+    bench.strike(&host, started.match_id, 0, 0, later)?;
+    bench.strike(&guest, started.match_id, 0, 1, later)?;
+    bench.hub.expire(start.after(TURN));
+    assert_eq!(bench.hub.active_match_count(), 1);
+    bench.hub.expire(later.after(TURN));
+    let end = guest.ended().ok_or("end")?;
+    assert_eq!(end.winner, Some(BattleWinner::Draw));
+    assert_eq!((end.reason, end.turns), (MatchEndReason::Timeout, 1));
     Ok(())
 }
 
-#[tokio::test]
-async fn a_guest_with_a_forbidden_team_leaves_the_room_open() -> TestResult {
-    let hub = hub(Duration::from_secs(45))?;
-    let (host, guest) = (identity(&hub, 1)?, identity(&hub, 2)?);
-    let create = ClientMessage::RoomCreate(RoomCreate {
-        league: League::Vanilla,
-        allow_spectators: false,
+#[test]
+fn a_return_at_the_last_moment_keeps_the_seat() -> TestResult {
+    let bench = Bench::new()?;
+    let start = Moment::now();
+    let (host, mut guest, _, started) = bench.private_match(start)?;
+    let match_id = started.match_id;
+    bench.strike(&host, match_id, 0, 0, start)?;
+    bench.hub.disconnect(&host.session, start);
+    let resolved = start.after(Duration::from_secs(40));
+    bench.strike(&guest, match_id, 0, 1, resolved)?;
+    let last = start.after(RESUME.saturating_sub(Duration::from_millis(1)));
+    bench.hub.expire(last);
+    let mut back = bench.enter(1)?;
+    let resume = ClientMessage::Resume { match_id };
+    bench.hub.handle(&back.session, &resume, last);
+    assert_eq!(back.started()?.turn, 1);
+    bench.hub.expire(start.after(RESUME));
+    assert_eq!(bench.hub.active_match_count(), 1);
+    bench.strike(&back, match_id, 1, 0, last)?;
+    bench.hub.expire(resolved.after(TURN));
+    let end = guest.ended().ok_or("end")?;
+    assert_eq!(end.winner, Some(BattleWinner::Side(0)));
+    assert_eq!(end.reason, MatchEndReason::Timeout);
+    Ok(())
+}
+
+#[test]
+fn a_ranked_seat_stays_taken_until_the_rating_is_known() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut first, second) = (bench.enter(3)?, bench.enter(4)?);
+    let join = ClientMessage::QueueJoin(QueueJoin {
+        league: League::Untested,
         team: team()?,
     });
-    let created = hub.handle_client_message(host, &create);
-    let Some(ServerMessage::RoomCreated(room)) = created.first().map(|d| &d.message) else {
-        return Err("expected RoomCreated".into());
+    for peer in [&first, &second] {
+        bench.hub.handle(&peer.session, &join, now);
+    }
+    let match_id = first.started()?.match_id;
+    let forfeit = ClientMessage::Forfeit { match_id };
+    bench.hub.handle(&second.session, &forfeit, now);
+    assert!(first.ended().is_none());
+    bench.hub.handle(&first.session, &join, now);
+    let refused = first.next()?;
+    assert!(matches!(message(&refused)?, ServerMessage::Error(_)));
+    bench.hub.settle(match_id, None);
+    assert!(first.ended().is_some());
+    assert_eq!(bench.hub.active_match_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_battle_the_engine_refuses_is_cancelled_without_a_winner() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut host, mut guest, _, started) = bench.private_match(now)?;
+    let shared = bench.hub.lobby()?.matches[&started.match_id].clone();
+    let impossible = BattleOrder {
+        actor: 0,
+        target: 4,
+        kind: ActionKind::Skill(crate::tables::UNSUPPORTED),
     };
-    let join = |team| {
-        ClientMessage::RoomJoin(RoomJoin {
-            code: room.code,
-            role: RoomRole::Player,
-            team: Some(team),
-        })
-    };
-    let mut forbidden = team()?.members()[0];
-    forbidden.max_hp = 999;
-    let refused = hub.handle_client_message(guest, &join(BattleTeamSnapshot::new(&[forbidden])?));
-    let Some(ServerMessage::Error(error)) = refused.first().map(|d| &d.message) else {
-        return Err("expected a refusal".into());
-    };
-    assert_eq!(error.code, ProtocolErrorCode::InvalidTeam);
-    let started = hub.handle_client_message(guest, &join(team()?));
-    assert!(matches!(started[0].message, ServerMessage::MatchStarted(_)));
+    lock(&shared)?
+        .battle
+        .force_orders(0, OrderList::new(&[impossible])?);
+    bench.strike(&guest, started.match_id, 0, 1, now)?;
+    for peer in [&mut host, &mut guest] {
+        let end = peer.ended().ok_or("end")?;
+        assert_eq!((end.winner, end.ratings), (None, None));
+        assert_eq!(end.reason, MatchEndReason::Cancelled);
+    }
+    assert_eq!(bench.hub.active_match_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_spectator_sees_the_turns_in_order_while_others_come_and_go() -> TestResult {
+    const TURNS: u16 = 120;
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (host, guest, code, started) = bench.private_match(now)?;
+    let watch = ClientMessage::RoomJoin(RoomJoin { code, team: None });
+    let mut witness = bench.enter(5)?;
+    bench.hub.handle(&witness.session, &watch, now);
+    witness.started()?;
+    let visitor = bench.enter(6)?;
+    let match_id = started.match_id;
+    std::thread::scope(|scope| {
+        for (peer, side) in [(&host, 0), (&guest, 1)] {
+            let bench = &bench;
+            scope.spawn(move || {
+                for turn in 0..TURNS {
+                    while bench.turn_of(match_id) < turn {
+                        std::thread::yield_now();
+                    }
+                    bench.strike(peer, match_id, turn, side, now).ok();
+                }
+            });
+        }
+        scope.spawn(|| {
+            for _ in 0..TURNS {
+                bench.hub.handle(&visitor.session, &watch, now);
+                bench
+                    .hub
+                    .handle(&visitor.session, &ClientMessage::RoomLeave, now);
+            }
+        });
+    });
+    let mut expected = 0;
+    while let Ok(frame) = witness.frames.try_recv() {
+        if let ServerMessage::TurnResolved(resolved) = message(&frame)? {
+            assert_eq!(resolved.turn, expected);
+            expected += 1;
+        }
+    }
+    assert_eq!(expected, TURNS);
+    Ok(())
+}
+
+impl Bench {
+    fn turn_of(&self, match_id: u64) -> u16 {
+        let found = self.hub.lobby().ok();
+        let shared = found.and_then(|lobby| lobby.matches.get(&match_id).cloned());
+        let active = shared.as_ref().and_then(|shared| lock(shared).ok());
+        active.map_or(u16::MAX, |active| active.battle.turn())
+    }
+}
+
+#[test]
+fn deadlines_are_taken_in_order_and_wake_a_waiter() -> TestResult {
+    let deadlines = Deadlines::default();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(60);
+    let mut waiting = Box::pin(deadlines.wait());
+    assert!(waiting.as_mut().now_or_never().is_none());
+    deadlines.schedule(later, Subject::Match(1))?;
+    assert!(waiting.as_mut().now_or_never().is_some());
+    deadlines.schedule(now, Subject::Match(2))?;
+    assert_eq!(deadlines.take_due(now)?, [Subject::Match(2)]);
+    assert_eq!(deadlines.take_due(now)?, []);
+    assert_eq!(deadlines.take_due(later)?, [Subject::Match(1)]);
     Ok(())
 }

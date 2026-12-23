@@ -255,13 +255,20 @@ impl Writer {
 
 fn confirm(writes: Vec<StorageCommand>) {
     for entry in writes {
-        if let StorageCommand::RecordMatch {
-            reply,
-            confirmed: Some(recorded),
-            ..
-        } = entry
-            && reply.send(recorded.elo).is_err()
-        {
+        let received = match entry {
+            StorageCommand::RecordMatch {
+                reply,
+                confirmed: Some(recorded),
+                ..
+            } => reply.send(recorded.elo).is_ok(),
+            StorageCommand::UpsertPlayer {
+                reply,
+                ratings: Some(ratings),
+                ..
+            } => reply.send(ratings).is_ok(),
+            _ => true,
+        };
+        if !received {
             tracing::debug!("rating receiver dropped");
         }
     }

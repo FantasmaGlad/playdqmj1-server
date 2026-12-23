@@ -1,260 +1,345 @@
-use std::time::{Duration, Instant};
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use axum::body::Bytes;
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, League, MAX_TEAM_SIZE, MatchEndReason, RoomCode, SubmitTurnOrders,
-    TurnResolved,
+    Events, KeyId, League, MatchEndReason, MatchStarted, OpponentState, OpponentStatus, PlayerCard,
+    ProtoError, RoomCode, SPECTATOR_SIDE, ServerMessage, TurnResolved,
 };
-use playdqmj1_core::sim::{
-    ActionKind, BattleMode, BattlePrng, BattleRules, BattleState, Combatant, EventBuffer,
-    MAX_SLOTS, PrngState, SlotAction, resolve_ordered_turn,
-};
+use playdqmj1_core::sim::{BattleLog, BattleWinner};
 
-use crate::auth::Player;
-use crate::error::ServerError;
-use crate::pvp::hub::SessionId;
-use crate::rules::LoadedRules;
+use crate::pvp::battle::{Battle, Outcome, ResolvedTurn};
+use crate::pvp::moment::Moment;
+use crate::pvp::rating::{INITIAL_RATING, displayed};
+use crate::pvp::session::{Session, SessionId, broadcast, encode};
+use crate::rules::Roster;
+use crate::storage::{MatchRecord, PlayerUpsert};
 
-pub const MAX_MATCH_TURNS: u16 = 200;
+pub(super) type SharedMatch = Arc<Mutex<ActiveMatch>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlayerSeat {
-    pub session_id: SessionId,
-    pub player: Player,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnOutcome {
-    pub resolved: TurnResolved,
-    pub finished: Option<(u8, MatchEndReason)>,
+#[derive(Debug, Clone)]
+pub(super) struct Contender {
+    pub session: Session,
+    pub roster: Roster,
 }
 
 #[derive(Debug)]
-pub struct ActiveMatch {
+pub(super) struct Seat {
+    pub contender: Contender,
+    pub rating: Option<i32>,
+    pub absent_until: Option<Moment>,
+}
+
+#[derive(Debug)]
+pub(super) struct ActiveMatch {
     pub match_id: u64,
     pub league: League,
     pub ranked: bool,
-    pub players: [PlayerSeat; 2],
-    pub spectators: Vec<SessionId>,
-    pub allow_spectators: bool,
-    pub room_code: Option<RoomCode>,
-    pub state: BattleState,
-    pub turn_started_at: Instant,
-    pub ending: Option<(u8, MatchEndReason)>,
-    pending: [Option<SubmitTurnOrders>; 2],
-    events: EventBuffer,
+    pub room: Option<RoomCode>,
+    pub seats: [Seat; 2],
+    pub spectators: Vec<Session>,
+    pub battle: Battle,
+    pub turn_deadline: Moment,
+    pub ending: Option<Outcome>,
+    pub recorded: bool,
+}
+
+fn seen_from(viewer: Option<usize>) -> u8 {
+    viewer.map_or(SPECTATOR_SIDE, |side| side.to_le_bytes()[0])
 }
 
 impl ActiveMatch {
-    pub fn new(
-        match_id: u64,
-        league: League,
-        ranked: bool,
-        p0: (PlayerSeat, &BattleTeamSnapshot),
-        p1: (PlayerSeat, &BattleTeamSnapshot),
-        allow_spectators: bool,
-        prng_seed: [u32; 4],
-    ) -> Self {
-        let mut combatants = [Combatant::default(); MAX_SLOTS];
-        for (idx, monster) in p0.1.members().iter().enumerate() {
-            combatants[idx] = monster.to_combatant(0);
-        }
-        for (idx, monster) in p1.1.members().iter().enumerate() {
-            combatants[4 + idx] = monster.to_combatant(1);
-        }
-        let state = BattleState {
-            mode: BattleMode::WifiSynced,
-            turn: 0,
-            player_side_bit: 0,
-            enemy_side_bit: 4,
-            prng: BattlePrng::new(
-                PrngState::new(prng_seed[0], prng_seed[1]),
-                PrngState::new(prng_seed[2], prng_seed[3]),
-            ),
-            combatants,
-        };
-        Self {
-            match_id,
-            league,
-            ranked,
-            players: [p0.0, p1.0],
-            spectators: Vec::new(),
-            allow_spectators,
-            room_code: None,
+    pub fn side_of(&self, session: SessionId) -> Option<usize> {
+        self.seats
+            .iter()
+            .position(|seat| seat.contender.session.id() == session)
+    }
+
+    pub fn side_of_key(&self, key: KeyId) -> Option<usize> {
+        self.seats
+            .iter()
+            .position(|seat| seat.contender.session.key_id() == key)
+    }
+
+    pub const fn session(&self, side: usize) -> &Session {
+        &self.seats[side].contender.session
+    }
+
+    pub fn send_to_all(&self, message: &ServerMessage<'_>) {
+        broadcast(self.audience(None), || encode(message));
+    }
+
+    fn status(&self, state: OpponentState) -> ServerMessage<'static> {
+        ServerMessage::OpponentStatus(OpponentStatus {
+            match_id: self.match_id,
             state,
-            turn_started_at: Instant::now(),
-            ending: None,
-            pending: [None, None],
-            events: EventBuffer::new(),
-        }
+        })
     }
 
-    pub fn side_of(&self, session_id: SessionId) -> Option<u8> {
-        if self.players[0].session_id == session_id {
-            Some(0)
-        } else if self.players[1].session_id == session_id {
-            Some(1)
-        } else {
-            None
-        }
+    pub fn send_state_of(&self, side: usize, state: OpponentState) {
+        let status = self.status(state);
+        broadcast(self.audience(Some(side)), || encode(&status));
     }
 
-    pub fn submit_orders(
-        &mut self,
-        session_id: SessionId,
-        orders: SubmitTurnOrders,
-        rules: &LoadedRules,
-    ) -> Result<bool, ServerError> {
-        let Some(side) = self.side_of(session_id) else {
-            return Err(ServerError::NotInMatch);
-        };
-        if self.ending.is_some() || orders.match_id != self.match_id {
-            return Err(ServerError::NotInMatch);
-        }
-        if orders.turn != self.state.turn {
-            return Err(ServerError::InvalidTurn {
-                expected: self.state.turn,
-                actual: orders.turn,
+    pub fn tell_opponent(&self, side: usize, state: OpponentState) {
+        self.session(1 - side).send(&self.status(state));
+    }
+
+    pub fn repeat_progress(&self, side: usize) {
+        let opponent = 1 - side;
+        if self.battle.has_orders(side) {
+            self.session(side).send(&ServerMessage::OrdersAccepted {
+                match_id: self.match_id,
+                turn: self.battle.turn(),
             });
         }
-        if self.pending[usize::from(side)].is_some() {
-            return Err(ServerError::AlreadySubmitted);
+        if self.battle.has_orders(opponent) {
+            self.tell_opponent(opponent, OpponentState::OrdersReceived);
         }
-        validate_side_orders(&self.state, side, &orders, rules)?;
-        self.pending[usize::from(side)] = Some(orders);
-        Ok(self.pending[0].is_some() && self.pending[1].is_some())
-    }
-
-    pub fn clear_pending_for(&mut self, session_id: SessionId) {
-        if let Some(side) = self.side_of(session_id) {
-            self.pending[usize::from(side)] = None;
+        if let Some(until) = self.seats[opponent].absent_until {
+            let resume_deadline_ms = until.unix_ms;
+            self.tell_opponent(opponent, OpponentState::Disconnected { resume_deadline_ms });
         }
     }
 
-    pub fn resolve_ready_turn(
-        &mut self,
-        rules: &BattleRules<'_>,
-    ) -> Result<Option<TurnOutcome>, ServerError> {
-        let (Some(o0), Some(o1)) = (self.pending[0], self.pending[1]) else {
-            return Ok(None);
+    fn audience(&self, except: Option<usize>) -> impl Iterator<Item = &Session> {
+        let players = (0..2).filter(move |&side| Some(side) != except);
+        players
+            .map(|side| self.session(side))
+            .chain(&self.spectators)
+    }
+
+    pub fn introduce(&self, side: usize, resumed: bool) {
+        broadcast([self.session(side)], || self.started(Some(side), resumed));
+    }
+
+    pub fn introduce_to<'s>(&self, spectators: impl IntoIterator<Item = &'s Session>) {
+        broadcast(spectators, || self.started(None, false));
+    }
+
+    fn started(&self, viewer: Option<usize>, resumed: bool) -> Result<Bytes, ProtoError> {
+        let card = |seat: &Seat| {
+            let player = seat.contender.session.player();
+            PlayerCard {
+                nickname: player.nickname,
+                key_id: player.key_id,
+                rating: displayed(seat.rating.unwrap_or(INITIAL_RATING)),
+                ranked: seat.rating.is_some(),
+            }
         };
-        let mut combined = [SlotAction {
-            actor: 0,
-            target: 0,
-            kind: ActionKind::Attack,
-            critical: false,
-        }; MAX_TEAM_SIZE * 2];
-        let mut total = 0usize;
-        for act in o0.actions() {
-            combined[total] = act.to_slot_action();
-            total += 1;
-        }
-        for act in o1.actions() {
-            combined[total] = act.to_slot_action();
-            total += 1;
-        }
-        let mut next_state = self.state;
-        let summary =
-            resolve_ordered_turn(&mut next_state, &combined[..total], rules, &mut self.events)?;
-        self.state = next_state;
-        self.pending = [None, None];
-        self.turn_started_at = Instant::now();
-        let finished = detect_match_end(&self.state);
-        self.ending = finished;
-        Ok(Some(TurnOutcome {
-            resolved: TurnResolved {
-                match_id: self.match_id,
-                summary,
-                events: self.events,
-            },
-            finished,
+        encode(&ServerMessage::MatchStarted(MatchStarted {
+            match_id: self.match_id,
+            league: self.league,
+            ranked: self.ranked,
+            your_side: seen_from(viewer),
+            resumed,
+            turn: self.battle.turn(),
+            deadline_ms: self.turn_deadline.unix_ms,
+            seed_commitment: self.battle.commitment(),
+            players: self.seats.each_ref().map(card),
+            board: self.battle.board(viewer)?,
         }))
     }
 
-    pub fn turn_deadline(&self, timeout: Duration) -> Instant {
-        self.turn_started_at + timeout
+    pub fn send_turn(&self, resolved: ResolvedTurn, log: &BattleLog, continues: bool) {
+        let deadline = NonZeroU64::new(self.turn_deadline.unix_ms).filter(|_| continues);
+        let shown = |viewer| {
+            let board = self.battle.board(viewer)?;
+            encode(&ServerMessage::TurnResolved(TurnResolved {
+                match_id: self.match_id,
+                turn: resolved.number,
+                turn_digest: resolved.digest,
+                next_deadline_ms: deadline,
+                board,
+                events: Events::new(log.as_slice(), seen_from(viewer))?,
+            }))
+        };
+        for side in 0..2 {
+            broadcast([self.session(side)], || shown(Some(side)));
+        }
+        broadcast(&self.spectators, || shown(None));
     }
 
-    pub fn check_turn_timeout(&self, now: Instant, timeout: Duration) -> Option<u8> {
-        if now.saturating_duration_since(self.turn_started_at) < timeout {
-            return None;
-        }
-        match (self.pending[0].is_some(), self.pending[1].is_some()) {
-            (true, false) => Some(0),
-            (false, true) => Some(1),
-            (false, false) => Some(2),
-            (true, true) => None,
-        }
-    }
-
-    pub(crate) fn winning_species(&self, winner_side: u8) -> [Option<u16>; MAX_TEAM_SIZE] {
-        let mut species = [None; MAX_TEAM_SIZE];
-        if winner_side < 2 {
-            let base = 4 * usize::from(winner_side);
-            for (slot, entry) in species.iter_mut().enumerate() {
-                let combatant = &self.state.combatants[base + slot];
-                *entry = combatant.is_active().then_some(combatant.species_id);
-            }
-        }
-        species
-    }
-
-    pub fn all_recipients(&self) -> Vec<SessionId> {
-        let mut out = Vec::with_capacity(2 + self.spectators.len());
-        out.push(self.players[0].session_id);
-        out.push(self.players[1].session_id);
-        out.extend_from_slice(&self.spectators);
-        out
-    }
-}
-
-fn validate_side_orders(
-    state: &BattleState,
-    side: u8,
-    orders: &SubmitTurnOrders,
-    rules: &LoadedRules,
-) -> Result<(), ServerError> {
-    let mut seen_mask: u8 = 0;
-    let slot_base = if side == 0 { 0u8 } else { 4u8 };
-    let slot_end = slot_base + u8::try_from(MAX_TEAM_SIZE).unwrap_or(3);
-    for act in orders.actions() {
-        if act.actor < slot_base || act.actor >= slot_end {
-            return Err(ServerError::InvalidAction(1));
-        }
-        let bit = 1u8 << act.actor;
-        if (seen_mask & bit) != 0 {
-            return Err(ServerError::InvalidAction(2));
-        }
-        seen_mask |= bit;
-        let actor = state
-            .slot(act.actor)
-            .map_err(|_| ServerError::InvalidAction(3))?;
-        if !actor.is_alive() {
-            return Err(ServerError::InvalidAction(4));
-        }
-        let target = state
-            .slot(act.target)
-            .map_err(|_| ServerError::InvalidAction(5))?;
-        if !target.is_active() {
-            return Err(ServerError::InvalidAction(6));
-        }
-        rules.validate_action_kind(act.kind)?;
-    }
-    Ok(())
-}
-
-fn detect_match_end(state: &BattleState) -> Option<(u8, MatchEndReason)> {
-    let p0_alive = state.combatants[0..4].iter().any(Combatant::is_alive);
-    let p1_alive = state.combatants[4..8].iter().any(Combatant::is_alive);
-    match (p0_alive, p1_alive) {
-        (true, false) => Some((0, MatchEndReason::Knockout)),
-        (false, true) => Some((1, MatchEndReason::Knockout)),
-        (false, false) => Some((2, MatchEndReason::Knockout)),
-        (true, true) => {
-            if state.turn >= MAX_MATCH_TURNS {
-                Some((2, MatchEndReason::TurnLimit))
+    pub fn verdict(&self, now: Instant) -> Option<Outcome> {
+        let turn_over = now >= self.turn_deadline.instant;
+        let gone = |side: usize| {
+            let absent_until = self.seats[side].absent_until;
+            absent_until.is_some_and(|until| turn_over || now >= until.instant)
+        };
+        let silent = |side: usize| !self.battle.has_orders(side) && (turn_over || gone(side));
+        let lost_by = |side: usize| {
+            if gone(side) {
+                MatchEndReason::Disconnect
             } else {
-                None
+                MatchEndReason::Timeout
             }
+        };
+        match (silent(0), silent(1)) {
+            (false, false) => None,
+            (true, false) => Some(Outcome::won_by(1, lost_by(0))),
+            (false, true) => Some(Outcome::won_by(0, lost_by(1))),
+            (true, true) => Some(Outcome::draw(MatchEndReason::Timeout)),
         }
+    }
+
+    pub fn record(&self, outcome: Outcome, finished_at_s: u64) -> MatchRecord {
+        let winner = match outcome.winner {
+            Some(BattleWinner::Side(side)) => Some(usize::from(side)),
+            _ => None,
+        };
+        MatchRecord {
+            match_id: self.match_id,
+            league: self.league,
+            players: self
+                .seats
+                .each_ref()
+                .map(|seat| PlayerUpsert::new(seat.contender.session.player(), finished_at_s)),
+            winner_side: winner.map_or(2, |side| side.to_le_bytes()[0]),
+            end_reason: outcome.reason,
+            turns: self.battle.turn(),
+            winning_species: winner.map_or([None; 3], |side| self.battle.species(side)),
+            finished_at_s,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use playdqmj1_core::proto::{Nickname, OrderList, SignatureAlgorithm, Team};
+    use playdqmj1_core::sim::{
+        ActionKind, BattleOrder, FighterStats, Inventory, MonsterOrigin, TeamMember,
+    };
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::auth::Player;
+    use crate::rules::LoadedRules;
+    use crate::tables::synthetic;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const SEED: [u8; 32] = [9; 32];
+    const TURN_RESOLVED: u8 = 0x48;
+    const DIGEST: std::ops::Range<usize> = 18..26;
+
+    fn session(id: SessionId) -> TestResult<(Session, mpsc::Receiver<Bytes>)> {
+        let seed = id.to_le_bytes()[0];
+        let player = Player {
+            key_id: KeyId([seed; 16]),
+            public_key: [seed; 32],
+            alg: SignatureAlgorithm::Ed25519,
+            nickname: Nickname::from_str_checked("Tester")?,
+        };
+        Ok(Session::open(id, player, 64))
+    }
+
+    fn frames(mut received: mpsc::Receiver<Bytes>) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while let Ok(frame) = received.try_recv() {
+            let mut frame = frame.to_vec();
+            if frame[5] == TURN_RESOLVED {
+                frame[DIGEST].fill(0);
+            }
+            frames.push(frame);
+        }
+        frames
+    }
+
+    fn defend(slot: u8) -> TestResult<OrderList> {
+        Ok(OrderList::new(&[BattleOrder {
+            actor: slot,
+            target: slot,
+            kind: ActionKind::Defend,
+        }])?)
+    }
+
+    #[test]
+    fn the_seed_of_a_running_match_is_absent_from_its_description() -> TestResult {
+        let rules = LoadedRules::from_files(synthetic())?;
+        let roster = roster(&rules, [400, 40, 90, 80, 900, 60])?;
+        let battle = Battle::start(7, SEED, [&roster, &roster])?;
+        assert_eq!(battle.seed(), &SEED);
+        assert_eq!(format!("{battle:?}"), "Battle { match_id: 7, turn: 0, .. }");
+        Ok(())
+    }
+
+    fn roster(rules: &LoadedRules, stats: [u16; 6]) -> TestResult<Roster> {
+        let member = TeamMember {
+            origin: MonsterOrigin {
+                species_id: 1,
+                level: 20,
+                ..MonsterOrigin::default()
+            },
+            stats: FighterStats::from_array(stats),
+            ..TeamMember::default()
+        };
+        let team = Team::new(&[member], Inventory::default())?;
+        Ok(rules.admit(League::Untested, &team)?)
+    }
+
+    fn play_against(stats: [u16; 6]) -> TestResult<[Vec<Vec<u8>>; 3]> {
+        let rules = LoadedRules::from_files(synthetic())?;
+        let rosters = [
+            roster(&rules, [400, 40, 90, 80, 900, 60])?,
+            roster(&rules, stats)?,
+        ];
+        let [viewer, opponent] = [1, 2].map(session);
+        let ((viewer, seen), (opponent, own)) = (viewer?, opponent?);
+        let (spectator, shown) = session(3)?;
+        let seat = |session, roster| Seat {
+            contender: Contender { session, roster },
+            rating: None,
+            absent_until: None,
+        };
+        let now = Moment {
+            instant: Instant::now(),
+            unix_ms: 1_000,
+        };
+        let mut active = ActiveMatch {
+            match_id: 7,
+            league: League::Untested,
+            ranked: true,
+            room: None,
+            battle: Battle::start(7, SEED, [&rosters[0], &rosters[1]])?,
+            seats: [seat(viewer, rosters[0]), seat(opponent, rosters[1])],
+            spectators: vec![spectator],
+            turn_deadline: now,
+            ending: None,
+            recorded: false,
+        };
+        active.introduce(0, false);
+        active.introduce(1, false);
+        active.introduce_to(&active.spectators);
+        let battle_rules = rules.battle()?;
+        for turn in 0..3 {
+            for (side, slot) in [(0, 0), (1, 4)] {
+                let orders = defend(slot)?;
+                active
+                    .battle
+                    .submit(side, turn, orders, &battle_rules)
+                    .map_err(|refusal| format!("{refusal:?}"))?;
+                active.tell_opponent(side, OpponentState::OrdersReceived);
+            }
+            let mut log = BattleLog::new();
+            let resolved = active.battle.resolve(&battle_rules, &mut log)?;
+            active.send_turn(resolved.ok_or("both sides gave orders")?, &log, true);
+        }
+        active.seats[1].absent_until = Some(now.after(Duration::from_secs(60)));
+        active.repeat_progress(0);
+        Ok([seen, shown, own].map(frames))
+    }
+
+    #[test]
+    fn frames_do_not_depend_on_the_hidden_values_of_an_opponent() -> TestResult {
+        let [seen, shown, own] = play_against([300, 30, 50, 60, 40, 70])?;
+        let [seen_other, shown_other, own_other] = play_against([301, 31, 51, 61, 41, 71])?;
+        assert_eq!((seen.len(), shown.len()), (8, 4));
+        assert_eq!(seen, seen_other);
+        assert_eq!(shown, shown_other);
+        assert_ne!(own, own_other);
+        Ok(())
     }
 }

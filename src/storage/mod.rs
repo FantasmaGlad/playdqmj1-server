@@ -95,9 +95,15 @@ pub struct MatchRecord {
     pub finished_at_s: u64,
 }
 
+pub type StoredRatings = [Option<i32>; 2];
+
 #[derive(Debug)]
 pub(crate) enum StorageCommand {
-    UpsertPlayer(PlayerUpsert),
+    UpsertPlayer {
+        player: PlayerUpsert,
+        reply: oneshot::Sender<StoredRatings>,
+        ratings: Option<StoredRatings>,
+    },
     RecordMatch {
         record: Box<MatchRecord>,
         reply: oneshot::Sender<RatingOutcome>,
@@ -137,10 +143,19 @@ impl StorageHandle {
         self.retention.track(online);
     }
 
-    pub fn try_upsert_player(&self, record: PlayerUpsert) -> Result<(), ServerError> {
+    pub fn try_upsert_player(
+        &self,
+        player: PlayerUpsert,
+    ) -> Result<oneshot::Receiver<StoredRatings>, ServerError> {
+        let (reply, ratings) = oneshot::channel();
         self.tx
-            .try_send(StorageCommand::UpsertPlayer(record))
-            .map_err(|e| self.health.send_error(&e))
+            .try_send(StorageCommand::UpsertPlayer {
+                player,
+                reply,
+                ratings: None,
+            })
+            .map_err(|e| self.health.send_error(&e))?;
+        Ok(ratings)
     }
 
     pub fn try_record_match(

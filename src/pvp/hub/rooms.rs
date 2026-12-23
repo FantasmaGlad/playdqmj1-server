@@ -1,0 +1,228 @@
+use playdqmj1_core::proto::{
+    MAX_ROOM_PLAYERS, RoomCode, RoomCreate, RoomCreated, RoomJoin, RoomStatus, ServerMessage,
+};
+
+use super::lobby::{Lobby, Position, Room, Stage};
+use super::matchmaking::Pairing;
+use super::{PvpHub, Subject, lock};
+use crate::auth::random_u32;
+use crate::pvp::match_state::{ActiveMatch, Contender};
+use crate::pvp::moment::Moment;
+use crate::pvp::refusal::Refusal;
+use crate::pvp::session::{Session, SessionId, broadcast, encode};
+
+const CODE_DRAWS: usize = 32;
+
+fn status(players: u8, spectators: usize) -> ServerMessage<'static> {
+    ServerMessage::RoomStatus(RoomStatus {
+        players,
+        spectators: u16::try_from(spectators).unwrap_or(u16::MAX),
+    })
+}
+
+fn free_code(lobby: &Lobby) -> Result<RoomCode, Refusal> {
+    for _ in 0..CODE_DRAWS {
+        let code = RoomCode::from_u32_entropy(random_u32()?);
+        if lobby.room(code).is_none() {
+            return Ok(code);
+        }
+    }
+    Err(Refusal::ServerFull)
+}
+
+impl Room {
+    fn announce(&self) {
+        if let Stage::Waiting { host, .. } = &self.stage {
+            let members = self.spectators.iter().chain([&host.session]);
+            broadcast(members, || encode(&status(1, self.spectators.len())));
+        }
+    }
+}
+
+impl ActiveMatch {
+    fn announce_room(&self) {
+        self.send_to_all(&status(MAX_ROOM_PLAYERS, self.spectators.len()));
+    }
+}
+
+impl PvpHub {
+    pub(super) fn create_room(
+        &self,
+        session: &Session,
+        create: &RoomCreate,
+        now: Moment,
+    ) -> Result<(), Refusal> {
+        let league = create.league;
+        let host = Box::new(Contender {
+            session: session.clone(),
+            roster: self.rules.admit(league, &create.team)?,
+        });
+        let mut lobby = self.lobby()?;
+        lobby.ensure_free(session)?;
+        if lobby.waiting_rooms() >= self.limits.max_rooms {
+            return Err(Refusal::ServerFull);
+        }
+        let code = free_code(&lobby)?;
+        let until = now.after(self.limits.room_timeout).instant;
+        self.deadlines.schedule(until, Subject::Room(code))?;
+        let room = Room {
+            league,
+            allow_spectators: create.allow_spectators,
+            spectators: Vec::new(),
+            stage: Stage::Waiting { host, until },
+        };
+        lobby.open_room(code, room);
+        lobby.take_position(session.key_id(), Position::Room(code));
+        session.send(&ServerMessage::RoomCreated(RoomCreated { code, league }));
+        Ok(())
+    }
+
+    pub(super) fn join_room(
+        &self,
+        session: &Session,
+        join: &RoomJoin,
+        now: Moment,
+    ) -> Result<(), Refusal> {
+        let code = join.code;
+        let Some(team) = &join.team else {
+            return self.watch(session, code);
+        };
+        let league = self.lobby()?.room(code).map(|room| room.league);
+        let league = league.ok_or(Refusal::RoomNotFound)?;
+        let guest = Contender {
+            session: session.clone(),
+            roster: self.rules.admit(league, team)?,
+        };
+        let mut lobby = self.lobby()?;
+        lobby.ensure_free(session)?;
+        let same_league = |room: &&Room| room.league == league;
+        let room = lobby.room(code).filter(same_league);
+        let room = room.ok_or(Refusal::RoomNotFound)?;
+        let Stage::Waiting { host, .. } = &room.stage else {
+            return Err(Refusal::RoomFull);
+        };
+        let pairing = Pairing {
+            league,
+            room: Some(code),
+            contenders: [host.as_ref().clone(), guest],
+            spectators: room.spectators.clone(),
+        };
+        let match_id = self.start_match(&mut lobby, pairing, now)?;
+        lobby.change_stage(code, Stage::Playing(match_id));
+        if let Some(room) = lobby.room_mut(code) {
+            room.spectators.clear();
+        }
+        Ok(())
+    }
+
+    fn watch(&self, session: &Session, code: RoomCode) -> Result<(), Refusal> {
+        let mut lobby = self.lobby()?;
+        lobby.ensure_free(session)?;
+        let max_spectators = self.limits.max_spectators;
+        let shared = match lobby.room_mut(code) {
+            None => return Err(Refusal::RoomNotFound),
+            Some(room) if !room.allow_spectators => return Err(Refusal::SpectatorsRefused),
+            Some(room) => match room.stage {
+                Stage::Playing(match_id) => lobby.matches.get(&match_id).cloned(),
+                Stage::Waiting { .. } => {
+                    if room.spectators.len() >= max_spectators {
+                        return Err(Refusal::RoomFull);
+                    }
+                    let league = room.league;
+                    session.send(&ServerMessage::RoomCreated(RoomCreated { code, league }));
+                    room.spectators.push(session.clone());
+                    room.announce();
+                    None
+                }
+            },
+        };
+        if let Some(shared) = shared {
+            let mut active = lock(&shared)?;
+            if active.spectators.len() >= max_spectators {
+                return Err(Refusal::RoomFull);
+            }
+            active.introduce_to([session]);
+            active.spectators.push(session.clone());
+            active.announce_room();
+        }
+        lobby.watching.insert(session.id(), code);
+        Ok(())
+    }
+
+    pub(super) fn stop_watching(lobby: &mut Lobby, session: &Session) -> bool {
+        let Some(code) = lobby.watching.remove(&session.id()) else {
+            return false;
+        };
+        let others = |spectators: &mut Vec<Session>| {
+            spectators.retain(|spectator| spectator.id() != session.id());
+        };
+        let Some(room) = lobby.room_mut(code) else {
+            return true;
+        };
+        if let Stage::Playing(match_id) = room.stage {
+            if let Some(shared) = lobby.matches.get(&match_id)
+                && let Ok(mut active) = lock(shared)
+            {
+                others(&mut active.spectators);
+                active.announce_room();
+            }
+        } else {
+            others(&mut room.spectators);
+            room.announce();
+        }
+        true
+    }
+
+    pub(super) fn leave_room(&self, session: &Session) -> Result<(), Refusal> {
+        let mut lobby = self.lobby()?;
+        if !Self::stop_watching(&mut lobby, session)
+            && let Some(Position::Room(code)) = lobby.position(session.key_id())
+        {
+            close_waiting_room(&mut lobby, code, Some(session.id()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn leave_room_held_by(lobby: &mut Lobby, session: &Session, code: RoomCode) {
+        let held = lobby.room(code).is_some_and(|room| match &room.stage {
+            Stage::Waiting { host, .. } => host.session.id() == session.id(),
+            Stage::Playing(_) => false,
+        });
+        if held {
+            close_waiting_room(lobby, code, Some(session.id()));
+        }
+    }
+
+    pub(super) fn expire_room(lobby: &mut Lobby, code: RoomCode, now: Moment) {
+        let expired = lobby.room(code).is_some_and(|room| match room.stage {
+            Stage::Waiting { until, .. } => until <= now.instant,
+            Stage::Playing(_) => false,
+        });
+        if expired {
+            close_waiting_room(lobby, code, None);
+        }
+    }
+
+    pub(super) fn leave_played_room(lobby: &mut Lobby, code: RoomCode, active: &ActiveMatch) {
+        lobby.close_room(code);
+        for spectator in &active.spectators {
+            lobby.watching.remove(&spectator.id());
+        }
+    }
+}
+
+fn close_waiting_room(lobby: &mut Lobby, code: RoomCode, leaver: Option<SessionId>) {
+    let Some(room) = lobby.close_room(code) else {
+        return;
+    };
+    let mut members = room.spectators;
+    for spectator in &members {
+        lobby.watching.remove(&spectator.id());
+    }
+    if let Stage::Waiting { host, .. } = room.stage {
+        lobby.leave_position(host.session.key_id(), Position::Room(code));
+        members.push(host.session);
+    }
+    let others = members.iter().filter(|member| Some(member.id()) != leaver);
+    broadcast(others, || encode(&Refusal::RoomClosed.answer(0)));
+}

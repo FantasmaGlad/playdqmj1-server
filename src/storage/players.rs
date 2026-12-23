@@ -1,11 +1,17 @@
+use playdqmj1_core::proto::League;
 use rusqlite::{Savepoint, params};
 
 use crate::error::ServerError;
-use crate::storage::PlayerUpsert;
-use crate::storage::results::sql_integer;
+use crate::storage::results::{sql_integer, stored_rating};
+use crate::storage::{PlayerUpsert, StoredRatings};
 
-pub(super) fn record_login(sp: &Savepoint<'_>, p: &PlayerUpsert) -> Result<bool, ServerError> {
-    let ranked_under_another_name = sp
+pub(super) struct Login {
+    pub renamed: bool,
+    pub ratings: StoredRatings,
+}
+
+pub(super) fn record_login(sp: &Savepoint<'_>, p: &PlayerUpsert) -> Result<Login, ServerError> {
+    let renamed = sp
         .prepare_cached(
             "SELECT EXISTS(
                  SELECT 1 FROM players p JOIN league_ratings r ON r.key_id = p.key_id
@@ -24,7 +30,11 @@ pub(super) fn record_login(sp: &Savepoint<'_>, p: &PlayerUpsert) -> Result<bool,
              nickname = excluded.nickname,
              last_seen_s = excluded.last_seen_s",
     )?;
-    Ok(ranked_under_another_name)
+    let rating = |league| stored_rating(sp, league, p.key_id);
+    Ok(Login {
+        renamed,
+        ratings: [rating(League::Vanilla)?, rating(League::Untested)?],
+    })
 }
 
 pub(super) fn register_missing(sp: &Savepoint<'_>, p: &PlayerUpsert) -> Result<(), ServerError> {

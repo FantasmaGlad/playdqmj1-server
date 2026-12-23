@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use playdqmj1_core::proto::MAX_POW_DIFFICULTY;
+use playdqmj1_core::proto::{MAX_POW_DIFFICULTY, ServerName};
 
 use super::{ServerConfig, StorageLocation};
 use crate::error::ServerError;
@@ -52,7 +52,20 @@ macro_rules! number {
     };
 }
 
-static SETTINGS: [Setting; 16] = [
+static SETTINGS: &[Setting] = &[
+    Setting {
+        flag: "--server-name",
+        variable: "PLAYDQMJ1_SERVER_NAME",
+        value: "<host[:port]>",
+        role: "Public name of the server in lowercase, signed by its players, required",
+        kind: Kind::Text {
+            get: |config| Some(config.server_name?.as_str().to_owned()),
+            set: |config, raw| {
+                config.server_name = Some(ServerName::parse(raw).ok()?);
+                Some(())
+            },
+        },
+    },
     Setting {
         flag: "--bind",
         variable: "PLAYDQMJ1_BIND",
@@ -145,8 +158,15 @@ static SETTINGS: [Setting; 16] = [
         flag: "--max-rooms",
         variable: "PLAYDQMJ1_MAX_ROOMS",
         value: "<count>",
-        role: "Waiting rooms and active matches",
+        role: "Private rooms waiting for an opponent",
         kind: Kind::Number(number!(max_rooms, 1, PROCESS_DESCRIPTORS)),
+    },
+    Setting {
+        flag: "--max-matches",
+        variable: "PLAYDQMJ1_MAX_MATCHES",
+        value: "<count>",
+        role: "Matches being played",
+        kind: Kind::Number(number!(max_matches, 1, PROCESS_DESCRIPTORS)),
     },
     Setting {
         flag: "--auth-timeout",
@@ -161,6 +181,20 @@ static SETTINGS: [Setting; 16] = [
         value: "<secs>",
         role: "Delay to submit the orders of a turn",
         kind: Kind::Number(number!(turn_timeout_secs, 1, 3_600)),
+    },
+    Setting {
+        flag: "--resume-timeout",
+        variable: "PLAYDQMJ1_RESUME_TIMEOUT_SECS",
+        value: "<secs>",
+        role: "Delay to return to a match after a disconnection",
+        kind: Kind::Number(number!(resume_timeout_secs, 0, 600)),
+    },
+    Setting {
+        flag: "--room-timeout",
+        variable: "PLAYDQMJ1_ROOM_TIMEOUT_SECS",
+        value: "<secs>",
+        role: "Delay before a room without an opponent is closed",
+        kind: Kind::Number(number!(room_timeout_secs, 1, 86_400)),
     },
     Setting {
         flag: "--send-timeout",
@@ -185,8 +219,7 @@ static SETTINGS: [Setting; 16] = [
     },
 ];
 
-static FIXED: [Number; 9] = [
-    number!(max_queue_size, 1, PROCESS_DESCRIPTORS),
+static FIXED: &[Number] = &[
     number!(max_spectators_per_room, 0, PROCESS_DESCRIPTORS),
     number!(max_frames_per_sec, 1, MAX_FRAMES),
     number!(frame_burst, 1, MAX_FRAMES),
@@ -264,7 +297,7 @@ fn numbers() -> impl Iterator<Item = &'static Number> {
         Kind::Text { .. } => None,
         Kind::Number(number) => Some(number),
     });
-    settable.chain(&FIXED)
+    settable.chain(FIXED)
 }
 
 pub(super) fn check_bounds(config: &ServerConfig) -> Result<(), ServerError> {
@@ -295,7 +328,7 @@ pub(super) fn apply_env(
     config: &mut ServerConfig,
     read: impl Fn(&str) -> Option<OsString>,
 ) -> Result<(), ServerError> {
-    for setting in &SETTINGS {
+    for setting in SETTINGS {
         if let Some(raw) = read(setting.variable) {
             setting.apply(config, setting.variable, raw)?;
         }
@@ -371,6 +404,7 @@ mod tests {
         let usage = usage();
         for (flag, shown) in [
             ("--bind", "[default: 127.0.0.1:8080, env: PLAYDQMJ1_BIND]"),
+            ("--server-name", "required [env: PLAYDQMJ1_SERVER_NAME]"),
             ("--trusted-proxy", "[env: PLAYDQMJ1_TRUSTED_PROXY]"),
             (
                 "--db",

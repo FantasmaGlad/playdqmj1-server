@@ -8,6 +8,9 @@ pub mod pvp;
 pub mod rules;
 pub mod server;
 pub mod storage;
+#[cfg(test)]
+#[path = "../tests/common/tables.rs"]
+mod tables;
 
 pub use config::{ServerConfig, StorageLocation};
 pub use error::ServerError;

@@ -1,27 +1,16 @@
-use std::net::SocketAddr;
+mod common;
+
+use common::{TestResult, start};
 use std::time::Duration;
 
-use playdqmj1_server::{LoadedRules, ServerConfig, ServerInstance, StorageLocation};
+use playdqmj1_server::ServerInstance;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
 const PATIENCE: Duration = Duration::from_secs(5);
 const PARTIAL: &[u8] = b"GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\n";
-
-async fn start(change: impl FnOnce(&mut ServerConfig)) -> TestResult<ServerInstance> {
-    let mut config = ServerConfig {
-        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        admin_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        storage: StorageLocation::InMemory,
-        ..ServerConfig::default()
-    };
-    change(&mut config);
-    Ok(ServerInstance::start(config, LoadedRules::synthetic()?).await?)
-}
 
 async fn wait_for_sockets(server: &ServerInstance, expected: usize) -> TestResult {
     timeout(PATIENCE, async {

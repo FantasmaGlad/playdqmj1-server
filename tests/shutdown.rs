@@ -7,17 +7,14 @@ use std::net::SocketAddr;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use common::{
-    Folder, TestResult, TestWs, close_frame, ended, login, send_client, single_order,
-    start_private, start_ranked, team,
-};
-use futures_util::StreamExt;
+use common::client::{Client, compete, meet, ranked_match};
+use common::{Folder, SERVER_NAME, STURDY, TestResult, attack, start, team};
 use playdqmj1_core::proto::{ClientMessage, MatchEndReason};
-use playdqmj1_core::sim::ActionKind;
+use playdqmj1_server::StorageLocation;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-const PATIENCE: Duration = Duration::from_secs(20);
+const STOP_LIMIT: Duration = Duration::from_secs(20);
 
 struct Process {
     child: Child,
@@ -28,6 +25,7 @@ impl Process {
     fn launch(folder: &Folder) -> TestResult<Self> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_playdqmj1-server"))
             .env_clear()
+            .args(["--server-name", SERVER_NAME])
             .args(["--bind", "127.0.0.1:0", "--admin-bind", "127.0.0.1:0"])
             .args(["--pow-difficulty", "4", "--data-dir"])
             .arg(folder.path())
@@ -64,10 +62,10 @@ impl Drop for Process {
     }
 }
 
-async fn assert_told_of_the_stop(ws: &mut TestWs) -> TestResult {
-    let frame = close_frame(ws).await?.ok_or("close frame")?;
-    assert_eq!(frame.code, CloseCode::Away);
-    assert_eq!(frame.reason.as_str(), "server stopping");
+async fn assert_stopped(client: &mut Client) -> TestResult {
+    let closed = client.closed().await?.ok_or("close frame")?;
+    assert_eq!(closed.code, CloseCode::Away);
+    assert_eq!(closed.reason.as_str(), "server stopping");
     Ok(())
 }
 
@@ -94,44 +92,37 @@ fn one_result() -> Written {
     }
 }
 
-async fn players(addr: SocketAddr) -> TestResult<Vec<TestWs>> {
-    let mut players = Vec::new();
-    for seed in 1..=8 {
-        players.push(login(addr, seed).await?);
-    }
-    Ok(players)
-}
-
 async fn stop_during_three_matches(process: &mut Process, finish_one_first: bool) -> TestResult {
     let address = process.address()?;
-    let mut players = players(address).await?;
+    let mut players = Vec::new();
+    for seed in 1..=8 {
+        players.push(Client::connect(address, seed).await?);
+    }
     let [a, b, c, d, host, guest, spectator, waiting] = players.as_mut_slice() else {
         return Err("eight players".into());
     };
-    let teams = [team(500, 10)?; 2];
+    let teams = [team(STURDY)?; 2];
     if finish_one_first {
-        let match_id = start_ranked(a, b, teams).await?;
-        send_client(b, &ClientMessage::Forfeit { match_id }).await?;
-        for ws in [&mut *a, &mut *b] {
-            assert_eq!(ended(ws).await?.rating_delta_p0, 16);
+        let match_id = compete(a, b, teams).await?.match_id;
+        b.send(&ClientMessage::Forfeit { match_id }).await?;
+        for player in [&mut *a, &mut *b] {
+            assert!(player.ended().await?.ratings.is_some());
         }
     }
-    start_ranked(a, b, teams).await?;
-    let match_id = start_ranked(c, d, teams).await?;
-    let order = single_order(match_id, 0, 0, 4, ActionKind::Attack);
-    send_client(c, &order).await?;
-    start_private(host, guest, Some(spectator)).await?;
+    compete(a, b, teams).await?;
+    let started = compete(c, d, teams).await?;
+    c.give(&attack(started.match_id, 0, 0)?).await?;
+    let (code, _) = meet(host, guest, teams[0]).await?;
+    spectator.join_room(code, None).await?;
+    spectator.started().await?;
     process.terminate()?;
-    for ws in [a, b, c, d, host, guest, spectator] {
-        let end = ended(ws).await?;
-        assert_eq!(
-            (end.winner_side, end.reason),
-            (2, MatchEndReason::Disconnect)
-        );
-        assert_eq!((end.rating_delta_p0, end.rating_delta_p1), (0, 0));
-        assert_told_of_the_stop(ws).await?;
+    for player in [a, b, c, d, host, guest, spectator] {
+        let end = player.ended().await?;
+        assert_eq!((end.winner, end.ratings), (None, None));
+        assert_eq!(end.reason, MatchEndReason::Cancelled);
+        assert_stopped(player).await?;
     }
-    assert_told_of_the_stop(waiting).await?;
+    assert_stopped(waiting).await?;
     assert!(process.child.wait()?.success());
     Ok(())
 }
@@ -142,45 +133,36 @@ async fn a_server_stopped_during_matches_writes_no_result() -> TestResult {
     folder.write_tables()?;
     for round in 0..6 {
         let mut process = Process::launch(&folder)?;
-        timeout(
-            PATIENCE,
-            stop_during_three_matches(&mut process, round == 0),
-        )
-        .await??;
+        let stopped = stop_during_three_matches(&mut process, round == 0);
+        timeout(STOP_LIMIT, stopped).await??;
         assert_eq!(written(&folder)?, one_result(), "{round}");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_result_acquired_before_the_stop_is_written_and_told() -> TestResult {
+async fn a_result_being_written_is_announced_before_the_stop() -> TestResult {
     let folder = Folder::new()?;
-    let server = folder.serve(|_| {}).await?;
-    let addr = server.local_addr();
-    let (mut first, mut second) = (login(addr, 1).await?, login(addr, 2).await?);
-    let match_id = start_ranked(&mut first, &mut second, [team(500, 10)?; 2]).await?;
+    let storage = StorageLocation::File(folder.database());
+    let server = start(|config| config.storage = storage).await?;
+    let teams = [team(STURDY)?; 2];
+    let (mut first, mut second, started) =
+        ranked_match(server.local_addr(), [33, 34], teams).await?;
     server.storage().flush().await?;
     let external = folder.lock_database()?;
-    send_client(&mut second, &ClientMessage::Forfeit { match_id }).await?;
-    timeout(PATIENCE, async {
-        while server.hub().active_match_count() > 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    let match_id = started.match_id;
+    second.send(&ClientMessage::Forfeit { match_id }).await?;
+    first.stays_silent().await?;
     let stopping = tokio::spawn(server.shutdown());
-    let early = timeout(Duration::from_millis(50), first.next()).await;
-    assert!(early.is_err(), "the stop awaits the result: {early:?}");
+    first.stays_silent().await?;
     external.execute_batch("COMMIT")?;
-    for ws in [&mut first, &mut second] {
-        let end = ended(ws).await?;
-        assert_eq!(
-            (end.reason, end.rating_delta_p0),
-            (MatchEndReason::Forfeit, 16)
-        );
-        assert_told_of_the_stop(ws).await?;
+    for player in [&mut first, &mut second] {
+        let end = player.ended().await?;
+        assert_eq!(end.reason, MatchEndReason::Forfeit);
+        assert!(end.ratings.is_some());
+        assert_stopped(player).await?;
     }
-    timeout(PATIENCE, stopping).await???;
+    timeout(STOP_LIMIT, stopping).await???;
     assert_eq!(written(&folder)?, one_result());
     Ok(())
 }

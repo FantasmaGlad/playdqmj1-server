@@ -6,6 +6,8 @@ use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use playdqmj1_core::proto::ServerName;
+
 use crate::error::ServerError;
 use crate::net::peer::is_unicast;
 
@@ -16,11 +18,13 @@ pub const DEFAULT_MAX_TCP_CONNECTIONS: u32 = 30_000;
 pub const DEFAULT_MAX_PER_IP: usize = 16;
 pub const DEFAULT_MAX_PER_KEY: usize = 4;
 pub const DEFAULT_MAX_ROOMS: usize = 8_192;
-pub const DEFAULT_MAX_QUEUE_SIZE: usize = 8_192;
+pub const DEFAULT_MAX_MATCHES: usize = DEFAULT_MAX_CONNECTIONS / 2;
 pub const DEFAULT_MAX_SPECTATORS: usize = 32;
 pub const DEFAULT_POW_DIFFICULTY: u8 = 12;
 pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 45;
+pub const DEFAULT_RESUME_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_ROOM_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_SEND_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
@@ -42,6 +46,7 @@ pub enum StorageLocation {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    pub server_name: Option<ServerName>,
     pub bind_addr: SocketAddr,
     pub admin_bind_addr: SocketAddr,
     pub trusted_proxy: Option<IpAddr>,
@@ -52,11 +57,13 @@ pub struct ServerConfig {
     pub max_per_ip: usize,
     pub max_per_key: usize,
     pub max_rooms: usize,
-    pub max_queue_size: usize,
+    pub max_matches: usize,
     pub max_spectators_per_room: usize,
     pub pow_difficulty: u8,
     pub auth_timeout_secs: u64,
     pub turn_timeout_secs: u64,
+    pub resume_timeout_secs: u64,
+    pub room_timeout_secs: u64,
     pub send_timeout_secs: u64,
     pub header_timeout_secs: u64,
     pub shutdown_timeout_secs: u64,
@@ -72,6 +79,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            server_name: None,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_BIND_PORT),
             admin_bind_addr: SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -85,11 +93,13 @@ impl Default for ServerConfig {
             max_per_ip: DEFAULT_MAX_PER_IP,
             max_per_key: DEFAULT_MAX_PER_KEY,
             max_rooms: DEFAULT_MAX_ROOMS,
-            max_queue_size: DEFAULT_MAX_QUEUE_SIZE,
+            max_matches: DEFAULT_MAX_MATCHES,
             max_spectators_per_room: DEFAULT_MAX_SPECTATORS,
             pow_difficulty: DEFAULT_POW_DIFFICULTY,
             auth_timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS,
             turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
+            resume_timeout_secs: DEFAULT_RESUME_TIMEOUT_SECS,
+            room_timeout_secs: DEFAULT_ROOM_TIMEOUT_SECS,
             send_timeout_secs: DEFAULT_SEND_TIMEOUT_SECS,
             header_timeout_secs: DEFAULT_HEADER_TIMEOUT_SECS,
             shutdown_timeout_secs: DEFAULT_SHUTDOWN_TIMEOUT_SECS,
@@ -105,7 +115,16 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    pub fn public_name(&self) -> Result<ServerName, ServerError> {
+        self.server_name.ok_or_else(|| {
+            ServerError::Config(
+                "missing --server-name or PLAYDQMJ1_SERVER_NAME for the public name".to_string(),
+            )
+        })
+    }
+
     pub fn validate(&self) -> Result<(), ServerError> {
+        self.public_name()?;
         self.validate_addresses()?;
         settings::check_bounds(self)?;
         if usize::try_from(self.max_tcp_connections).is_ok_and(|tcp| tcp < self.max_connections) {
@@ -158,8 +177,41 @@ pub fn information(args: &[OsString]) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn configured(args: &[&str]) -> Result<ServerConfig, ServerError> {
+    fn named() -> ServerConfig {
+        ServerConfig {
+            server_name: ServerName::parse("play.example.test").ok(),
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_public_name_is_required_in_the_form_that_players_sign() -> Result<(), ServerError> {
         let mut cfg = ServerConfig::default();
+        assert!(cfg.validate().is_err());
+        for name in [
+            "Play.example.test",
+            "https://play.example.test",
+            "play.example.test/ws",
+            "[::1]:8080",
+            "play.example.test:0",
+            "play.example.test:80",
+            "play.example.test:443",
+            "",
+        ] {
+            let args = ["--server-name", name].map(OsString::from);
+            assert!(settings::apply_args(&mut cfg, args).is_err(), "{name}");
+        }
+        for name in ["play.example.test", "localhost:8080", "192.0.2.1"] {
+            let args = ["--server-name", name].map(OsString::from);
+            settings::apply_args(&mut cfg, args)?;
+            cfg.validate()?;
+            assert_eq!(cfg.public_name()?.as_str(), name);
+        }
+        Ok(())
+    }
+
+    fn configured(args: &[&str]) -> Result<ServerConfig, ServerError> {
+        let mut cfg = named();
         settings::apply_args(&mut cfg, args.iter().map(OsString::from))?;
         cfg.validate()?;
         Ok(cfg)
