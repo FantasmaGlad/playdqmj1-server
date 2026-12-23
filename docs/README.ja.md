@@ -41,7 +41,13 @@ cargo install --locked --git \
   playdqmj1-server
 ```
 
-サーバーは、[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) がご自身の ROM から取り出したバトル用のテーブルを読み込みます：`DamageTbl.bin`、`TokugiDataTbl.bin`、`EnmyKindTbl.bin`、道具を使う場合は `DamageItemTbl.bin` と `ItemTbl.bin`。リリースにゲームのデータは含まれていません。
+サーバーは、[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) がご自身の ROM から取り出した 9 つのバトル用テーブルを読み込みます。リリースにゲームのデータは含まれていません。`--server-name` は必須です。プレイヤーが開くアドレスのホスト名を指定します。ログインはすべて、この名前に対して署名されます。
+
+```sh
+dqmj1-extract tables game.nds tables
+playdqmj1-server --data-dir tables \
+  --server-name localhost:8080
+```
 
 既定では、ループバックインターフェースだけで待ち受けます。`/ws` と `/api/v1/` の前に TLS 対応のリバースプロキシを置き、`--trusted-proxy` で指定してください。
 

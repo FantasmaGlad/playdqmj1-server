@@ -41,7 +41,13 @@ cargo install --locked --git \
   playdqmj1-server
 ```
 
-Le serveur lit des tables de combat que [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) tire de votre propre ROM : `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, et pour les objets `DamageItemTbl.bin` et `ItemTbl.bin`. Aucune version ne contient de données du jeu.
+Le serveur lit neuf tables de combat que [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) tire de votre propre ROM. Aucune version ne contient de données du jeu. `--server-name` est obligatoire : c’est l’hôte de l’adresse que les joueurs ouvrent, et chaque connexion est signée pour lui.
+
+```sh
+dqmj1-extract tables game.nds tables
+playdqmj1-server --data-dir tables \
+  --server-name localhost:8080
+```
 
 Par défaut, il n'écoute que sur l'interface locale. Placez un proxy inverse avec TLS devant `/ws` et `/api/v1/`, et indiquez-le par `--trusted-proxy`.
 

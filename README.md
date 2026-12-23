@@ -41,7 +41,13 @@ cargo install --locked --git \
   playdqmj1-server
 ```
 
-The server reads battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM: `DamageTbl.bin`, `TokugiDataTbl.bin`, `EnmyKindTbl.bin`, and for items `DamageItemTbl.bin` and `ItemTbl.bin`. No game data is part of a release.
+The server reads nine battle tables that [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) takes from your own ROM. No game data is part of a release. `--server-name` is required: it is the host of the address that players open, and every login is signed for it.
+
+```sh
+dqmj1-extract tables game.nds tables
+playdqmj1-server --data-dir tables \
+  --server-name localhost:8080
+```
 
 By default it listens on the loopback interface only. Put a reverse proxy with TLS in front of `/ws` and `/api/v1/`, and name it with `--trusted-proxy`.
 
