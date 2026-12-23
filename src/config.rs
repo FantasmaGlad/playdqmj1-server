@@ -25,6 +25,7 @@ pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 45;
 pub const DEFAULT_RESUME_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_ROOM_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_REMATCH_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_SEND_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_PING_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 45;
@@ -66,6 +67,7 @@ pub struct ServerConfig {
     pub turn_timeout_secs: u64,
     pub resume_timeout_secs: u64,
     pub room_timeout_secs: u64,
+    pub rematch_timeout_secs: u64,
     pub send_timeout_secs: u64,
     pub ping_interval_secs: u64,
     pub idle_timeout_secs: u64,
@@ -104,6 +106,7 @@ impl Default for ServerConfig {
             turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
             resume_timeout_secs: DEFAULT_RESUME_TIMEOUT_SECS,
             room_timeout_secs: DEFAULT_ROOM_TIMEOUT_SECS,
+            rematch_timeout_secs: DEFAULT_REMATCH_TIMEOUT_SECS,
             send_timeout_secs: DEFAULT_SEND_TIMEOUT_SECS,
             ping_interval_secs: DEFAULT_PING_INTERVAL_SECS,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,

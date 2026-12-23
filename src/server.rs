@@ -163,6 +163,7 @@ const fn hub_limits(config: &ServerConfig) -> HubLimits {
         turn_timeout: Duration::from_secs(config.turn_timeout_secs),
         resume_timeout: Duration::from_secs(config.resume_timeout_secs),
         room_timeout: Duration::from_secs(config.room_timeout_secs),
+        rematch_timeout: Duration::from_secs(config.rematch_timeout_secs),
     }
 }
 

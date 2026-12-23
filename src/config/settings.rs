@@ -221,6 +221,7 @@ static SETTINGS: &[Setting] = &[
 
 static FIXED: &[Number] = &[
     number!(max_spectators_per_room, 0, PROCESS_DESCRIPTORS),
+    number!(rematch_timeout_secs, 1, 600),
     number!(ping_interval_secs, 1, 300),
     number!(idle_timeout_secs, 2, 600),
     number!(max_frames_per_sec, 1, MAX_FRAMES),

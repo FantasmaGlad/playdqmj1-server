@@ -32,9 +32,17 @@ fn free_code(lobby: &Lobby) -> Result<RoomCode, Refusal> {
 
 impl Room {
     fn announce(&self) {
-        if let Stage::Waiting(host) = &self.stage {
-            let members = self.spectators.iter().chain([&host.session]);
-            broadcast(members, || encode(&status(1, self.spectators.len())));
+        let player = self.waiting_player();
+        let members = self.spectators.iter().chain(player);
+        let players = u8::from(player.is_some());
+        broadcast(members, || encode(&status(players, self.spectators.len())));
+    }
+}
+
+impl Lobby {
+    pub(super) fn announce_room(&self, code: RoomCode) {
+        if let Some(room) = self.room(code) {
+            room.announce();
         }
     }
 }
@@ -101,17 +109,26 @@ impl PvpHub {
         let Stage::Waiting(host) = &room.stage else {
             return Err(Refusal::RoomFull);
         };
+        let contenders = [host.as_ref().clone(), guest];
+        self.play_in_room(&mut lobby, code, contenders, now)
+    }
+
+    pub(super) fn play_in_room(
+        &self,
+        lobby: &mut Lobby,
+        code: RoomCode,
+        contenders: [Contender; 2],
+        now: Moment,
+    ) -> Result<(), Refusal> {
+        let room = lobby.room(code).ok_or(Refusal::RoomNotFound)?;
         let pairing = Pairing {
-            league,
+            league: room.league,
             room: Some(code),
-            contenders: [host.as_ref().clone(), guest],
+            contenders,
             spectators: room.spectators.clone(),
         };
-        let match_id = self.start_match(&mut lobby, pairing, now)?;
-        lobby.change_stage(code, Stage::Playing(match_id));
-        if let Some(room) = lobby.room_mut(code) {
-            room.spectators.clear();
-        }
+        let match_id = self.start_match(lobby, pairing, now)?;
+        lobby.change_stage(code, Stage::Playing(match_id), Vec::new());
         Ok(())
     }
 
@@ -124,7 +141,7 @@ impl PvpHub {
             Some(room) if !room.allow_spectators => return Err(Refusal::SpectatorsRefused),
             Some(room) => match room.stage {
                 Stage::Playing(match_id) => lobby.matches.get(&match_id).cloned(),
-                Stage::Waiting(_) => {
+                Stage::Waiting(_) | Stage::Over(_) => {
                     if room.spectators.len() >= max_spectators {
                         return Err(Refusal::RoomFull);
                     }
@@ -184,19 +201,9 @@ impl PvpHub {
     }
 
     pub(super) fn leave_room_held_by(lobby: &mut Lobby, session: &Session, code: RoomCode) {
-        let held = lobby.room(code).is_some_and(|room| match &room.stage {
-            Stage::Waiting(host) => host.session.id() == session.id(),
-            Stage::Playing(_) => false,
-        });
-        if held {
+        let holder = lobby.room(code).and_then(Room::waiting_player);
+        if holder.is_some_and(|holder| holder.id() == session.id()) {
             Self::close_room(lobby, code, Some(session.id()));
-        }
-    }
-
-    pub(super) fn leave_played_room(lobby: &mut Lobby, code: RoomCode, active: &ActiveMatch) {
-        lobby.close_room(code);
-        for spectator in &active.spectators {
-            lobby.watching.remove(&spectator.id());
         }
     }
 
@@ -204,15 +211,15 @@ impl PvpHub {
         let Some(room) = lobby.close_room(code) else {
             return;
         };
-        let mut members = room.spectators;
-        for spectator in &members {
+        for spectator in &room.spectators {
             lobby.watching.remove(&spectator.id());
         }
-        if let Stage::Waiting(host) = room.stage {
-            lobby.leave_position(host.session.key_id(), Position::Room(code));
-            members.push(host.session);
+        let player = room.waiting_player();
+        if let Some(player) = player {
+            lobby.leave_position(player.key_id(), Position::Room(code));
         }
-        let others = members.iter().filter(|member| Some(member.id()) != leaver);
+        let members = room.spectators.iter().chain(player);
+        let others = members.filter(|member| Some(member.id()) != leaver);
         broadcast(others, || encode(&Refusal::RoomClosed.answer(0)));
     }
 }

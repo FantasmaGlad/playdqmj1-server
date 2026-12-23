@@ -89,6 +89,9 @@ impl PvpHub {
             Rating::Unranked
         };
         self.finish(lobby, &active, outcome, &rating);
+        if let Some(code) = active.room {
+            self.keep_room(lobby, code, &mut active, now);
+        }
         Ok(())
     }
 
@@ -146,9 +149,6 @@ impl PvpHub {
         for side in 0..2 {
             let player = active.session(side).key_id();
             lobby.leave_position(player, Position::Match(active.match_id));
-        }
-        if let Some(code) = active.room {
-            Self::leave_played_room(lobby, code, active);
         }
     }
 }

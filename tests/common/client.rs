@@ -201,6 +201,14 @@ impl Client {
         .await
     }
 
+    pub async fn rematch_offered(&mut self) -> TestResult<u64> {
+        self.expect("RematchOffered", |message| match message {
+            ServerMessage::RematchOffered { match_id } => Some(*match_id),
+            _ => None,
+        })
+        .await
+    }
+
     pub async fn join_queue(&mut self, league: League, team: Team) -> TestResult {
         self.send(&ClientMessage::QueueJoin(QueueJoin { league, team }))
             .await

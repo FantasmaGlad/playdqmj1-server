@@ -33,9 +33,17 @@ struct PlayerEntry {
 }
 
 #[derive(Debug)]
+pub(super) struct Rematch {
+    pub match_id: u64,
+    pub sides: [Contender; 2],
+    pub asked: Option<usize>,
+}
+
+#[derive(Debug)]
 pub(super) enum Stage {
     Waiting(Box<Contender>),
     Playing(u64),
+    Over(Box<Rematch>),
 }
 
 #[derive(Debug)]
@@ -56,6 +64,7 @@ pub(super) struct Lobby {
     pub queues: [Option<Contender>; 2],
     rooms: BTreeMap<RoomCode, Room>,
     waiting_rooms: usize,
+    kept_rooms: BTreeMap<u64, RoomCode>,
     pub matches: BTreeMap<u64, SharedMatch>,
     pub deadlines: Deadlines,
     pub stopping: bool,
@@ -72,6 +81,7 @@ impl Lobby {
             queues: [None, None],
             rooms: BTreeMap::new(),
             waiting_rooms: 0,
+            kept_rooms: BTreeMap::new(),
             matches: BTreeMap::new(),
             deadlines: Deadlines::new(sooner_deadline),
             stopping: false,
@@ -128,10 +138,15 @@ impl Lobby {
         }
     }
 
-    pub fn ensure_free(&self, session: &Session) -> Result<(), Refusal> {
+    pub fn ensure_open(&self) -> Result<(), Refusal> {
         if self.stopping {
             return Err(Refusal::Draining);
         }
+        Ok(())
+    }
+
+    pub fn ensure_free(&self, session: &Session) -> Result<(), Refusal> {
+        self.ensure_open()?;
         let watching = self.watching.contains_key(&session.id());
         if watching || self.position(session.key_id()).is_some() {
             return Err(Refusal::AlreadyEngaged);
@@ -172,6 +187,14 @@ impl Lobby {
         self.waiting_rooms
     }
 
+    pub fn kept_rooms(&self) -> usize {
+        self.kept_rooms.len()
+    }
+
+    pub fn kept_room(&self, match_id: u64) -> Option<RoomCode> {
+        self.kept_rooms.get(&match_id).copied()
+    }
+
     pub fn room(&self, code: RoomCode) -> Option<&Room> {
         self.rooms.get(&code)
     }
@@ -181,29 +204,48 @@ impl Lobby {
     }
 
     pub fn open_room(&mut self, code: RoomCode, room: Room) {
-        self.waiting_rooms += usize::from(room.is_waiting());
-        if let Some(replaced) = self.rooms.insert(code, room) {
-            self.waiting_rooms -= usize::from(replaced.is_waiting());
+        self.close_room(code);
+        match &room.stage {
+            Stage::Waiting(_) => self.waiting_rooms += 1,
+            Stage::Playing(_) => {}
+            Stage::Over(rematch) => {
+                self.kept_rooms.insert(rematch.match_id, code);
+            }
         }
-    }
-
-    pub fn change_stage(&mut self, code: RoomCode, stage: Stage) {
-        if let Some(mut room) = self.close_room(code) {
-            room.stage = stage;
-            self.open_room(code, room);
-        }
+        self.rooms.insert(code, room);
     }
 
     pub fn close_room(&mut self, code: RoomCode) -> Option<Room> {
         let room = self.rooms.remove(&code)?;
         self.deadlines.clear(Subject::Room(code));
-        self.waiting_rooms -= usize::from(room.is_waiting());
+        match &room.stage {
+            Stage::Waiting(_) => self.waiting_rooms -= 1,
+            Stage::Playing(_) => {}
+            Stage::Over(rematch) => {
+                self.kept_rooms.remove(&rematch.match_id);
+            }
+        }
         Some(room)
+    }
+
+    pub fn change_stage(&mut self, code: RoomCode, stage: Stage, spectators: Vec<Session>) {
+        if let Some(room) = self.close_room(code) {
+            let changed = Room {
+                spectators,
+                stage,
+                ..room
+            };
+            self.open_room(code, changed);
+        }
     }
 }
 
 impl Room {
-    const fn is_waiting(&self) -> bool {
-        matches!(self.stage, Stage::Waiting(_))
+    pub fn waiting_player(&self) -> Option<&Session> {
+        match &self.stage {
+            Stage::Waiting(host) => Some(&host.session),
+            Stage::Playing(_) => None,
+            Stage::Over(rematch) => Some(&rematch.sides[rematch.asked?].session),
+        }
     }
 }

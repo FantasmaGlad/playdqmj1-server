@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use playdqmj1_core::proto::{
-    ClientMessage, Incoming, KeyId, League, MatchEndReason, MatchEnded, MatchStarted, Nickname,
-    OrderList, QueueJoin, RoomCode, RoomCreate, RoomJoin, ServerMessage, SignatureAlgorithm,
-    SubmitOrders, Team, decode_server_frame,
+    ClientMessage, ErrorDetail, Incoming, KeyId, League, MatchEndReason, MatchEnded, MatchStarted,
+    Nickname, OrderList, ProtocolErrorCode, QueueJoin, RoomCode, RoomCreate, RoomJoin,
+    ServerMessage, SignatureAlgorithm, SubmitOrders, Team, decode_server_frame,
 };
 use playdqmj1_core::sim::{
     ActionKind, BattleOrder, BattleWinner, FighterStats, Inventory, MonsterOrigin, TeamMember,
@@ -23,6 +23,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const TURN: Duration = Duration::from_secs(45);
 const RESUME: Duration = Duration::from_secs(60);
+const REMATCH: Duration = Duration::from_secs(60);
 
 struct Bench {
     hub: PvpHub,
@@ -44,6 +45,7 @@ impl Bench {
             turn_timeout: TURN,
             resume_timeout,
             room_timeout: Duration::from_secs(600),
+            rematch_timeout: REMATCH,
         };
         let (storage, commands) = StorageHandle::unserved(16);
         let rules = Arc::new(LoadedRules::from_files(synthetic())?);
@@ -71,25 +73,29 @@ impl Bench {
 
     fn private_match(&self, now: Moment) -> TestResult<(Peer, Peer, RoomCode, MatchStarted)> {
         let (mut host, mut guest) = (self.enter(1)?, self.enter(2)?);
+        let (code, started) = self.meet(&mut host, &mut guest, now)?;
+        Ok((host, guest, code, started))
+    }
+
+    fn meet(
+        &self,
+        host: &mut Peer,
+        guest: &mut Peer,
+        now: Moment,
+    ) -> TestResult<(RoomCode, MatchStarted)> {
         let create = ClientMessage::RoomCreate(RoomCreate {
             league: League::Untested,
             allow_spectators: true,
             team: team()?,
         });
         self.hub.handle(&host.session, &create, now);
-        let created = host.next()?;
-        let ServerMessage::RoomCreated(room) = message(&created)? else {
-            return Err("expected RoomCreated".into());
-        };
+        let code = host.room_created()?;
         let team = Some(team()?);
-        let join = ClientMessage::RoomJoin(RoomJoin {
-            code: room.code,
-            team,
-        });
+        let join = ClientMessage::RoomJoin(RoomJoin { code, team });
         self.hub.handle(&guest.session, &join, now);
         let started = host.started()?;
         guest.started()?;
-        Ok((host, guest, room.code, started))
+        Ok((code, started))
     }
 
     fn strike(&self, peer: &Peer, match_id: u64, turn: u16, side: u8, now: Moment) -> TestResult {
@@ -119,6 +125,15 @@ impl Peer {
         Ok(self.frames.try_recv()?)
     }
 
+    fn room_created(&mut self) -> TestResult<RoomCode> {
+        loop {
+            let frame = self.next()?;
+            if let ServerMessage::RoomCreated(created) = message(&frame)? {
+                return Ok(created.code);
+            }
+        }
+    }
+
     fn started(&mut self) -> TestResult<MatchStarted> {
         loop {
             let frame = self.next()?;
@@ -126,6 +141,25 @@ impl Peer {
                 return Ok(started);
             }
         }
+    }
+
+    fn offers(&mut self) -> Vec<u64> {
+        let mut offers = Vec::new();
+        while let Ok(frame) = self.frames.try_recv() {
+            if let Ok(ServerMessage::RematchOffered { match_id }) = message(&frame) {
+                offers.push(match_id);
+            }
+        }
+        offers
+    }
+
+    fn refusal(&mut self) -> Option<(ProtocolErrorCode, ErrorDetail)> {
+        while let Ok(frame) = self.frames.try_recv() {
+            if let Ok(ServerMessage::Error(error)) = message(&frame) {
+                return Some((error.code, error.detail));
+            }
+        }
+        None
     }
 
     fn ended(&mut self) -> Option<MatchEnded> {
@@ -368,6 +402,71 @@ fn a_match_and_a_room_hold_one_deadline_however_busy_they_are() -> TestResult {
     let left = Subject::Match(started.match_id);
     assert_eq!(lobby.deadlines.take_due(last), Some(left));
     assert_eq!(lobby.deadlines.next(), None);
+    drop(lobby);
+    Ok(())
+}
+
+const ROOM_CLOSED: Option<(ProtocolErrorCode, ErrorDetail)> =
+    Some((ProtocolErrorCode::RoomNotFound, ErrorDetail::Other(1)));
+
+#[test]
+fn a_player_who_asked_and_leaves_closes_the_room() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
+    for leave in [
+        (|hub, host, now| hub.handle(host, &ClientMessage::RoomLeave, now))
+            as fn(&PvpHub, &Session, Moment),
+        PvpHub::disconnect,
+    ] {
+        let (code, started) = bench.meet(&mut host, &mut guest, now)?;
+        let mut witness = bench.enter(3)?;
+        let watch = ClientMessage::RoomJoin(RoomJoin { code, team: None });
+        bench.hub.handle(&witness.session, &watch, now);
+        let match_id = started.match_id;
+        let hub = &bench.hub;
+        hub.handle(&guest.session, &ClientMessage::Forfeit { match_id }, now);
+        for _ in 0..2 {
+            hub.handle(&host.session, &ClientMessage::Rematch { match_id }, now);
+        }
+        assert_eq!(guest.offers(), [match_id]);
+        let elsewhere = bench.enter(1)?;
+        hub.disconnect(&elsewhere.session, now);
+        assert_eq!(hub.lobby()?.kept_room(match_id), Some(code));
+        leave(hub, &host.session, now);
+        assert_eq!(witness.refusal(), ROOM_CLOSED);
+        hub.handle(&guest.session, &ClientMessage::Rematch { match_id }, now);
+        let refused = guest.refusal().map(|(code, _)| code);
+        assert_eq!(refused, Some(ProtocolErrorCode::NotInMatch));
+        assert_eq!(hub.lobby()?.deadlines.next(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn rooms_kept_for_a_rematch_are_limited_and_expire() -> TestResult {
+    let bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut host, mut guest) = (bench.enter(1)?, bench.enter(2)?);
+    let mut matches = Vec::new();
+    for _ in 0..10 {
+        let (_, started) = bench.meet(&mut host, &mut guest, now)?;
+        let match_id = started.match_id;
+        let forfeit = ClientMessage::Forfeit { match_id };
+        bench.hub.handle(&guest.session, &forfeit, now);
+        matches.push(match_id);
+    }
+    assert_eq!(bench.hub.lobby()?.kept_rooms(), 8);
+    let ask = |match_id| ClientMessage::Rematch { match_id };
+    bench.hub.handle(&host.session, &ask(matches[7]), now);
+    bench.hub.handle(&guest.session, &ask(matches[8]), now);
+    let refused = guest.refusal().map(|(code, _)| code);
+    assert_eq!(refused, Some(ProtocolErrorCode::NotInMatch));
+    bench.hub.expire(now.after(REMATCH));
+    assert_eq!(host.refusal(), ROOM_CLOSED);
+    let lobby = bench.hub.lobby()?;
+    assert_eq!((lobby.kept_rooms(), lobby.deadlines.next()), (0, None));
+    assert_eq!(lobby.position(host.session.key_id()), None);
     drop(lobby);
     Ok(())
 }

@@ -19,6 +19,7 @@ mod deadlines;
 mod lobby;
 mod matchmaking;
 mod play;
+mod rematch;
 mod rooms;
 mod settlement;
 mod stop;
@@ -38,6 +39,7 @@ pub struct HubLimits {
     pub turn_timeout: Duration,
     pub resume_timeout: Duration,
     pub room_timeout: Duration,
+    pub rematch_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -156,7 +158,7 @@ impl PvpHub {
             ClientMessage::SubmitOrders(submit) => self.submit_orders(session, submit, now),
             ClientMessage::Forfeit { match_id } => self.forfeit(session, *match_id, now),
             ClientMessage::Resume { match_id } => self.resume(session, *match_id),
-            ClientMessage::Rematch { .. } => Err(Refusal::NotInMatch),
+            ClientMessage::Rematch { match_id } => self.ask_rematch(session, *match_id, now),
             ClientMessage::Auth(_) => Err(Refusal::RepeatedLogin),
             ClientMessage::Ping { seq } => {
                 session.send(&ServerMessage::Pong {
