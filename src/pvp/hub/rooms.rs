@@ -55,7 +55,7 @@ impl Lobby {
 }
 
 impl ActiveMatch {
-    fn announce_room(&self) {
+    pub(super) fn announce_room(&self) {
         self.send_to_all(&status(MAX_ROOM_PLAYERS, self.spectators.len()));
     }
 }

@@ -107,6 +107,9 @@ impl PvpHub {
             active.introduce(side, false);
         }
         active.introduce_to(&active.spectators);
+        if active.room.is_some() {
+            active.announce_room();
+        }
         lobby.matches.insert(match_id, Arc::new(Mutex::new(active)));
         let first = turn_deadline.instant;
         lobby.deadlines.set(Subject::Match(match_id), first);

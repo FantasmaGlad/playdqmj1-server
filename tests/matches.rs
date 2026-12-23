@@ -112,7 +112,9 @@ async fn a_private_match_is_unranked_and_shown_to_its_spectators() -> TestResult
         assert_eq!(seen.board.allies(), []);
         assert_eq!(seen.board.foes().len(), 2);
     }
-    assert_eq!(host.room_members().await?, (2, 2));
+    for spectators in 1..=2 {
+        assert_eq!(host.room_members().await?, (2, spectators));
+    }
     let id = started.match_id;
     for (player, side) in [(&mut host, 0), (&mut guest, 1)] {
         player.give(&attack(id, 0, side)?).await?;
@@ -202,7 +204,7 @@ async fn a_spectator_who_leaves_is_no_longer_counted_and_may_play() -> TestResul
     cut.join_room(code, None).await?;
     cut.started().await?;
     drop(cut);
-    for spectators in [1, 0, 1, 0] {
+    for spectators in [0, 1, 0, 1, 0] {
         assert_eq!(host.room_members().await?, (2, spectators));
     }
     server.shutdown().await?;
