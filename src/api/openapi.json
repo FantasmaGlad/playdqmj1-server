@@ -1096,6 +1096,194 @@
           }
         }
       }
+    },
+    "/api/v1/matches/{matchId}/seed": {
+      "parameters": [
+        {
+          "in": "header",
+          "name": "If-None-Match",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "in": "path",
+          "name": "matchId",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "description": "Number of the match, as announced when the match starts."
+        }
+      ],
+      "get": {
+        "operationId": "getMatchSeed",
+        "summary": "Read the seed of a match once it is public.",
+        "responses": {
+          "200": {
+            "description": "Successful read.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimit-Policy"
+              },
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchSeed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/400"
+          },
+          "404": {
+            "$ref": "#/components/responses/404"
+          },
+          "405": {
+            "$ref": "#/components/responses/405"
+          },
+          "413": {
+            "$ref": "#/components/responses/413"
+          },
+          "429": {
+            "$ref": "#/components/responses/429"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "503": {
+            "$ref": "#/components/responses/503"
+          },
+          "304": {
+            "$ref": "#/components/responses/Unchanged"
+          }
+        },
+        "description": "The seed fixes the draws of the match. Its commitment, announced when the match starts, is recomputed here from the seed and the number of the match. The seed of a match is public at least 24 hours after its end, and for a match of a room, after the end of the last rematch. With the default settings, that is at most 27 hours and 30 minutes after the start of a match of the queue and 66 hours after the start of a match of a room, plus the time during which the server is stopped. Until then, the response is the 404 of an unknown match. A seed is computed from the number alone: a response 200 does not prove that a match with this number was played. Only the commitment that its players received does."
+      },
+      "head": {
+        "operationId": "headMatchSeed",
+        "summary": "Read response headers only.",
+        "responses": {
+          "200": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "400": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "404": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "405": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "413": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "429": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "500": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "503": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          },
+          "304": {
+            "description": "Same status as GET without a response body.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/Access-Control-Allow-Origin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/Access-Control-Expose-Headers"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1352,6 +1540,32 @@
           },
           "nextCursor": {
             "const": null
+          }
+        },
+        "additionalProperties": false
+      },
+      "MatchSeed": {
+        "type": "object",
+        "required": [
+          "matchId",
+          "seed",
+          "commitment"
+        ],
+        "properties": {
+          "matchId": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "seed": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Seed of the match."
+          },
+          "commitment": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Commitment to the seed, equal to the one announced when the match starts."
           }
         },
         "additionalProperties": false

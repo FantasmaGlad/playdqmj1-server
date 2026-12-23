@@ -1,6 +1,7 @@
 mod admin;
 mod boards;
 mod response;
+mod seeds;
 mod status;
 
 use std::net::{IpAddr, SocketAddr};
@@ -133,6 +134,9 @@ impl Api {
         }
         if query.is_some() {
             return Err(Problem::INVALID);
+        }
+        if let Some(match_id) = seeds::requested_match(path) {
+            return seeds::respond(match_id, headers, &self.storage);
         }
         match path {
             "/api/v1" | "/api/v1/" => Ok(Document::new(Bytes::from_static(

@@ -73,6 +73,14 @@ pub(super) fn hex128(bytes: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
+pub(super) fn hex256(bytes: &[u8; 32]) -> String {
+    let mut text = String::with_capacity(2 * bytes.len());
+    for half in bytes.as_chunks::<16>().0 {
+        text.push_str(&hex128(*half));
+    }
+    text
+}
+
 impl Document {
     pub fn json(value: &impl Serialize) -> Result<Self> {
         let bytes = serde_json::to_vec(value).map_err(|err| {
