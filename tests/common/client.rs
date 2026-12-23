@@ -6,11 +6,10 @@ use futures_util::{SinkExt, StreamExt};
 use playdqmj1_core::proto::{
     AuthAccepted, AuthClaims, Board, ClientAuth, ClientMessage, Incoming, KeyId, League,
     MAX_CLIENT_FRAME, MatchEnded, MatchStarted, Nickname, OPTIONAL_KIND, OpponentState,
-    ProtocolErrorFrame, QueueJoin, RoomCode, RoomCreate, RoomJoin, ServerHello, ServerMessage,
-    ServerName, SignatureAlgorithm, TURN_DIGEST_LEN, Team, TurnResolved, Version,
-    build_auth_transcript, decode_server_frame, encode_client_frame, solve_pow,
+    ProtocolErrorFrame, QueueJoin, RoomCode, RoomCreate, RoomJoin, SEED_LEN, ServerHello,
+    ServerMessage, ServerName, ShownEvent, SignatureAlgorithm, TURN_DIGEST_LEN, Team, TurnResolved,
+    Version, build_auth_transcript, decode_server_frame, encode_client_frame, solve_pow,
 };
-use playdqmj1_core::sim::LogEvent;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -35,7 +34,7 @@ pub struct Turn {
     pub digest: [u8; TURN_DIGEST_LEN],
     pub next_deadline_ms: Option<u64>,
     pub board: Board,
-    pub events: Vec<LogEvent>,
+    pub events: Vec<ShownEvent>,
 }
 
 impl From<&TurnResolved<'_>> for Turn {
@@ -162,6 +161,14 @@ impl Client {
     pub async fn ended(&mut self) -> TestResult<MatchEnded> {
         self.expect("MatchEnded", |message| match message {
             ServerMessage::MatchEnded(ended) => Some(*ended),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn seed(&mut self) -> TestResult<(u64, [u8; SEED_LEN])> {
+        self.expect("SeedPublished", |message| match message {
+            ServerMessage::SeedPublished { match_id, seed } => Some((*match_id, *seed)),
             _ => None,
         })
         .await

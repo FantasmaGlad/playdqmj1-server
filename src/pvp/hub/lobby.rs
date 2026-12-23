@@ -5,6 +5,7 @@ use playdqmj1_core::proto::{KeyId, League, RoomCode};
 use tokio::sync::Notify;
 
 use super::deadlines::{Deadlines, Subject};
+use super::series::Series;
 use crate::pvp::match_state::{Contender, SharedMatch};
 use crate::pvp::refusal::Refusal;
 use crate::pvp::session::{Session, SessionId};
@@ -27,8 +28,9 @@ pub(super) enum Position {
 
 #[derive(Debug, Default)]
 struct PlayerEntry {
-    sessions: usize,
+    sessions: Vec<SessionId>,
     position: Option<Position>,
+    last_room: Option<RoomCode>,
     ratings: KnownRatings,
 }
 
@@ -37,6 +39,12 @@ pub(super) struct Rematch {
     pub match_id: u64,
     pub sides: [Contender; 2],
     pub asked: Option<usize>,
+}
+
+impl Rematch {
+    pub fn players(&self) -> [KeyId; 2] {
+        self.sides.each_ref().map(|side| side.session.key_id())
+    }
 }
 
 #[derive(Debug)]
@@ -52,6 +60,7 @@ pub(super) struct Room {
     pub allow_spectators: bool,
     pub spectators: Vec<Session>,
     pub stage: Stage,
+    pub series: Series,
 }
 
 #[derive(Debug)]
@@ -102,16 +111,27 @@ impl Lobby {
 
     pub fn enter(&mut self, session: &Session) {
         self.sessions.insert(session.id(), session.clone());
-        self.players.entry(session.key_id()).or_default().sessions += 1;
+        let entry = self.players.entry(session.key_id()).or_default();
+        entry.sessions.push(session.id());
     }
 
     pub fn exit(&mut self, session: &Session) {
         if self.sessions.remove(&session.id()).is_some()
             && let Some(entry) = self.players.get_mut(&session.key_id())
         {
-            entry.sessions -= 1;
+            entry.sessions.retain(|&id| id != session.id());
         }
         self.forget_if_unused(session.key_id());
+    }
+
+    pub fn sessions_of(&self, player: KeyId) -> impl Iterator<Item = &Session> {
+        let entry = self.players.get(&player);
+        let ids = entry.map_or(&[][..], |entry| &entry.sessions);
+        ids.iter().filter_map(|id| self.sessions.get(id))
+    }
+
+    pub fn last_room(&self, player: KeyId) -> Option<RoomCode> {
+        self.players.get(&player)?.last_room
     }
 
     pub fn position(&self, player: KeyId) -> Option<Position> {
@@ -131,8 +151,19 @@ impl Lobby {
         self.forget_if_unused(player);
     }
 
+    fn forget_room(&mut self, player: KeyId, code: RoomCode) {
+        if let Some(entry) = self.players.get_mut(&player)
+            && entry.last_room == Some(code)
+        {
+            entry.last_room = None;
+        }
+        self.forget_if_unused(player);
+    }
+
     fn forget_if_unused(&mut self, player: KeyId) {
-        let unused = |entry: &PlayerEntry| entry.sessions == 0 && entry.position.is_none();
+        let unused = |entry: &PlayerEntry| {
+            entry.sessions.is_empty() && entry.position.is_none() && entry.last_room.is_none()
+        };
         if self.players.get(&player).is_some_and(unused) {
             self.players.remove(&player);
         }
@@ -222,6 +253,9 @@ impl Lobby {
             Stage::Playing(_) => {}
             Stage::Over(rematch) => {
                 self.kept_rooms.insert(rematch.match_id, code);
+                for player in rematch.players() {
+                    self.players.entry(player).or_default().last_room = Some(code);
+                }
             }
         }
         self.rooms.insert(code, room);
@@ -235,6 +269,9 @@ impl Lobby {
             Stage::Playing(_) => {}
             Stage::Over(rematch) => {
                 self.kept_rooms.remove(&rematch.match_id);
+                for player in rematch.players() {
+                    self.forget_room(player, code);
+                }
             }
         }
         Some(room)
@@ -259,5 +296,12 @@ impl Room {
             Stage::Playing(_) => None,
             Stage::Over(rematch) => Some(&rematch.sides[rematch.asked?].session),
         }
+    }
+}
+
+#[cfg(test)]
+impl Lobby {
+    pub fn known_players(&self) -> usize {
+        self.players.len()
     }
 }

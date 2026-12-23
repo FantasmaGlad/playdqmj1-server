@@ -61,7 +61,7 @@ Then add four kinds of files that no release holds:
 | :--- | :--- |
 | `/etc/nginx/certs/origin.pem`, `origin.key` | Certificate of the server and its key |
 | `/etc/nginx/certs/cloudflare-origin-pull-ca.pem` | Cloudflare origin pull authority. A client without a certificate of this authority is refused |
-| `/srv/playdqmj1/data/*.bin` | Extracted battle tables |
+| `/srv/playdqmj1/data/*.bin` | The sixteen extracted battle tables. The server does not start without one of them, and names it in its journal. Add those that a new version needs before its installation |
 | `/etc/playdqmj1/server.env` | At least `PLAYDQMJ1_SERVER_NAME=` and the name of the game, for example `play.example.org`. It is required, see [Settings](#settings) |
 
 ## Update of the files

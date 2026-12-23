@@ -1,7 +1,9 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use playdqmj1_server::auth::Player;
 use playdqmj1_server::proto::{
     COMMITMENT_LEN, ClientMessage, ErrorDetail, Incoming, KeyId, MatchEnded, MatchStarted,
-    Nickname, OrderList, ProtocolErrorCode, RoomCode, SPECTATOR_SIDE, ServerMessage,
+    Nickname, OrderList, ProtocolErrorCode, RoomCode, SEED_LEN, SPECTATOR_SIDE, ServerMessage,
     SignatureAlgorithm, SubmitOrders, decode_server_frame, verify_seed,
 };
 use playdqmj1_server::pvp::{Moment, PvpHub, Session};
@@ -15,7 +17,6 @@ struct Seat {
     match_id: u64,
     side: u8,
     turn: u16,
-    commitment: [u8; COMMITMENT_LEN],
     allies: Vec<MonsterView>,
     foes: Vec<FoeView>,
     ordered: bool,
@@ -31,6 +32,8 @@ pub struct Peer {
     seat: Option<Seat>,
     watched: Option<u64>,
     ended: u64,
+    sealed: BTreeMap<u64, [u8; COMMITMENT_LEN]>,
+    revealed: BTreeSet<u64>,
 }
 
 impl Peer {
@@ -54,6 +57,8 @@ impl Peer {
             seat: None,
             watched: None,
             ended: 0,
+            sealed: BTreeMap::new(),
+            revealed: BTreeSet::new(),
         };
         peer.read();
         peer
@@ -122,6 +127,7 @@ impl Peer {
                 }
             }
             ServerMessage::MatchEnded(ended) => self.end(ended),
+            ServerMessage::SeedPublished { match_id, seed } => self.reveal(*match_id, seed),
             ServerMessage::Error(error) => {
                 self.submitted = None;
                 let unwritten = error.detail == ErrorDetail::Other(UNWRITTEN_RATING);
@@ -134,6 +140,8 @@ impl Peer {
 
     fn start(&mut self, started: &MatchStarted) {
         self.queued = false;
+        self.sealed
+            .insert(started.match_id, started.seed_commitment);
         if started.your_side == SPECTATOR_SIDE {
             assert_eq!(started.board.allies(), []);
             self.watched = Some(started.match_id);
@@ -145,7 +153,6 @@ impl Peer {
             match_id: started.match_id,
             side: started.your_side,
             turn: started.turn,
-            commitment: started.seed_commitment,
             allies: started.board.allies().to_vec(),
             foes: started.board.foes().to_vec(),
             ordered: false,
@@ -171,8 +178,16 @@ impl Peer {
             self.watched = None;
         } else if let Some(seat) = self.seat.take() {
             assert_eq!(seat.match_id, ended.match_id);
-            let revealed = verify_seed(ended.match_id, &ended.seed, &seat.commitment);
-            assert!(revealed.is_ok(), "{revealed:?}");
+        }
+    }
+
+    fn reveal(&mut self, match_id: u64, seed: &[u8; SEED_LEN]) {
+        assert!(self.revealed.insert(match_id), "a seed is published once");
+        let held = self.seat.as_ref().map(|seat| seat.match_id);
+        assert_ne!(held, Some(match_id), "a seed is published after the match");
+        if let Some(commitment) = self.sealed.get(&match_id) {
+            let checked = verify_seed(match_id, seed, commitment);
+            assert!(checked.is_ok(), "{checked:?}");
         }
     }
 }

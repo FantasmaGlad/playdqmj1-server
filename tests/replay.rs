@@ -4,13 +4,15 @@ use common::client::Client;
 use common::tables::{FIREBALL, FIREBALL_COST, HERB};
 use common::{TestResult, member, rules, start};
 use playdqmj1_core::proto::{
-    Board, ClientMessage, Events, League, MatchEndReason, OrderList, SubmitOrders, Team, seed_turn,
-    turn_digest,
+    Board, ClientMessage, DigestKey, Events, League, MatchEndReason, OrderList, ProtocolErrorCode,
+    SEED_LEN, ShownEvent, SubmitOrders, TURN_DIGEST_LEN, Team, seed_turn, turn_digest, verify_seed,
 };
 use playdqmj1_core::sim::{
     ActionKind, BattleLog, BattleMode, BattleOrder, BattlePrng, BattleState, Inventory, ItemStack,
     item_slot, resolve_turn,
 };
+use playdqmj1_server::LoadedRules;
+use playdqmj1_server::pvp::{Battle, MatchSecrets};
 
 struct Dice(u64);
 
@@ -57,6 +59,55 @@ fn choose(board: &Board, side: u8, herbs: &mut u8, dice: &mut Dice) -> Vec<Battl
     orders
 }
 
+struct PlayedTurn {
+    orders: [Vec<BattleOrder>; 2],
+    digest: [u8; TURN_DIGEST_LEN],
+    boards: [Board; 3],
+    events: [Vec<ShownEvent>; 3],
+}
+
+fn replay(
+    rules: &LoadedRules,
+    teams: &[Team; 2],
+    match_id: u64,
+    seed: [u8; SEED_LEN],
+    played: &[PlayedTurn],
+) -> TestResult<BattleState> {
+    const KEY: DigestKey = DigestKey([0x5C; 32]);
+    let rosters = [
+        rules.admit(League::Untested, &teams[0])?,
+        rules.admit(League::Untested, &teams[1])?,
+    ];
+    let [first, second] = &rosters;
+    let sides = [first.spec(), second.spec()];
+    let mut state = BattleState::start(BattleMode::WifiSynced, BattlePrng::default(), sides)?;
+    let secrets = MatchSecrets::new(seed, KEY);
+    let mut battle = Battle::start(match_id, secrets, [first, second])?;
+    let battle_rules = rules.battle()?;
+    let mut log = BattleLog::new();
+    for turn in played {
+        for (side, orders) in turn.orders.iter().enumerate() {
+            let orders = OrderList::new(orders)?;
+            let submitted = battle.submit(side, battle.turn(), orders, &battle_rules);
+            submitted.map_err(|refusal| format!("{refusal:?}"))?;
+        }
+        seed_turn(&mut state, match_id, &seed);
+        let summary = resolve_turn(&mut state, &turn.orders.concat(), &battle_rules, &mut log)?;
+        for (side, events) in (0..).zip(&turn.events) {
+            let shown: Vec<_> = Events::new(log.as_slice(), side)?.iter().collect();
+            assert_eq!(shown, *events);
+        }
+        let digest = |key| turn_digest(&key, match_id, summary.turn, summary.digest);
+        let resolved = battle.resolve(&battle_rules, &mut log)?.ok_or("orders")?;
+        assert_eq!(resolved.digest, digest(KEY));
+        assert_ne!(turn.digest, digest(DigestKey(seed)));
+        for (viewer, board) in [Some(0), Some(1), None].into_iter().zip(&turn.boards) {
+            assert_eq!(battle.board(viewer)?, *board);
+        }
+    }
+    Ok(state)
+}
+
 #[tokio::test]
 async fn the_revealed_seed_and_the_orders_replay_every_turn() -> TestResult {
     let server = start(|_| {}).await?;
@@ -86,7 +137,7 @@ async fn the_revealed_seed_and_the_orders_replay_every_turn() -> TestResult {
         let mut played = Vec::new();
         loop {
             let turn = u16::try_from(played.len())?;
-            let mut plan = Vec::new();
+            let mut plan = [Vec::new(), Vec::new()];
             for (side, player) in [(0u8, &mut host), (1, &mut guest)] {
                 let at = usize::from(side);
                 let orders = choose(&boards[at], side, &mut herbs[at], &mut dice);
@@ -96,14 +147,19 @@ async fn the_revealed_seed_and_the_orders_replay_every_turn() -> TestResult {
                     orders: OrderList::new(&orders)?,
                 };
                 player.give(&ClientMessage::SubmitOrders(submit)).await?;
-                plan.extend(orders);
+                plan[at] = orders;
             }
             let (seen, other) = (host.turn().await?, guest.turn().await?);
             let shown = witness.turn().await?;
             boards = [seen.board, other.board];
             assert_eq!([other.digest, shown.digest], [seen.digest; 2]);
             let over = seen.next_deadline_ms.is_none();
-            played.push((plan, seen.digest, [seen.events, other.events, shown.events]));
+            played.push(PlayedTurn {
+                orders: plan,
+                digest: seen.digest,
+                boards: [seen.board, other.board, shown.board],
+                events: [seen.events, other.events, shown.events],
+            });
             if over {
                 break;
             }
@@ -111,25 +167,19 @@ async fn the_revealed_seed_and_the_orders_replay_every_turn() -> TestResult {
         let end = host.ended().await?;
         assert_eq!(end.reason, MatchEndReason::Knockout);
         assert_eq!(usize::from(end.turns), played.len());
-        let rosters = [
-            rules.admit(League::Untested, &teams[0])?,
-            rules.admit(League::Untested, &teams[1])?,
-        ];
-        let sides = [rosters[0].spec(), rosters[1].spec()];
-        let mut state = BattleState::start(BattleMode::WifiSynced, BattlePrng::default(), sides)?;
-        let battle_rules = rules.battle()?;
-        for (plan, digest, events) in &played {
-            seed_turn(&mut state, started.match_id, &end.seed);
-            let mut log = BattleLog::new();
-            let summary = resolve_turn(&mut state, plan, &battle_rules, &mut log)?;
-            let id = started.match_id;
-            let sent = turn_digest(&end.seed, id, summary.turn, summary.digest);
-            assert_eq!(sent, *digest);
-            for (side, events) in (0..).zip(events) {
-                let shown: Vec<_> = Events::new(log.as_slice(), side)?.iter().collect();
-                assert_eq!(shown, *events);
-            }
+        host.send(&ClientMessage::RoomLeave).await?;
+        let published = host.seed().await?;
+        for client in [&mut guest, &mut witness] {
+            assert_eq!(client.ended().await?, end);
         }
+        assert_eq!(witness.error().await?.code, ProtocolErrorCode::RoomNotFound);
+        for client in [&mut guest, &mut witness] {
+            assert_eq!(client.seed().await?, published);
+        }
+        let (match_id, seed) = published;
+        assert_eq!(match_id, started.match_id);
+        verify_seed(match_id, &seed, &started.seed_commitment)?;
+        let state = replay(&rules, &teams, match_id, seed, &played)?;
         assert_eq!(state.winner(), end.winner);
     }
     server.shutdown().await?;

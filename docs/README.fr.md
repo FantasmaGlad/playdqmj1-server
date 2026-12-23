@@ -41,7 +41,7 @@ cargo install --locked --git \
   playdqmj1-server
 ```
 
-Le serveur lit neuf tables de combat que [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) tire de votre propre ROM. Aucune version ne contient de données du jeu. `--server-name` est obligatoire : c’est l’hôte de l’adresse que les joueurs ouvrent, et chaque connexion est signée pour lui.
+Le serveur lit seize tables de combat que [dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) tire de votre propre ROM. Aucune version ne contient de données du jeu. `--server-name` est obligatoire : c’est l’hôte de l’adresse que les joueurs ouvrent, et chaque connexion est signée pour lui.
 
 ```sh
 dqmj1-extract tables game.nds tables

@@ -220,7 +220,7 @@ impl ActiveMatch {
 mod tests {
     use std::time::Duration;
 
-    use playdqmj1_core::proto::{Nickname, OrderList, SignatureAlgorithm, Team};
+    use playdqmj1_core::proto::{DigestKey, Nickname, OrderList, SignatureAlgorithm, Team};
     use playdqmj1_core::sim::{
         ActionKind, BattleOrder, FighterStats, Inventory, MonsterOrigin, TeamMember,
     };
@@ -228,12 +228,14 @@ mod tests {
 
     use super::*;
     use crate::auth::Player;
+    use crate::pvp::secrets::MatchSecrets;
     use crate::rules::LoadedRules;
     use crate::tables::synthetic;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     const SEED: [u8; 32] = [9; 32];
+    const SECRETS: MatchSecrets = MatchSecrets::new(SEED, DigestKey([0xA7; 32]));
     const TURN_RESOLVED: u8 = 0x48;
     const DIGEST: std::ops::Range<usize> = 18..26;
 
@@ -272,8 +274,8 @@ mod tests {
     fn the_seed_of_a_running_match_is_absent_from_its_description() -> TestResult {
         let rules = LoadedRules::from_files(synthetic())?;
         let roster = roster(&rules, [400, 40, 90, 80, 900, 60])?;
-        let battle = Battle::start(7, SEED, [&roster, &roster])?;
-        assert_eq!(battle.seed(), &SEED);
+        let battle = Battle::start(7, SECRETS, [&roster, &roster])?;
+        assert_eq!(battle.seed(), SEED);
         assert_eq!(format!("{battle:?}"), "Battle { match_id: 7, turn: 0, .. }");
         Ok(())
     }
@@ -316,7 +318,7 @@ mod tests {
             league: League::Untested,
             ranked: true,
             room: None,
-            battle: Battle::start(7, SEED, [&rosters[0], &rosters[1]])?,
+            battle: Battle::start(7, SECRETS, [&rosters[0], &rosters[1]])?,
             seats: [seat(viewer, rosters[0]), seat(opponent, rosters[1])],
             spectators: vec![spectator],
             turn_deadline: now,

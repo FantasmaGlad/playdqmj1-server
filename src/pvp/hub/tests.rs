@@ -1,5 +1,7 @@
 mod absences;
 mod results;
+mod seeds;
+mod veils;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +10,7 @@ use axum::body::Bytes;
 use playdqmj1_core::proto::{
     ClientMessage, ErrorDetail, Incoming, KeyId, League, MatchEndReason, MatchEnded, MatchStarted,
     Nickname, OrderList, ProtocolErrorCode, QueueJoin, RoomCode, RoomCreate, RoomJoin,
-    ServerMessage, SignatureAlgorithm, SubmitOrders, Team, decode_server_frame,
+    ServerMessage, ShownEvent, SignatureAlgorithm, SubmitOrders, Team, decode_server_frame,
 };
 use playdqmj1_core::sim::{
     ActionKind, BattleOrder, BattleWinner, FighterStats, Inventory, MonsterOrigin, TeamMember,

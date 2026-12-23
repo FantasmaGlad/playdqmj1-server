@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use playdqmj1_core::formats::FormatError;
+use playdqmj1_core::formats::tables::ai::AiTables;
 use playdqmj1_core::formats::tables::growth::{AbilityCurveTable, DamageItemTable, DamageTable};
 use playdqmj1_core::formats::tables::item::ItemTable;
 use playdqmj1_core::formats::tables::monster::{BattleEnemyTable, MonsterSpeciesTable};
@@ -21,8 +22,15 @@ const ENEMIES: &str = "BtlEnmyPrm.bin";
 const GROWTH: &str = "AbilityTbl.bin";
 const SKILL_SETS: &str = "SkillTbl.bin";
 const BONUSES: &str = "SkillBonusTbl.bin";
+const AI_ACTIONS: &str = "AI_ActionTBL.bin";
+const AI_CORRECTIONS: &str = "AI_CorrectTbl.bin";
+const AI_INTEL: &str = "AI_IntelTBL.bin";
+const AI_PATTERNS: &str = "AI_PatternTbl.bin";
+const AI_ALLY_TARGETS: &str = "AI_TargetSelectAllyTbl.bin";
+const AI_ENEMY_TARGETS: &str = "AI_TargetSelectEnemyTbl.bin";
+const AI_ITEM_TARGETS: &str = "AI_TargetSelectItemTbl.bin";
 
-pub const TABLE_FILES: [&str; 9] = [
+pub const TABLE_FILES: [&str; 16] = [
     DAMAGE,
     TOKUGI,
     DAMAGE_ITEMS,
@@ -32,6 +40,13 @@ pub const TABLE_FILES: [&str; 9] = [
     GROWTH,
     SKILL_SETS,
     BONUSES,
+    AI_ACTIONS,
+    AI_CORRECTIONS,
+    AI_INTEL,
+    AI_PATTERNS,
+    AI_ALLY_TARGETS,
+    AI_ENEMY_TARGETS,
+    AI_ITEM_TARGETS,
 ];
 
 #[derive(Debug)]
@@ -92,14 +107,36 @@ impl Tables {
         let tokugi = self.parse(TOKUGI, TokugiTable::parse)?;
         let damage_items = self.parse(DAMAGE_ITEMS, DamageItemTable::parse)?;
         let items = self.parse(ITEMS, ItemTable::parse)?;
-        let rules = BattleRules::new(damage, tokugi).map_err(|err| TableError {
+        let minds = self.minds()?;
+        let rules = BattleRules::new(damage, tokugi, &minds).map_err(|err| TableError {
             file: match err {
-                SimError::IncompleteCatalog { name, .. } if TOKUGI.starts_with(name) => TOKUGI,
+                SimError::IncompleteCatalog { name, .. } => file_of(name).unwrap_or(DAMAGE),
                 _ => DAMAGE,
             },
             cause: Cause::Unplayable(err),
         })?;
         Ok(rules.with_items(damage_items, items))
+    }
+
+    fn minds(&self) -> Result<AiTables<'_>, TableError> {
+        let tables = AiTables::parse(
+            self.bytes(AI_ACTIONS),
+            self.bytes(AI_CORRECTIONS),
+            self.bytes(AI_INTEL),
+            self.bytes(AI_PATTERNS),
+            self.bytes(AI_ALLY_TARGETS),
+            self.bytes(AI_ENEMY_TARGETS),
+            self.bytes(AI_ITEM_TARGETS),
+        );
+        tables.map_err(|err| TableError {
+            file: match err {
+                FormatError::InvalidLength { table, .. }
+                | FormatError::InvalidAlignment { table, .. } => file_of(table),
+                _ => None,
+            }
+            .unwrap_or(AI_ACTIONS),
+            cause: Cause::Malformed(err),
+        })
     }
 
     pub fn roster_rules(&self) -> Result<RosterRules<'_>, TableError> {
@@ -112,13 +149,14 @@ impl Tables {
             items: self.parse(ITEMS, ItemTable::parse)?,
         };
         RosterRules::new(tables).map_err(|err| TableError {
-            file: if SKILL_SETS.starts_with(err.table) {
-                SKILL_SETS
-            } else {
-                SPECIES
-            },
+            file: file_of(err.table).unwrap_or(SPECIES),
             cause: Cause::Refused(err),
         })
+    }
+
+    fn bytes(&self, file: &str) -> &[u8] {
+        let index = TABLE_FILES.iter().position(|&name| name == file);
+        index.map_or(&[], |index| &self.0[index])
     }
 
     fn parse<'a, T>(
@@ -126,13 +164,17 @@ impl Tables {
         file: &'static str,
         parse: impl FnOnce(&'a [u8]) -> Result<T, FormatError>,
     ) -> Result<T, TableError> {
-        let index = TABLE_FILES.iter().position(|&name| name == file);
-        let bytes = index.map_or(&[][..], |index| &self.0[index]);
-        parse(bytes).map_err(|err| TableError {
+        parse(self.bytes(file)).map_err(|err| TableError {
             file,
             cause: Cause::Malformed(err),
         })
     }
+}
+
+fn file_of(table: &str) -> Option<&'static str> {
+    TABLE_FILES
+        .into_iter()
+        .find(|file| file.strip_suffix(".bin") == Some(table))
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, Cause> {

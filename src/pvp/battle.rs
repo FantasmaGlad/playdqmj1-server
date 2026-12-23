@@ -11,9 +11,16 @@ use playdqmj1_core::sim::{
 };
 
 use crate::pvp::refusal::Refusal;
+use crate::pvp::secrets::MatchSecrets;
 use crate::rules::Roster;
 
 pub const MAX_MATCH_TURNS: u16 = 200;
+
+const PLACEHOLDER: BattleOrder = BattleOrder {
+    actor: 0,
+    target: 0,
+    kind: ActionKind::Defend,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
@@ -50,7 +57,7 @@ pub struct ResolvedTurn {
 
 pub struct Battle {
     match_id: u64,
-    seed: [u8; SEED_LEN],
+    secrets: MatchSecrets,
     state: BattleState,
     orders: [Option<OrderList>; 2],
 }
@@ -75,13 +82,13 @@ fn side_slots(side: usize) -> [u8; MAX_TEAM_SIZE] {
 impl Battle {
     pub fn start(
         match_id: u64,
-        seed: [u8; SEED_LEN],
+        secrets: MatchSecrets,
         rosters: [&Roster; 2],
     ) -> Result<Self, SimError> {
         let teams = rosters.map(Roster::spec);
         Ok(Self {
             match_id,
-            seed,
+            secrets,
             state: BattleState::start(BattleMode::WifiSynced, BattlePrng::default(), teams)?,
             orders: [None; 2],
         })
@@ -91,8 +98,8 @@ impl Battle {
         self.state.turn()
     }
 
-    pub const fn seed(&self) -> &[u8; SEED_LEN] {
-        &self.seed
+    pub(super) const fn seed(&self) -> [u8; SEED_LEN] {
+        self.secrets.seed
     }
 
     pub const fn state(&self) -> &BattleState {
@@ -100,7 +107,7 @@ impl Battle {
     }
 
     pub fn commitment(&self) -> [u8; COMMITMENT_LEN] {
-        seed_commitment(self.match_id, &self.seed)
+        seed_commitment(self.match_id, &self.secrets.seed)
     }
 
     pub const fn has_orders(&self, side: usize) -> bool {
@@ -128,11 +135,7 @@ impl Battle {
     }
 
     pub fn defend(&mut self, side: usize) -> Result<(), ProtoError> {
-        let mut orders = [BattleOrder {
-            actor: 0,
-            target: 0,
-            kind: ActionKind::Defend,
-        }; MAX_TEAM_SIZE];
+        let mut orders = [PLACEHOLDER; MAX_TEAM_SIZE];
         let mut count = 0;
         for slot in side_slots(side) {
             if self.state.foe_view(slot).is_some_and(|view| view.alive) {
@@ -153,18 +156,23 @@ impl Battle {
         let [Some(first), Some(second)] = &self.orders else {
             return Ok(None);
         };
-        let mut plan = [first.as_slice()[0]; MAX_SLOTS];
+        let mut plan = [PLACEHOLDER; MAX_SLOTS];
         let mut count = 0;
         for order in first.as_slice().iter().chain(second.as_slice()) {
             plan[count] = *order;
             count += 1;
         }
-        seed_turn(&mut self.state, self.match_id, &self.seed);
+        seed_turn(&mut self.state, self.match_id, &self.secrets.seed);
         let plan: &[BattleOrder] = &plan[..count];
         let summary = resolve_turn(&mut self.state, plan, rules, log)?;
         self.orders = [None; 2];
         let number = summary.turn;
-        let digest = turn_digest(&self.seed, self.match_id, number, summary.digest);
+        let digest = turn_digest(
+            &self.secrets.digest_key,
+            self.match_id,
+            number,
+            summary.digest,
+        );
         Ok(Some(ResolvedTurn { number, digest }))
     }
 
@@ -210,7 +218,92 @@ fn store<T>(views: &mut [T], at: usize, view: Option<T>) -> usize {
 
 #[cfg(test)]
 impl Battle {
+    pub(super) const fn force_secrets(&mut self, secrets: MatchSecrets) {
+        self.secrets = secrets;
+    }
+
     pub(super) const fn force_orders(&mut self, side: usize, orders: OrderList) {
         self.orders[side] = Some(orders);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use playdqmj1_core::proto::{DigestKey, League, Team};
+    use playdqmj1_core::sim::{FighterStats, Inventory, MonsterOrigin, TeamMember};
+
+    use super::*;
+    use crate::rules::LoadedRules;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn roster(rules: &LoadedRules, stats: [u16; 6]) -> TestResult<Roster> {
+        let member = TeamMember {
+            origin: MonsterOrigin {
+                species_id: 1,
+                level: 20,
+                ..MonsterOrigin::default()
+            },
+            stats: FighterStats::from_array(stats),
+            ..TeamMember::default()
+        };
+        let team = Team::new(&[member; 2], Inventory::default())?;
+        Ok(rules.admit(League::Untested, &team)?)
+    }
+
+    fn standing(battle: &Battle, side: usize) -> Vec<u8> {
+        let slots = side_slots(side).into_iter();
+        let up = |slot: &u8| battle.state.foe_view(*slot).is_some_and(|view| view.alive);
+        slots.filter(up).collect()
+    }
+
+    fn strike(battle: &Battle, side: usize) -> TestResult<OrderList> {
+        let target = standing(battle, 1 - side)[0];
+        let kind = ActionKind::Attack;
+        let strikes = standing(battle, side).into_iter().map(|actor| BattleOrder {
+            actor,
+            target,
+            kind,
+        });
+        Ok(OrderList::new(&strikes.collect::<Vec<_>>())?)
+    }
+
+    #[test]
+    fn a_side_without_a_fighter_has_lost_and_receives_no_order() -> TestResult {
+        let rules = LoadedRules::from_files(crate::tables::synthetic())?;
+        let battle_rules = rules.battle()?;
+        let rosters = [
+            roster(&rules, [70, 9, 90, 40, 60, 50])?,
+            roster(&rules, [60, 9, 80, 50, 70, 50])?,
+        ];
+        let mut losers = [0; 2];
+        for seed in 0..40 {
+            let secrets = MatchSecrets::new([seed; SEED_LEN], DigestKey([1; 32]));
+            let mut battle = Battle::start(1, secrets, rosters.each_ref())?;
+            let mut log = BattleLog::new();
+            while battle.outcome().is_none() {
+                for side in 0..2 {
+                    let orders = strike(&battle, side)?;
+                    let submitted = battle.submit(side, battle.turn(), orders, &battle_rules);
+                    submitted.map_err(|refusal| format!("{refusal:?}"))?;
+                }
+                battle.resolve(&battle_rules, &mut log)?.ok_or("orders")?;
+                let fallen = [0, 1].map(|side| standing(&battle, side).is_empty());
+                assert_eq!(battle.state.winner().is_some(), fallen[0] || fallen[1]);
+            }
+            let empty = [0, 1].map(|side| standing(&battle, side).is_empty());
+            for side in (0..2).filter(|&side| empty[side]) {
+                losers[side] += 1;
+                let refused = battle.defend(side);
+                assert!(matches!(
+                    refused,
+                    Err(ProtoError::InvalidOrderCount { count: 0, .. })
+                ));
+                assert!(!battle.has_orders(side));
+                assert_eq!(battle.resolve(&battle_rules, &mut log)?, None);
+            }
+        }
+        assert!(losers.iter().all(|&lost| lost > 0), "{losers:?}");
+        Ok(())
     }
 }

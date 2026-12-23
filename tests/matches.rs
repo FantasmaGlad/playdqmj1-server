@@ -9,7 +9,7 @@ use common::{
 };
 use playdqmj1_core::proto::{
     ActionFault, ClientMessage, ErrorDetail, League, MatchEndReason, ProtocolErrorCode,
-    RatingChange, RoomCreate, SPECTATOR_SIDE, Team, TeamFault, verify_seed,
+    RatingChange, RoomCreate, SPECTATOR_SIDE, ShownEvent, Team, TeamFault, verify_seed,
 };
 use playdqmj1_core::sim::{ActionKind, BattleWinner, Inventory, ItemStack, LogEvent};
 use playdqmj1_server::{ServerInstance, StorageLocation};
@@ -35,9 +35,9 @@ async fn a_ranked_knockout_moves_both_ratings_of_its_league_only() -> TestResult
     let [seen, other] = fight(&mut winner, &mut loser, id).await?;
     assert_eq!(other.next_deadline_ms, None);
     assert_eq!((seen.digest, &seen.events), (other.digest, &other.events));
-    let last = LogEvent::BattleEnded {
+    let last = ShownEvent::Told(LogEvent::BattleEnded {
         winner: BattleWinner::Side(0),
-    };
+    });
     assert_eq!(seen.events.last(), Some(&last));
     let end = winner.ended().await?;
     assert_eq!(loser.ended().await?, end);
@@ -45,7 +45,10 @@ async fn a_ranked_knockout_moves_both_ratings_of_its_league_only() -> TestResult
     assert_eq!(end.reason, MatchEndReason::Knockout);
     assert_eq!(end.turns, seen.number + 1);
     assert_eq!(end.ratings, Some([RISE, FALL]));
-    verify_seed(id, &end.seed, &started.seed_commitment)?;
+    let published = winner.seed().await?;
+    assert_eq!(loser.seed().await?, published);
+    assert_eq!(published.0, id);
+    verify_seed(id, &published.1, &started.seed_commitment)?;
     server.storage().flush().await?;
     let standings = server.storage().snapshots();
     let names: Vec<_> = standings.vanilla.entries.iter().map(|e| e.key_id).collect();

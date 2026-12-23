@@ -7,12 +7,13 @@ mod tables;
 use std::sync::Once;
 
 use libfuzzer_sys::fuzz_target;
-use playdqmj1_server::proto::League;
-use playdqmj1_server::pvp::Battle;
+use playdqmj1_server::proto::{DigestKey, League};
+use playdqmj1_server::pvp::{Battle, MatchSecrets};
 use playdqmj1_server::rules::{LoadedRules, Roster};
 use playdqmj1_server::sim::BattleLog;
 
 const MATCH_ID: u64 = 1;
+const SECRETS: MatchSecrets = MatchSecrets::new([7; 32], DigestKey([8; 32]));
 const ATTACKS_OF_BOTH_SIDES: [u8; 14] = [33, 32, 0, 32, 0, 32, 0, 33, 0, 0, 0, 0, 0, 0];
 
 static CHECKED: Once = Once::new();
@@ -29,7 +30,7 @@ fn play(rules: &LoadedRules, rosters: [&Roster; 2], data: &[u8]) -> u16 {
     let Ok(battle_rules) = rules.battle() else {
         return 0;
     };
-    let mut battle = Battle::start(MATCH_ID, [7; 32], rosters)
+    let mut battle = Battle::start(MATCH_ID, SECRETS, rosters)
         .unwrap_or_else(|err| panic!("admitted rosters must start: {err}"));
     let mut bytes = data.iter().copied();
     while bytes.len() > 0 && battle.outcome().is_none() {
@@ -40,6 +41,7 @@ fn play(rules: &LoadedRules, rosters: [&Roster; 2], data: &[u8]) -> u16 {
                 .unwrap_or_else(|err| panic!("{err}"));
             let standing = board.allies().iter().filter(|ally| ally.hp > 0);
             let standing: Vec<u8> = standing.map(|ally| ally.slot).collect();
+            assert!(!standing.is_empty(), "a side without a fighter has lost");
             let Some(orders) = duel::orders(&mut bytes, &standing) else {
                 continue;
             };
@@ -86,7 +88,7 @@ fuzz_target!(|data: &[u8]| {
     let altered = data.len().min(usize::from(changes % 16) * 4);
     let (edits, orders) = data.split_at(altered);
     for edit in edits.as_chunks::<4>().0 {
-        let file = &mut files[usize::from(edit[0]) % 9];
+        let file = &mut files[usize::from(edit[0]) % files.len()];
         let offset = usize::from(u16::from_le_bytes([edit[1], edit[2]])) % file.len();
         file[offset] = edit[3];
     }

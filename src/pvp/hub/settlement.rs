@@ -5,6 +5,7 @@ use playdqmj1_core::proto::{
 use tokio::sync::{mpsc, watch};
 
 use super::lobby::{Lobby, Position};
+use super::series::Series;
 use super::{PendingResult, PvpHub, Subject};
 use crate::error::ServerError;
 use crate::pvp::battle::Outcome;
@@ -143,11 +144,15 @@ impl PvpHub {
             winner: outcome.winner,
             reason: outcome.reason,
             turns: active.battle.turn(),
-            seed: *active.battle.seed(),
             ratings,
         }));
         if matches!(rating, Rating::Unwritten) {
             active.send_to_all(&UNWRITTEN_RATING);
+        }
+        if active.room.is_none() {
+            let players = [0, 1].map(|side| active.session(side).key_id());
+            let series = Series::of(active.match_id, active.battle.seed());
+            lobby.publish_seeds(players, &active.spectators, &series);
         }
         for side in 0..2 {
             let player = active.session(side).key_id();

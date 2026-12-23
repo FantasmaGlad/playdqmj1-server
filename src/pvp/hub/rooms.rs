@@ -5,6 +5,7 @@ use playdqmj1_core::proto::{
 
 use super::lobby::{Lobby, Position, Room, Stage};
 use super::matchmaking::Pairing;
+use super::series::Series;
 use super::{PvpHub, Subject};
 use crate::auth::random_u32;
 use crate::pvp::match_state::{ActiveMatch, Contender};
@@ -83,6 +84,7 @@ impl PvpHub {
             allow_spectators: create.allow_spectators,
             spectators: Vec::new(),
             stage: Stage::Waiting(host),
+            series: Series::default(),
         };
         lobby.open_room(code, room);
         let until = now.after(self.limits.room_timeout).instant;
@@ -198,9 +200,16 @@ impl PvpHub {
 
     pub(super) fn leave_room(&self, session: &Session) -> Result<(), Refusal> {
         let mut lobby = self.lobby()?;
-        if !self.stop_watching(&mut lobby, session)
-            && let Some(Position::Room(code)) = lobby.position(session.key_id())
-        {
+        if self.stop_watching(&mut lobby, session) {
+            return Ok(());
+        }
+        let player = session.key_id();
+        let left = match lobby.position(player) {
+            Some(Position::Room(code)) => Some(code),
+            Some(Position::Queue(_) | Position::Match(_)) => None,
+            None => lobby.last_room(player),
+        };
+        if let Some(code) = left {
             Self::close_room(&mut lobby, code, Some(session.id()));
         }
         Ok(())
@@ -228,5 +237,6 @@ impl PvpHub {
         let others = members.filter(|member| Some(member.id()) != leaver);
         let cause = lobby.ensure_open().err().unwrap_or(Refusal::RoomClosed);
         broadcast(others, || encode(&cause.answer(0)));
+        lobby.publish_series_of(&room);
     }
 }

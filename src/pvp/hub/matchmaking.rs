@@ -1,15 +1,15 @@
 use std::sync::{Arc, Mutex};
 
-use playdqmj1_core::proto::{League, QueueJoin, QueueStatus, RoomCode, SEED_LEN, ServerMessage};
+use playdqmj1_core::proto::{League, QueueJoin, QueueStatus, RoomCode, ServerMessage};
 
 use super::lobby::{Lobby, Position, league_index};
 use super::{PvpHub, Subject};
-use crate::auth::fill_random_bytes;
 use crate::error::ServerError;
 use crate::pvp::battle::Battle;
 use crate::pvp::match_state::{ActiveMatch, Contender, Seat};
 use crate::pvp::moment::Moment;
 use crate::pvp::refusal::Refusal;
+use crate::pvp::secrets::MatchSecrets;
 use crate::pvp::session::Session;
 
 pub(super) struct Pairing {
@@ -78,11 +78,10 @@ impl PvpHub {
         if lobby.matches.len() >= self.limits.max_matches {
             return Err(Refusal::ServerFull);
         }
-        let mut seed = [0; SEED_LEN];
-        fill_random_bytes(&mut seed)?;
+        let secrets = MatchSecrets::draw()?;
         let match_id = lobby.take_match_id();
         let rosters = pairing.contenders.each_ref().map(|side| &side.roster);
-        let battle = Battle::start(match_id, seed, rosters).map_err(ServerError::from)?;
+        let battle = Battle::start(match_id, secrets, rosters).map_err(ServerError::from)?;
         let turn_deadline = now.after(self.limits.turn_timeout);
         let league = pairing.league;
         let active = ActiveMatch {

@@ -3,14 +3,14 @@ use playdqmj1_core::sim::LogEvent;
 use super::*;
 use crate::pvp::match_state::MAX_SILENCES;
 
-const DEFENDED: LogEvent = LogEvent::ActionStarted {
+const DEFENDED: ShownEvent = ShownEvent::Told(LogEvent::ActionStarted {
     actor: 4,
     target: 4,
     kind: ActionKind::Defend,
-};
+});
 
 struct Story {
-    turns: Vec<Vec<LogEvent>>,
+    turns: Vec<Vec<ShownEvent>>,
     end: Option<MatchEnded>,
 }
 
@@ -156,7 +156,7 @@ fn a_fallen_fighter_receives_no_order() -> TestResult {
     let story = host.story()?;
     let last = story.turns.last().ok_or("no turn")?;
     let actors = last.iter().filter_map(|event| match event {
-        LogEvent::ActionStarted { actor, .. } => Some(*actor),
+        ShownEvent::Told(LogEvent::ActionStarted { actor, .. }) => Some(*actor),
         _ => None,
     });
     let mut actors: Vec<u8> = actors.collect();

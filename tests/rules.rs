@@ -45,6 +45,23 @@ fn a_missing_or_broken_table_is_named_with_its_cause() -> TestResult {
 }
 
 #[test]
+fn a_change_in_any_table_changes_the_digest() -> TestResult {
+    let known = rules()?.digest();
+    for (table, name) in TABLE_FILES.iter().enumerate() {
+        let accepted = (0..tables::synthetic()[table].len())
+            .rev()
+            .find_map(|offset| {
+                let mut files = tables::synthetic();
+                files[table][offset] ^= 1;
+                LoadedRules::from_files(files).ok()
+            });
+        let changed = accepted.ok_or(format!("no accepted change of {name}"))?;
+        assert_ne!(changed.digest(), known, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn tables_outside_the_rules_of_the_game_are_refused() {
     let [damage, skills, .., species, _, _, skill_sets, _] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
     let alter = |table: usize, offset: usize, value: u8| {
@@ -59,6 +76,16 @@ fn tables_outside_the_rules_of_the_game_are_refused() {
     let wild_effect = alter(skill_sets, 8 + 240 + 0xA4, 250);
     let known = "battle table SkillTbl.bin: SkillTbl row 1 holds a value outside the game rules";
     assert_eq!(wild_effect.map(|_| ()), Err(known.to_owned()));
+    for (table, name) in [
+        (13, "AI_TargetSelectAllyTbl"),
+        (14, "AI_TargetSelectEnemyTbl"),
+    ] {
+        let unknown_routine = alter(table, 0, 149).map(|_| ());
+        let known = format!(
+            "battle table {name}.bin: row 0 of battle catalog {name} is missing or unknown"
+        );
+        assert_eq!(unknown_routine, Err(known));
+    }
     let without_rule = alter(damage, 233 * 8, 250).map(|_| ());
     let known = "battle table DamageTbl.bin: ";
     assert!(without_rule.is_err_and(|cause| cause.starts_with(known)));
@@ -66,7 +93,9 @@ fn tables_outside_the_rules_of_the_game_are_refused() {
         let mut files = tables::synthetic();
         files[table].truncate(255 * row);
         let short = LoadedRules::from_files(files).map_err(|err| err.to_string());
-        let known = format!("battle table {name}.bin: battle catalog {name} holds only 255 rows");
+        let known = format!(
+            "battle table {name}.bin: row 255 of battle catalog {name} is missing or unknown"
+        );
         assert_eq!(short.map(|_| ()), Err(known));
     }
 }

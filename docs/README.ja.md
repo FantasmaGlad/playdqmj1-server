@@ -41,7 +41,7 @@ cargo install --locked --git \
   playdqmj1-server
 ```
 
-サーバーは、[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) がご自身の ROM から取り出した 9 つのバトル用テーブルを読み込みます。リリースにゲームのデータは含まれていません。`--server-name` は必須です。プレイヤーが開くアドレスのホスト名を指定します。ログインはすべて、この名前に対して署名されます。
+サーバーは、[dqmj1-extract](https://github.com/FantasmaGlad/playdqmj1-reverse) がご自身の ROM から取り出した 16 個のバトル用テーブルを読み込みます。リリースにゲームのデータは含まれていません。`--server-name` は必須です。プレイヤーが開くアドレスのホスト名を指定します。ログインはすべて、この名前に対して署名されます。
 
 ```sh
 dqmj1-extract tables game.nds tables

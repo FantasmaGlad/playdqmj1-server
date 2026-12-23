@@ -15,6 +15,8 @@ const SPECIES: [u8; 4] = [0, 1, 2, 3];
 const CEILINGS: [u16; 6] = [500, 300, 400, 400, 400, 400];
 const OWN_GROUP: u8 = 1;
 const GROUP_POINTS: u16 = 100;
+const WITS: usize = 5;
+const INSTINCTS: usize = 3;
 
 struct Skill {
     id: usize,
@@ -28,9 +30,10 @@ struct Skill {
     cap: u16,
     tension: u16,
     weapon: u16,
+    aims: [u8; WITS],
 }
 
-const fn imposed(id: usize, formula: u8, side: u8) -> Skill {
+const fn imposed(id: usize, formula: u8, side: u8, aim: u8) -> Skill {
     Skill {
         id,
         formula,
@@ -43,6 +46,7 @@ const fn imposed(id: usize, formula: u8, side: u8) -> Skill {
         cap: u16::MAX,
         tension: 0,
         weapon: 0,
+        aims: [aim; WITS],
     }
 }
 
@@ -59,6 +63,7 @@ const SUPPORTED: [Skill; 9] = [
         cap: 9_999,
         tension: 3,
         weapon: 0x1C,
+        aims: [138, 139, 140, 141, 141],
     },
     Skill {
         id: FIREBALL as usize,
@@ -72,17 +77,18 @@ const SUPPORTED: [Skill; 9] = [
         cap: 300,
         tension: 1,
         weapon: 0,
+        aims: [144, 145, 15, 16, 16],
     },
     Skill {
         flags: 0x0000_0810,
-        ..imposed(218, 1, 0)
+        ..imposed(218, 1, 0, 9)
     },
-    imposed(220, 177, 0),
-    imposed(233, 0, 1),
-    imposed(234, 0, 2),
-    imposed(235, 180, 0),
-    imposed(244, 189, 1),
-    imposed(245, 190, 1),
+    imposed(220, 177, 0, 9),
+    imposed(233, 0, 1, 10),
+    imposed(234, 0, 2, 11),
+    imposed(235, 180, 0, 9),
+    imposed(244, 189, 1, 8),
+    imposed(245, 190, 1, 7),
 ];
 
 fn halves(record: &mut [u8], offset: usize, values: &[u16]) {
@@ -152,7 +158,15 @@ fn herb() -> Vec<u8> {
     record
 }
 
-pub fn synthetic() -> [Vec<u8>; 9] {
+fn aims(columns: usize) -> Vec<u8> {
+    let mut table = vec![0; SKILLS * columns];
+    for skill in SUPPORTED {
+        table[skill.id * columns..][..columns].copy_from_slice(&skill.aims[..columns]);
+    }
+    table
+}
+
+pub fn synthetic() -> [Vec<u8>; 16] {
     let [damage, tokugi] = skill_tables();
     let mut damage_items = vec![0; 2 * 8];
     damage_items[usize::from(HERB) * 8] = HEALING_FORMULA;
@@ -170,5 +184,12 @@ pub fn synthetic() -> [Vec<u8>; 9] {
         vec![0; 32 * 99],
         catalog(*b"SKIL", &groups),
         vec![0; 24],
+        vec![0; SKILLS],
+        vec![0; SKILLS * 8],
+        vec![0; 2_560],
+        vec![0xFF; 240],
+        aims(WITS),
+        aims(INSTINCTS),
+        vec![0; 32],
     ]
 }
