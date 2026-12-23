@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::auth::{LoginChallenge, unix_timestamp_ms, unix_timestamp_secs};
 use crate::error::ServerError;
 use crate::net::limits::{FrameRateLimiter, KeyLease};
-use crate::net::session::{Ending, unreadable};
+use crate::net::session::{Ending, explain};
 use crate::net::ws::WsState;
 use crate::pvp::{Eviction, Moment, Session, encode};
 use crate::storage::{PlayerUpsert, StoredRatings};
@@ -33,20 +33,20 @@ pub(super) async fn log_in(
         .map_err(|err| server_fault(&err))?;
     let hello = challenge.hello(state.rules_digest);
     send(socket, &ServerMessage::Hello(hello)).await?;
-    let auth = receive_login(socket, limiter).await?;
+    let auth = receive_login(socket, state, limiter).await?;
     let verified = challenge.verify(&state.server_name, unix_timestamp_ms(), &auth);
     let Ok(player) = verified else {
-        return Err(refuse(socket, ProtocolErrorCode::AuthFailed, 2, 0).await);
+        return Err(refuse(socket, state, ProtocolErrorCode::AuthFailed, 2, 0).await);
     };
     let Some(key) = state.limiter.try_acquire_key(player.key_id) else {
-        return Err(refuse(socket, ProtocolErrorCode::RateLimited, 1, 0).await);
+        return Err(refuse(socket, state, ProtocolErrorCode::RateLimited, 1, 0).await);
     };
     let login = PlayerUpsert::new(&player, unix_timestamp_secs());
     let ratings = match state.storage.try_upsert_player(login) {
         Ok(ratings) => ratings,
         Err(ServerError::StorageQueueFull) => {
             tracing::warn!("login refused: storage queue full");
-            return Err(refuse(socket, ProtocolErrorCode::RateLimited, 2, RETRY_MS).await);
+            return Err(refuse(socket, state, ProtocolErrorCode::RateLimited, 2, RETRY_MS).await);
         }
         Err(err) => return Err(server_fault(&err)),
     };
@@ -63,12 +63,15 @@ pub(super) async fn log_in(
 }
 
 fn server_fault(err: &ServerError) -> Ending {
-    tracing::error!(error = %err, "login failed on the server side");
+    if !matches!(err, ServerError::LockPoisoned) {
+        tracing::error!(error = %err, "login failed on the server side");
+    }
     Ending::ServerFault
 }
 
 async fn receive_login(
     socket: &mut WebSocket,
+    state: &WsState,
     limiter: &mut FrameRateLimiter,
 ) -> Result<ClientAuth, Ending> {
     loop {
@@ -87,11 +90,11 @@ async fn receive_login(
         match decode_client_frame(&frame) {
             Ok(Incoming::Message(ClientMessage::Auth(auth))) => return Ok(auth),
             Ok(Incoming::Message(_)) => {
-                return Err(refuse(socket, ProtocolErrorCode::AuthFailed, 1, 0).await);
+                return Err(refuse(socket, state, ProtocolErrorCode::AuthFailed, 1, 0).await);
             }
             Ok(Incoming::Ignorable { .. }) => {}
             Err(err) => {
-                send(socket, &unreadable(err, &frame)).await?;
+                send(socket, &explain(state, err, &frame)).await?;
                 return Err(Ending::Unreadable);
             }
         }
@@ -100,10 +103,12 @@ async fn receive_login(
 
 async fn refuse(
     socket: &mut WebSocket,
+    state: &WsState,
     code: ProtocolErrorCode,
     detail: u16,
     retry_after_ms: u32,
 ) -> Ending {
+    state.hub.metrics().count_refusal(code);
     let error = ServerMessage::Error(ProtocolErrorFrame {
         code,
         detail: ErrorDetail::Other(detail),

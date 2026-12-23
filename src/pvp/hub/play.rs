@@ -1,8 +1,10 @@
+use std::time::Instant;
+
 use playdqmj1_core::proto::{MatchEndReason, OpponentState, ServerMessage, SubmitOrders};
 use playdqmj1_core::sim::{BattleLog, BattleRules};
 
 use super::lobby::{Lobby, Position};
-use super::{PvpHub, Subject, lock};
+use super::{PvpHub, Subject};
 use crate::error::ServerError;
 use crate::pvp::battle::Outcome;
 use crate::pvp::match_state::{ActiveMatch, SharedMatch};
@@ -25,7 +27,7 @@ impl PvpHub {
         let shared = self.find_match(submit.match_id)?;
         let rules = self.rules.battle()?;
         let over = {
-            let mut active = lock(&shared)?;
+            let mut active = self.lock(&shared)?;
             let playing = active.side_of(session.id());
             let side = playing
                 .filter(|_| active.ending.is_none())
@@ -47,6 +49,7 @@ impl PvpHub {
     }
 
     fn resolve_turn(&self, active: &mut ActiveMatch, rules: &BattleRules<'_>, now: Moment) {
+        let started = Instant::now();
         let mut log = BattleLog::new();
         let resolved = match active.battle.resolve(rules, &mut log) {
             Ok(Some(resolved)) => resolved,
@@ -54,6 +57,7 @@ impl PvpHub {
             Err(err) => {
                 let (match_id, turn) = (active.match_id, active.battle.turn());
                 tracing::error!(match_id, turn, error = %err, "match cancelled by the battle engine");
+                self.metrics.battle_failures.increment();
                 active.ending = Some(Outcome::CANCELLED);
                 return;
             }
@@ -65,6 +69,7 @@ impl PvpHub {
         }
         active.send_turn(resolved, &log, continues);
         active.ending = active.ending.or_else(|| active.verdict(now.instant));
+        self.metrics.turns.observe(started.elapsed());
     }
 
     pub(super) fn forfeit(
@@ -75,7 +80,7 @@ impl PvpHub {
     ) -> Result<(), Refusal> {
         let shared = self.find_match(match_id)?;
         let mut lobby = self.lobby()?;
-        let side = lock(&shared)?.side_of(session.id());
+        let side = self.lock(&shared)?.side_of(session.id());
         let opponent = match side.ok_or(Refusal::NotInMatch)? {
             0 => 1,
             _ => 0,
@@ -93,8 +98,8 @@ impl PvpHub {
             _ => None,
         };
         let shared = shared.ok_or(Refusal::NothingToResume)?;
-        Self::stop_watching(&mut lobby, session);
-        let mut active = lock(&shared).map_err(Refusal::from)?;
+        self.stop_watching(&mut lobby, session);
+        let mut active = self.lock(&shared).map_err(Refusal::from)?;
         let side = active
             .side_of_key(session.key_id())
             .ok_or(Refusal::NothingToResume)?;
@@ -104,6 +109,7 @@ impl PvpHub {
         if former.id() != session.id() {
             former.evict(Eviction::Replaced);
         }
+        self.metrics.resumes.increment();
         active.introduce(side, true);
         active.repeat_progress(side);
         if returned {
@@ -122,7 +128,7 @@ impl PvpHub {
         let Some(shared) = lobby.matches.get(&match_id).cloned() else {
             return Ok(());
         };
-        let mut active = lock(&shared)?;
+        let mut active = self.lock(&shared)?;
         let Some(side) = active.side_of(session.id()) else {
             return Ok(());
         };

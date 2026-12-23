@@ -5,7 +5,7 @@ use playdqmj1_core::proto::{
 
 use super::lobby::{Lobby, Position, Room, Stage};
 use super::matchmaking::Pairing;
-use super::{PvpHub, Subject, lock};
+use super::{PvpHub, Subject};
 use crate::auth::random_u32;
 use crate::pvp::match_state::{ActiveMatch, Contender};
 use crate::pvp::moment::Moment;
@@ -160,7 +160,7 @@ impl PvpHub {
             },
         };
         if let Some(shared) = shared {
-            let mut active = lock(&shared)?;
+            let mut active = self.lock(&shared)?;
             if active.spectators.len() >= max_spectators {
                 return Err(Refusal::RoomFull);
             }
@@ -172,7 +172,7 @@ impl PvpHub {
         Ok(())
     }
 
-    pub(super) fn stop_watching(lobby: &mut Lobby, session: &Session) -> bool {
+    pub(super) fn stop_watching(&self, lobby: &mut Lobby, session: &Session) -> bool {
         let Some(code) = lobby.watching.remove(&session.id()) else {
             return false;
         };
@@ -184,7 +184,7 @@ impl PvpHub {
         };
         if let Stage::Playing(match_id) = room.stage {
             if let Some(shared) = lobby.matches.get(&match_id)
-                && let Ok(mut active) = lock(shared)
+                && let Ok(mut active) = self.lock(shared)
             {
                 others(&mut active.spectators);
                 active.announce_room();
@@ -198,7 +198,7 @@ impl PvpHub {
 
     pub(super) fn leave_room(&self, session: &Session) -> Result<(), Refusal> {
         let mut lobby = self.lobby()?;
-        if !Self::stop_watching(&mut lobby, session)
+        if !self.stop_watching(&mut lobby, session)
             && let Some(Position::Room(code)) = lobby.position(session.key_id())
         {
             Self::close_room(&mut lobby, code, Some(session.id()));

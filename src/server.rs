@@ -243,3 +243,44 @@ pub(crate) fn build_state(
     };
     Ok((state, results))
 }
+
+#[cfg(test)]
+mod tests {
+    use playdqmj1_core::proto::ServerName;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::config::StorageLocation;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    async fn readiness(server: &ServerInstance) -> TestResult<String> {
+        let mut tcp = TcpStream::connect(server.admin_addr()).await?;
+        tcp.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut reply = String::new();
+        timeout(Duration::from_secs(5), tcp.read_to_string(&mut reply)).await??;
+        Ok(reply.lines().next().unwrap_or_default().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_panic_inside_the_lobby_fails_the_readiness_probe() -> TestResult {
+        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+        let config = ServerConfig {
+            server_name: Some(ServerName::parse("play.example.test")?),
+            bind_addr: any_port,
+            admin_bind_addr: any_port,
+            storage: StorageLocation::InMemory,
+            ..ServerConfig::default()
+        };
+        let rules = LoadedRules::from_files(crate::tables::synthetic())?;
+        let server = ServerInstance::start(config, rules).await?;
+        assert_eq!(readiness(&server).await?, "HTTP/1.1 200 OK");
+        server.hub.abandon_lobby();
+        let refused = "HTTP/1.1 503 Service Unavailable";
+        assert_eq!(readiness(&server).await?, refused);
+        timeout(Duration::from_secs(5), server.shutdown()).await??;
+        Ok(())
+    }
+}

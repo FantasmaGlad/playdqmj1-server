@@ -58,13 +58,14 @@ impl Ending {
     }
 }
 
-pub(super) fn unreadable(err: ProtoError, frame: &[u8]) -> ServerMessage<'static> {
+pub(super) fn explain(state: &WsState, err: ProtoError, frame: &[u8]) -> ServerMessage<'static> {
     let (code, detail) = match err {
         ProtoError::UnsupportedVersion { expected, .. } => {
             (ProtocolErrorCode::UnsupportedVersion, u16::from(expected))
         }
         _ => (ProtocolErrorCode::MalformedFrame, 0),
     };
+    state.hub.metrics().count_refusal(code);
     ServerMessage::Error(ProtocolErrorFrame {
         code,
         detail: ErrorDetail::Other(detail),
@@ -184,8 +185,10 @@ fn receive(
     now: Moment,
 ) -> Result<(), Ending> {
     if !limiter.allow(now.instant) {
+        let code = ProtocolErrorCode::RateLimited;
+        state.hub.metrics().count_refusal(code);
         session.send(&ServerMessage::Error(ProtocolErrorFrame {
-            code: ProtocolErrorCode::RateLimited,
+            code,
             detail: ErrorDetail::Other(3),
             frame_kind: 0,
             retry_after_ms: 0,
@@ -202,7 +205,7 @@ fn receive(
         Ok(Incoming::Message(message)) => state.hub.handle(session, &message, now),
         Ok(Incoming::Ignorable { .. }) => {}
         Err(err) => {
-            session.send(&unreadable(err, &frame));
+            session.send(&explain(state, err, &frame));
             return Err(Ending::Unreadable);
         }
     }

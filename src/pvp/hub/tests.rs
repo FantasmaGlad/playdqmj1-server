@@ -12,7 +12,7 @@ use playdqmj1_core::sim::{
 };
 use tokio::sync::mpsc;
 
-use super::{HubLimits, PendingResults, PvpHub, Subject, lock};
+use super::{HubLimits, PendingResults, PvpHub, Subject};
 use crate::auth::Player;
 use crate::pvp::{Moment, Outcome, Session};
 use crate::rules::LoadedRules;
@@ -199,7 +199,7 @@ fn a_pending_ending_wins_over_a_later_disconnection() -> TestResult {
     let (host, mut guest, _, started) = bench.private_match(now)?;
     let won = Outcome::won_by(0, MatchEndReason::Knockout);
     let shared = bench.hub.lobby()?.matches[&started.match_id].clone();
-    lock(&shared)?.ending = Some(won);
+    bench.hub.lock(&shared)?.ending = Some(won);
     bench.hub.disconnect(&host.session, now);
     bench.hub.expire(now.after(RESUME));
     let end = guest.ended().ok_or("end")?;
@@ -311,7 +311,9 @@ fn a_battle_the_engine_refuses_is_cancelled_without_a_winner() -> TestResult {
         target: 4,
         kind: ActionKind::Skill(crate::tables::UNSUPPORTED),
     };
-    lock(&shared)?
+    bench
+        .hub
+        .lock(&shared)?
         .battle
         .force_orders(0, OrderList::new(&[impossible])?);
     bench.strike(&guest, started.match_id, 0, 1, now)?;
@@ -321,6 +323,7 @@ fn a_battle_the_engine_refuses_is_cancelled_without_a_winner() -> TestResult {
         assert_eq!(end.reason, MatchEndReason::Cancelled);
     }
     assert_eq!(bench.hub.active_match_count(), 0);
+    assert_eq!(bench.hub.metrics().battle_failures.value(), 1);
     Ok(())
 }
 
@@ -372,7 +375,9 @@ impl Bench {
     fn turn_of(&self, match_id: u64) -> u16 {
         let found = self.hub.lobby().ok();
         let shared = found.and_then(|lobby| lobby.matches.get(&match_id).cloned());
-        let active = shared.as_ref().and_then(|shared| lock(shared).ok());
+        let active = shared
+            .as_ref()
+            .and_then(|shared| self.hub.lock(shared).ok());
         active.map_or(u16::MAX, |active| active.battle.turn())
     }
 }

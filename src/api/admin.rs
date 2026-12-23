@@ -14,6 +14,8 @@ impl Api {
             && !self.boards.failed()
             && self.storage.tx.capacity() > 0
             && !self.hub.is_draining()
+            && !self.hub.is_lost()
+            && !self.limiter.is_lost()
     }
 
     pub(crate) fn internal(self: &Arc<Self>) -> Router {
@@ -41,11 +43,21 @@ impl Api {
         page.counter("playdqmj1_api_requests", self.requests.value())?;
         page.counter("playdqmj1_api_limited", self.limited.value())?;
         page.counter("playdqmj1_api_failures", self.failures.value())?;
-        let pvp = self.hub.metrics();
-        page.causes("playdqmj1_websocket_evictions", &pvp.evictions())?;
         page.causes("playdqmj1_rejections", &self.rejections())?;
+        self.play(&mut page)?;
         self.durations(&mut page)?;
         Ok(page.finish())
+    }
+
+    fn play(&self, page: &mut Exposition) -> std::fmt::Result {
+        let play = self.hub.metrics();
+        page.gauge("playdqmj1_waiting_rooms", self.hub.waiting_room_count())?;
+        page.counter("playdqmj1_match_resumes", play.resumes.value())?;
+        page.counter("playdqmj1_battle_failures", play.battle_failures.value())?;
+        page.causes("playdqmj1_matches_ended", &play.endings())?;
+        page.causes("playdqmj1_frame_refusals", &play.refusals())?;
+        page.causes("playdqmj1_websocket_evictions", &play.evictions())?;
+        page.histogram("playdqmj1_turn_duration_seconds", &play.turns)
     }
 
     fn rejections(&self) -> [(&'static str, u64); 9] {

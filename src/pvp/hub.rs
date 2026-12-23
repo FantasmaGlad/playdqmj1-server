@@ -7,6 +7,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::auth::Player;
 use crate::error::ServerError;
+use crate::integrity::Integrity;
 use crate::pvp::metrics::PvpMetrics;
 use crate::pvp::moment::Moment;
 use crate::pvp::rating::RatingOutcome;
@@ -60,10 +61,7 @@ pub struct PvpHub {
     limits: HubLimits,
     results: mpsc::UnboundedSender<PendingResult>,
     metrics: Arc<PvpMetrics>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServerError> {
-    mutex.lock().map_err(|_| ServerError::LockPoisoned)
+    integrity: Arc<Integrity>,
 }
 
 fn millis(duration: Duration) -> u32 {
@@ -91,12 +89,21 @@ impl PvpHub {
             limits,
             results,
             metrics: Arc::default(),
+            integrity: Arc::default(),
         };
         (hub, PendingResults::new(pending))
     }
 
+    fn lock<'m, T>(&self, mutex: &'m Mutex<T>) -> Result<MutexGuard<'m, T>, ServerError> {
+        self.integrity.lock(mutex)
+    }
+
     fn lobby(&self) -> Result<MutexGuard<'_, Lobby>, ServerError> {
-        lock(&self.lobby)
+        self.lock(&self.lobby)
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        self.integrity.is_lost()
     }
 
     pub(crate) fn metrics(&self) -> &PvpMetrics {
@@ -105,6 +112,10 @@ impl PvpHub {
 
     pub fn active_match_count(&self) -> usize {
         self.lobby().map_or(0, |lobby| lobby.matches.len())
+    }
+
+    pub fn waiting_room_count(&self) -> usize {
+        self.lobby().map_or(0, |lobby| lobby.waiting_rooms())
     }
 
     pub fn session_count(&self) -> usize {
@@ -142,6 +153,7 @@ impl PvpHub {
 
     pub fn handle(&self, session: &Session, message: &ClientMessage, now: Moment) {
         if let Err(refusal) = self.process(session, message, now) {
+            self.metrics.count_refusal(refusal.code().0);
             session.send(&refusal.answer(message.kind()));
         }
     }
@@ -177,7 +189,7 @@ impl PvpHub {
         let Ok(mut lobby) = self.lobby() else {
             return;
         };
-        Self::stop_watching(&mut lobby, session);
+        self.stop_watching(&mut lobby, session);
         let left = match lobby.position(session.key_id()) {
             Some(Position::Queue(league)) => {
                 lobby.leave_queue_held_by(session, league);
@@ -223,5 +235,12 @@ impl PvpHub {
                 None => return,
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl PvpHub {
+    pub(crate) fn abandon_lobby(&self) {
+        crate::integrity::abandon(&self.lobby);
     }
 }

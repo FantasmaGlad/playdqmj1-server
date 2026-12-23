@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod error;
+mod integrity;
 mod metrics;
 pub mod net;
 pub mod pvp;

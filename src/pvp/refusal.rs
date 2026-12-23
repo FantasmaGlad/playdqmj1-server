@@ -65,7 +65,9 @@ impl From<ServerError> for Refusal {
         if let ServerError::Team(fault) = err {
             return Self::Team(fault);
         }
-        tracing::error!(error = %err, "player request failed");
+        if !matches!(err, ServerError::LockPoisoned) {
+            tracing::error!(error = %err, "player request failed");
+        }
         Self::Internal
     }
 }

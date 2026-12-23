@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use playdqmj1_core::proto::KeyId;
 
+use crate::ServerError;
+use crate::integrity::Integrity;
 use crate::metrics::Counter;
 use crate::net::peer::{quota_key, site_of};
 
@@ -24,6 +26,7 @@ struct LimiterInner {
 pub struct ConnectionLimiter {
     inner: Arc<Mutex<LimiterInner>>,
     refusals: Arc<Refusals>,
+    integrity: Arc<Integrity>,
 }
 
 #[derive(Debug, Default)]
@@ -46,12 +49,21 @@ impl ConnectionLimiter {
                 max_per_key,
             })),
             refusals: Arc::default(),
+            integrity: Arc::default(),
         }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, LimiterInner>, ServerError> {
+        self.integrity.lock(&self.inner)
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        self.integrity.is_lost()
     }
 
     pub fn try_acquire_ip(&self, ip: IpAddr) -> Option<IpLease> {
         let ip = quota_key(ip);
-        let mut guard = self.inner.lock().ok()?;
+        let mut guard = self.lock().ok()?;
         let current_ip = guard.per_ip.get(&ip).copied().unwrap_or(0);
         let current_site = site_of(ip).map_or(0, |site| {
             guard
@@ -78,7 +90,7 @@ impl ConnectionLimiter {
     }
 
     pub fn try_acquire_key(&self, key_id: KeyId) -> Option<KeyLease> {
-        let mut guard = self.inner.lock().ok()?;
+        let mut guard = self.lock().ok()?;
         let current = guard.per_key.get(&key_id).copied().unwrap_or(0);
         if current >= guard.max_per_key {
             self.refusals.player.increment();
@@ -96,22 +108,20 @@ impl ConnectionLimiter {
     }
 
     pub fn active_players(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.per_key.len())
+        self.lock().map_or(0, |g| g.per_key.len())
     }
 
     pub fn active_connections(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.total)
+        self.lock().map_or(0, |g| g.total)
     }
 
     pub(crate) fn is_connected(&self, key_id: KeyId) -> bool {
-        self.inner
-            .lock()
+        self.lock()
             .map_or(true, |g| g.per_key.contains_key(&key_id))
     }
 
     pub fn active_for_key(&self, key_id: KeyId) -> usize {
-        self.inner
-            .lock()
+        self.lock()
             .ok()
             .and_then(|g| g.per_key.get(&key_id).copied())
             .unwrap_or(0)
@@ -198,6 +208,21 @@ impl FrameRateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_inside_the_limiter_is_noticed_by_its_readers() {
+        let limiter = ConnectionLimiter::new(4, 2, 1);
+        assert_eq!(limiter.active_players(), 0);
+        assert!(!limiter.is_lost());
+        crate::integrity::abandon(&limiter.inner);
+        assert_eq!(limiter.active_players(), 0);
+        assert!(limiter.is_lost());
+        assert!(
+            limiter
+                .try_acquire_ip(IpAddr::from([192, 0, 2, 1]))
+                .is_none()
+        );
+    }
 
     #[test]
     fn one_ipv6_site_leaves_sessions_to_other_clients() {
