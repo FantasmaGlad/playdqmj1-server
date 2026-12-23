@@ -9,6 +9,7 @@ readonly ISSUER=https://token.actions.githubusercontent.com
 readonly ROOT=/srv/playdqmj1
 readonly DATABASE=/var/lib/playdqmj1/playdqmj1.sqlite
 readonly BACKUP=/usr/local/sbin/playdqmj1-backup
+readonly ENVIRONMENT=/etc/playdqmj1/server.env
 readonly PENDING=/srv/playdqmj1/pending
 readonly LOCK=/run/playdqmj1-install.lock
 readonly SERVICE=playdqmj1-server.service
@@ -108,6 +109,13 @@ require_service() {
     systemctl is-enabled --quiet "$RESUME_SERVICE" \
       || fail "$RESUME_SERVICE is not enabled, a power cut would leave the refused version active: run systemctl enable $RESUME_SERVICE"
   fi
+}
+
+require_name() {
+  local name
+  name=$(sed -n 's/^[[:space:]]*PLAYDQMJ1_SERVER_NAME=//p' "$ENVIRONMENT" 2> /dev/null | tail -n 1) || name=
+  [[ "$name" =~ [^\"\'[:space:]] ]] \
+    || fail "$ENVIRONMENT does not set PLAYDQMJ1_SERVER_NAME, the public name that players sign: add the line PLAYDQMJ1_SERVER_NAME=<name of the game>, the running version is left as it is"
 }
 
 take_lock() {
@@ -963,6 +971,9 @@ install_component() {
   fi
   if [ -n "$current" ] && older "$version" "$current"; then
     fail "$component $version is older than the active $current: use playdqmj1-install --rollback $component"
+  fi
+  if [ "$component" = server ]; then
+    require_name
   fi
   if [ ! -d "$ROOT/releases/$component/$version" ]; then
     fetch_release "$version"

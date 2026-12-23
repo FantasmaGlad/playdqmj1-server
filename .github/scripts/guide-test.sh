@@ -55,9 +55,7 @@ create_host_values() {
   openssl req -newkey ed25519 -nodes -subj "/CN=Test edge" -keyout "$WORK/edge.key" -out "$WORK/edge.csr" 2> /dev/null
   openssl x509 -req -days 2 -in "$WORK/edge.csr" -CA "$certs/cloudflare-origin-pull-ca.pem" \
     -CAkey "$WORK/pull-ca.key" -out "$WORK/edge.pem" 2> /dev/null
-  head -c 2048 /dev/zero > /srv/playdqmj1/data/DamageTbl.bin
-  head -c 10240 /dev/zero > /srv/playdqmj1/data/TokugiDataTbl.bin
-  { printf 'EKT\0\1\0\0\0' && head -c 136 /dev/zero; } > /srv/playdqmj1/data/EnmyKindTbl.bin
+  create_tables /srv/playdqmj1/data
 }
 
 create_network() {
@@ -302,6 +300,14 @@ check_firewall_step() {
   check "the return of the firewall is cancelled" test -z "$(systemctl list-timers --no-legend playdqmj1-firewall-undo.timer)"
 }
 
+check_missing_name() {
+  local outcome
+  outcome=$(playdqmj1-install server 2>&1) && outcome=accepted
+  check "a host without the name of the game is refused" grep -qF "does not set PLAYDQMJ1_SERVER_NAME" <<< "$outcome"
+  install -d /etc/playdqmj1
+  echo PLAYDQMJ1_SERVER_NAME=play.example.org > /etc/playdqmj1/server.env
+}
+
 check_first_installation() {
   follow "First installation"
   check "the server and the timers run" active playdqmj1-server.service playdqmj1-backup.timer playdqmj1-cloudflare.timer nginx.service
@@ -377,6 +383,7 @@ follow Files
 create_host_values
 create_network
 check_firewall_step
+check_missing_name
 check_first_installation
 check_listeners
 check_watchdog

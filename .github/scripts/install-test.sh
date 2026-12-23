@@ -55,6 +55,27 @@ check_arguments() {
   rm "$work/state/not-enabled"
 }
 
+check_public_name() {
+  local named="PLAYDQMJ1_SERVER_NAME=play.example.org" missing="does not set PLAYDQMJ1_SERVER_NAME" case
+  publish server 2.0.0
+  : > "$work/state/systemctl"
+  rm "$work/server.env"
+  refuses "a host without environment file" "$missing" server 2.0.0
+  for case in '' '# '"$named" 'PLAYDQMJ1_SERVER_NAME=' 'PLAYDQMJ1_SERVER_NAME=""' "$named"$'\nPLAYDQMJ1_SERVER_NAME='; do
+    echo "$case" > "$work/server.env"
+    refuses "a host whose environment file is \"${case//$'\n'/ then }\"" "$missing" server 2.0.0
+  done
+  holds "the running version is neither stopped nor started again" \
+    test "$(cut -d ' ' -f 1 "$work/state/systemctl" | sort -u | paste -sd ' ') $(cat "$work/state/running")" = "cat is-enabled 1.2.0"
+  holds "nothing was downloaded" test ! -e "$work/root/releases/server/2.0.0"
+  accepts "the site does not need the name" "web 1.1.0 1.0.0" web 1.1.0
+  accepts "the former site again" "web 1.0.0 1.1.0" --rollback web
+  accepts "a rollback does not need the name" "server 1.1.0 1.2.0" --rollback server
+  printf '%s\n' 'RUST_LOG=info' 'PLAYDQMJ1_SERVER_NAME="play.example.org"' > "$work/server.env"
+  accepts "a name between quotes" "server 1.2.0 1.1.0" server 1.2.0
+  echo "$named" > "$work/server.env"
+}
+
 check_proofs() {
   local file
   file="$work/remote/server/v2.0.0/$(archive_of server 2.0.0)"
@@ -326,6 +347,7 @@ check_interruptions() {
 
 check_first_installs
 check_arguments
+check_public_name
 check_proofs
 check_archives
 check_unsafe_databases

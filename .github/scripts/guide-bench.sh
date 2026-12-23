@@ -55,3 +55,15 @@ status_is() {
 schema_is() {
   [ "$(sqlite3 -readonly "$database" "SELECT MAX(version) FROM schema_meta")" = "$1" ]
 }
+
+create_tables() {
+  head -c 2048 /dev/zero > "$1/DamageTbl.bin"
+  head -c 10240 /dev/zero > "$1/TokugiDataTbl.bin"
+  head -c 8 /dev/zero > "$1/DamageItemTbl.bin"
+  head -c 3168 /dev/zero > "$1/AbilityTbl.bin"
+  head -c 24 /dev/zero > "$1/SkillBonusTbl.bin"
+  { printf 'ITEM\1\0\0\0' && head -c 92 /dev/zero; } > "$1/ItemTbl.bin"
+  { printf 'EKT\0\1\0\0\0' && head -c 136 /dev/zero; } > "$1/EnmyKindTbl.bin"
+  { printf 'BEPT\1\0\0\0' && head -c 88 /dev/zero; } > "$1/BtlEnmyPrm.bin"
+  { printf 'SKIL\1\0\0\0' && head -c 240 /dev/zero; } > "$1/SkillTbl.bin"
+}

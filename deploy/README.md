@@ -55,13 +55,14 @@ The installed copies hold documentation values. Replace them:
 | `/etc/nftables.conf` | `DHCP4` | DHCP server, and the broadcast address |
 | `/etc/nftables.conf` | `RESOLVER4`, `RESOLVER6` | Name servers that `/etc/resolv.conf` lists, in each family. A name server of the local network that is absent from this list is unreachable, and with it every download |
 
-Then add three kinds of files that no release holds:
+Then add four kinds of files that no release holds:
 
 | File | Content |
 | :--- | :--- |
 | `/etc/nginx/certs/origin.pem`, `origin.key` | Certificate of the server and its key |
 | `/etc/nginx/certs/cloudflare-origin-pull-ca.pem` | Cloudflare origin pull authority. A client without a certificate of this authority is refused |
 | `/srv/playdqmj1/data/*.bin` | Extracted battle tables |
+| `/etc/playdqmj1/server.env` | At least `PLAYDQMJ1_SERVER_NAME=` and the name of the game, for example `play.example.org`. It is required, see [Settings](#settings) |
 
 ## Update of the files
 
@@ -181,7 +182,14 @@ If a database is half moved and the move cannot be finished, no version is activ
 
 ## Settings
 
-`/etc/playdqmj1/server.env` is optional and holds the environment variables that `playdqmj1-server --help` lists. The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
+`/etc/playdqmj1/server.env` holds the environment variables that `playdqmj1-server --help` lists. Only the first of these two is required:
+
+| Variable | Value |
+| :--- | :--- |
+| `PLAYDQMJ1_SERVER_NAME` | Required, without a default. Host of the address that players open, in lowercase, followed by `:` and the port when it is neither 80 nor 443. A login signed for another name is refused. `playdqmj1-install server` refuses a host where it is missing, before it stops the running version |
+| `PLAYDQMJ1_RETENTION_DAYS` | Optional, 365 by default, from 30 to 3650. Days without a login after which a player is erased with its ratings, and its key replaced in its matches. The copies in `/var/backups/playdqmj1` made before keep it until they are removed |
+
+The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
 
 ## Cloudflare ranges
 
