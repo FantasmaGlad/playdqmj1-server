@@ -197,7 +197,7 @@ impl PvpHub {
                 Ok(())
             }
             Some(Position::Room(code)) => {
-                Self::leave_room_held_by(&mut lobby, session, code);
+                self.leave_room_held_by(&mut lobby, session, code);
                 Ok(())
             }
             Some(Position::Match(match_id)) => {
@@ -238,7 +238,7 @@ impl PvpHub {
                         self.expire_match(match_id, &shared, now);
                     }
                 }
-                Some(Subject::Room(code)) => Self::close_room(&mut lobby, code, None),
+                Some(Subject::Room(code)) => self.close_room(&mut lobby, code, None),
                 None => return,
             }
         }

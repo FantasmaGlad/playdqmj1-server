@@ -18,7 +18,7 @@ use crate::storage::retention::Retention;
 use crate::storage::schema::configure_and_migrate;
 use crate::storage::seeds::{
     MAX_SEEDS, SEEDS_BETWEEN_COUNTS, SeedQuery, ServiceClock, WAITING_QUERIES, bound_seeds,
-    published_seed,
+    published_seed, release_seeds_of_former_rooms,
 };
 use crate::storage::service::{close_service, open_service};
 use crate::storage::snapshots::{LeagueTotals, load_snapshots};
@@ -45,6 +45,7 @@ pub fn spawn_writer(
     configure_and_migrate(&conn, max_page_count)?;
     conn.busy_timeout(LOCK_WAIT)?;
     let initial_next_match_id = open_service(&mut conn)?;
+    release_seeds_of_former_rooms(&conn)?;
     let (tx, rx) = mpsc::channel(queue_capacity);
     let (queries, asked) = mpsc::channel(WAITING_QUERIES);
     let health = Arc::new(Health::default());
@@ -142,8 +143,8 @@ impl Database {
             bound_seeds(&self.conn, MAX_SEEDS, clock.date(now))?;
             self.uncounted_seeds = 0;
         }
-        let public_from_s = clock.a_day_after(now);
-        let changed = apply_batch(&mut self.conn, writes, health, public_from_s, last_try)?;
+        let dates = clock.dates(now);
+        let changed = apply_batch(&mut self.conn, writes, health, dates, last_try)?;
         self.uncounted_seeds += writes.len();
         Ok(unranked || changed)
     }
@@ -337,7 +338,8 @@ impl Writer {
             self.health.fail();
             self.refused_since = Some(since);
             if last_try {
-                tracing::error!(error = %err, writes = writes.len(), "sqlite batch dropped");
+                let matches: Vec<u64> = writes.iter().flat_map(StorageCommand::matches).collect();
+                tracing::error!(error = %err, writes = writes.len(), ?matches, "sqlite batch dropped");
                 return None;
             }
             tracing::warn!(error = %err, writes = writes.len(), "sqlite batch refused");

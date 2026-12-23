@@ -1,43 +1,23 @@
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Savepoint, TransactionBehavior};
 
 use crate::error::ServerError;
 use crate::storage::players::record_login;
 use crate::storage::results::record_match;
+use crate::storage::seeds::{SeedDates, record_seed, release_seeds};
 use crate::storage::{Health, StorageCommand};
 
 pub(super) fn apply_batch(
     conn: &mut Connection,
     batch: &mut [StorageCommand],
     health: &Health,
-    seed_public_from_s: i64,
+    dates: SeedDates,
     last_try: bool,
 ) -> Result<bool, ServerError> {
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut refresh = false;
     for command in batch {
         let mut sp = tx.savepoint()?;
-        let outcome = match command {
-            StorageCommand::UpsertPlayer {
-                player, ratings, ..
-            } => {
-                *ratings = None;
-                record_login(&sp, player).map(|login| {
-                    *ratings = Some(login.ratings);
-                    login.renamed
-                })
-            }
-            StorageCommand::RecordMatch {
-                record, confirmed, ..
-            } => {
-                *confirmed = None;
-                record_match(&sp, record, seed_public_from_s).map(|recorded| {
-                    *confirmed = Some(recorded);
-                    true
-                })
-            }
-            StorageCommand::Flush(_) | StorageCommand::Shutdown(_) => Ok(false),
-        };
-        match outcome {
+        match apply(&sp, command, dates) {
             Ok(changed) => {
                 sp.commit()?;
                 refresh |= changed;
@@ -45,13 +25,50 @@ pub(super) fn apply_batch(
             Err(err) if !last_try && is_transient(&err) => return Err(err),
             Err(err) => {
                 health.fail();
-                tracing::error!(error = %err, "isolated sqlite command failed");
+                let matches = command.matches();
+                tracing::error!(error = %err, ?matches, "isolated sqlite command failed");
                 sp.rollback()?;
             }
         }
     }
     tx.commit()?;
     Ok(refresh)
+}
+
+fn apply(
+    sp: &Savepoint<'_>,
+    command: &mut StorageCommand,
+    dates: SeedDates,
+) -> Result<bool, ServerError> {
+    match command {
+        StorageCommand::UpsertPlayer {
+            player, ratings, ..
+        } => {
+            *ratings = None;
+            record_login(sp, player).map(|login| {
+                *ratings = Some(login.ratings);
+                login.renamed
+            })
+        }
+        StorageCommand::RecordMatch {
+            record, confirmed, ..
+        } => {
+            *confirmed = None;
+            record_match(sp, record, dates.public_from_s).map(|recorded| {
+                *confirmed = Some(recorded);
+                true
+            })
+        }
+        StorageCommand::RecordSeed {
+            match_id,
+            seed,
+            withheld,
+        } => record_seed(sp, *match_id, *seed, dates.public_from_s, *withheld).map(|()| false),
+        StorageCommand::ReleaseSeeds(matches) => {
+            release_seeds(sp, matches, dates.now_s).map(|()| false)
+        }
+        StorageCommand::Flush(_) | StorageCommand::Shutdown(_) => Ok(false),
+    }
 }
 
 fn is_transient(err: &ServerError) -> bool {
@@ -81,6 +98,11 @@ mod tests {
     use crate::storage::retention::Retention;
     use crate::storage::schema::configure_and_migrate;
 
+    const DATES: SeedDates = SeedDates {
+        now_s: 0,
+        public_from_s: 0,
+    };
+
     fn result(retention: &Arc<Retention>, match_id: u64) -> Result<StorageCommand, ServerError> {
         let record = MatchRecord::sample(match_id, 10);
         let [p0, p1] = &record.players;
@@ -104,14 +126,14 @@ mod tests {
         let retention = Arc::new(Retention::default());
         let health = Health::default();
         let mut batch = [result(&retention, 1)?, result(&retention, 2)?];
-        assert!(apply_batch(&mut conn, &mut batch, &health, 0, false).is_err());
+        assert!(apply_batch(&mut conn, &mut batch, &health, DATES, false).is_err());
         assert_eq!(health.error_count(), 0);
         conn.execute_batch(
             "DROP TRIGGER fill;
              CREATE TRIGGER refuse BEFORE INSERT ON matches WHEN NEW.match_id = 1
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         )?;
-        assert!(apply_batch(&mut conn, &mut batch, &health, 0, false)?);
+        assert!(apply_batch(&mut conn, &mut batch, &health, DATES, false)?);
         assert_eq!(health.error_count(), 1);
         let confirmed = batch.map(|command| {
             matches!(

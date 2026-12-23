@@ -23,7 +23,7 @@ impl PvpHub {
         };
         for player in rematch.players() {
             if let Some(former) = lobby.last_room(player) {
-                Self::close_room(lobby, former, None);
+                self.close_room(lobby, former, None);
             }
         }
         let spectators = std::mem::take(&mut ended.spectators);
@@ -36,7 +36,7 @@ impl PvpHub {
             || lobby.ensure_open().is_err()
             || lobby.kept_rooms() > self.limits.max_rooms
         {
-            return Self::close_room(lobby, code, None);
+            return self.close_room(lobby, code, None);
         }
         let until = now.after(self.limits.rematch_timeout).instant;
         lobby.deadlines.set(Subject::Room(code), until);

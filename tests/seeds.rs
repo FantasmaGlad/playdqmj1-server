@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use common::{Folder, PATIENCE, TestResult, start};
+use common::client::{Client, private_match, ranked_match};
+use common::{Folder, PATIENCE, STURDY, StoredSeed, TestResult, start, team};
 use playdqmj1_core::proto::{
-    KeyId, League, MatchEndReason, SEED_LEN, SignatureAlgorithm, seed_commitment,
+    ClientMessage, KeyId, League, MatchEndReason, SEED_LEN, SignatureAlgorithm, seed_commitment,
+    verify_seed,
 };
 use playdqmj1_server::storage::{MatchRecord, MatchSeed, PlayerUpsert};
 use playdqmj1_server::{ServerInstance, StorageLocation};
@@ -83,6 +85,21 @@ fn result(match_id: u64) -> MatchRecord {
     }
 }
 
+fn stored(folder: &Folder, match_id: u64) -> TestResult<StoredSeed> {
+    let seed = folder.seed_of(match_id)?;
+    Ok(seed.ok_or_else(|| format!("no seed of the match {match_id}"))?)
+}
+
+async fn wait_for_clock(folder: &Folder, server: &ServerInstance) -> TestResult {
+    let marker = u64::from(u32::MAX);
+    let storage = server.storage();
+    storage.try_record_seed(marker, MatchSeed(SEED), false)?;
+    storage.flush().await?;
+    folder.delay_seed(marker, -1)?;
+    wait_for_seed(server.local_addr(), marker).await?;
+    Ok(())
+}
+
 async fn wait_for_seed(addr: SocketAddr, match_id: u64) -> TestResult<Answer> {
     timeout(PATIENCE, async {
         loop {
@@ -109,17 +126,10 @@ async fn a_seed_is_served_once_public_and_never_hinted_before() -> TestResult {
     assert_eq!(fresh.status, 404);
     server.shutdown().await?;
 
-    let database = rusqlite::Connection::open(folder.database())?;
-    let waits = "SELECT public_from_s - unixepoch() FROM match_seeds WHERE match_id = 1";
-    let wait: i64 = database.query_row(waits, [], |row| row.get(0))?;
-    assert!((86_390..=86_401).contains(&wait), "{wait}");
-    for (match_id, delay_s) in [(1, -1), (2, 3_600), (3, YEAR_S)] {
-        database.execute(
-            "UPDATE match_seeds SET public_from_s = unixepoch() + ?2 WHERE match_id = ?1",
-            [match_id, delay_s],
-        )?;
+    assert!(stored(&folder, 1)?.waits_a_day());
+    for (match_id, wait_s) in [(1, -1), (2, 3_600), (3, YEAR_S)] {
+        folder.delay_seed(match_id, wait_s)?;
     }
-    drop(database);
 
     let server = open(&folder).await?;
     let addr = server.local_addr();
@@ -148,6 +158,133 @@ async fn a_seed_is_served_once_public_and_never_hinted_before() -> TestResult {
                 assert_eq!(answer, unknown, "{method} {hidden}");
             }
         }
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_seeds_of_a_room_stay_withheld_until_it_closes() -> TestResult {
+    let folder = Folder::new()?;
+    let server = open(&folder).await?;
+    let addr = server.local_addr();
+    wait_for_clock(&folder, &server).await?;
+    let (mut host, mut guest, _, first) = private_match(addr, [1, 2], team(STURDY)?).await?;
+    forfeit(&mut host, &mut guest, first.match_id).await?;
+    let again = ClientMessage::Rematch {
+        match_id: first.match_id,
+    };
+    host.send(&again).await?;
+    assert_eq!(guest.rematch_offered().await?, first.match_id);
+    guest.send(&again).await?;
+    let second = host.started().await?;
+    guest.started().await?;
+    forfeit(&mut host, &mut guest, second.match_id).await?;
+    server.storage().flush().await?;
+    for started in [&first, &second] {
+        let kept = stored(&folder, started.match_id)?;
+        assert!(kept.withheld);
+        verify_seed(started.match_id, &kept.seed, &started.seed_commitment)?;
+    }
+    folder.delay_seed(first.match_id, -1)?;
+    let withheld = ask(addr, "GET", &path(first.match_id), "").await?;
+    assert_eq!(withheld.status, 404);
+    guest.send(&ClientMessage::RoomLeave).await?;
+    wait_for_seed(addr, first.match_id).await?;
+    assert!(stored(&folder, second.match_id)?.waits_a_day());
+    let recent = ask(addr, "GET", &path(second.match_id), "").await?;
+    assert_eq!(recent, withheld);
+    server.shutdown().await?;
+    Ok(())
+}
+
+async fn forfeit(host: &mut Client, guest: &mut Client, match_id: u64) -> TestResult {
+    host.send(&ClientMessage::Forfeit { match_id }).await?;
+    for client in [host, guest] {
+        assert_eq!(client.ended().await?.reason, MatchEndReason::Forfeit);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seed_withheld_by_a_former_service_waits_a_day_from_the_start() -> TestResult {
+    let folder = Folder::new()?;
+    let server = open(&folder).await?;
+    let storage = server.storage();
+    storage.try_record_seed(1, MatchSeed(SEED), true)?;
+    storage.shutdown().await?;
+    assert!(stored(&folder, 1)?.withheld);
+    folder.delay_seed(1, -YEAR_S)?;
+    let server = open(&folder).await?;
+    wait_for_clock(&folder, &server).await?;
+    assert!(stored(&folder, 1)?.waits_a_day());
+    let answer = ask(server.local_addr(), "GET", &path(1), "").await?;
+    assert_eq!(answer.status, 404);
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_match_cancelled_by_a_stop_keeps_its_seed() -> TestResult {
+    let folder = Folder::new()?;
+    let server = open(&folder).await?;
+    let addr = server.local_addr();
+    wait_for_clock(&folder, &server).await?;
+    let (mut host, _guest, _, private) = private_match(addr, [1, 2], team(STURDY)?).await?;
+    let teams = [team(STURDY)?; 2];
+    let (mut first, _second, ranked) = ranked_match(addr, [3, 4], teams).await?;
+    server.shutdown().await?;
+    for (client, started) in [(&mut host, private), (&mut first, ranked)] {
+        client.notice().await?;
+        assert_eq!(client.ended().await?.reason, MatchEndReason::Cancelled);
+        let kept = stored(&folder, started.match_id)?;
+        assert!(kept.waits_a_day(), "{}", kept.wait_s);
+        verify_seed(started.match_id, &kept.seed, &started.seed_commitment)?;
+    }
+    let database = rusqlite::Connection::open(folder.database())?;
+    let results: i64 = database.query_row("SELECT COUNT(*) FROM matches", [], |row| row.get(0))?;
+    assert_eq!(results, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seed_leaves_the_storage_with_age_and_number() -> TestResult {
+    const KEPT: u64 = 1_000_000;
+    let folder = Folder::new()?;
+    let server = open(&folder).await?;
+    let storage = server.storage();
+    for match_id in 1..=2 {
+        storage.try_record_seed(match_id, MatchSeed(SEED), false)?;
+    }
+    server.shutdown().await?;
+    for (match_id, days) in [(1, 91), (2, 89)] {
+        folder.delay_seed(match_id, -days * 86_400)?;
+    }
+    let server = open(&folder).await?;
+    wait_for_seed(server.local_addr(), 2).await?;
+    timeout(PATIENCE, async {
+        while folder.seed_of(1)?.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    server.shutdown().await?;
+
+    let database = rusqlite::Connection::open(folder.database())?;
+    database.execute(
+        "WITH RECURSIVE played(id) AS (SELECT 2 UNION ALL SELECT id + 1 FROM played WHERE id < ?1)
+         INSERT OR IGNORE INTO match_seeds SELECT id, zeroblob(32), unixepoch(), 0 FROM played",
+        [i64::try_from(KEPT + 2)?],
+    )?;
+    drop(database);
+    let server = open(&folder).await?;
+    let storage = server.storage();
+    storage.try_record_seed(KEPT + 3, MatchSeed(SEED), false)?;
+    storage.flush().await?;
+    assert_eq!(folder.seed_of(2)?, None);
+    for kept in [3, KEPT + 3] {
+        assert!(folder.seed_of(kept)?.is_some());
     }
     server.shutdown().await?;
     Ok(())

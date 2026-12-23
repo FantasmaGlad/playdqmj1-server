@@ -31,6 +31,10 @@ impl Series {
         self.0.push((match_id, seed));
     }
 
+    pub fn matches(&self) -> Vec<u64> {
+        self.0.iter().map(|&(match_id, _)| match_id).collect()
+    }
+
     pub const fn len(&self) -> usize {
         self.0.len()
     }

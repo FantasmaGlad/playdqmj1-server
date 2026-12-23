@@ -327,7 +327,7 @@ mod tests {
         let mut totals = LeagueTotals::load(&conn)?;
         let today = 1_800_000_000;
         days::record(&conn, today + 400 * DAY_SECS)?;
-        record_seed(&conn, 1, MatchSeed([1; 32]), today + 401 * DAY_SECS)?;
+        record_seed(&conn, 1, MatchSeed([1; 32]), today + 401 * DAY_SECS, false)?;
         let start = Instant::now();
         let mut expiry = Expiry::new(YEAR, RETRY, start);
         for (now, expected) in [

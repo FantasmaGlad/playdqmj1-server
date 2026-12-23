@@ -10,12 +10,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use playdqmj1_core::proto::{ClientMessage, OrderList, ServerName, SubmitOrders, Team};
+use playdqmj1_core::proto::{ClientMessage, OrderList, SEED_LEN, ServerName, SubmitOrders, Team};
 use playdqmj1_core::sim::{
     ActionKind, BattleOrder, FighterStats, Inventory, MonsterOrigin, SkillGroup, TeamMember, Traits,
 };
 use playdqmj1_server::rules::TABLE_FILES;
 use playdqmj1_server::{LoadedRules, ServerConfig, ServerInstance, StorageLocation};
+use rusqlite::OptionalExtension;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -130,6 +131,19 @@ pub async fn metric(admin: SocketAddr, name: &str) -> TestResult<u64> {
     Ok(value.parse()?)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredSeed {
+    pub seed: [u8; SEED_LEN],
+    pub wait_s: i64,
+    pub withheld: bool,
+}
+
+impl StoredSeed {
+    pub fn waits_a_day(&self) -> bool {
+        !self.withheld && (86_390..=86_401).contains(&self.wait_s)
+    }
+}
+
 pub struct Folder(PathBuf);
 
 impl Folder {
@@ -164,6 +178,34 @@ impl Folder {
             "WITH RECURSIVE ago(days) AS (SELECT ?1 UNION ALL SELECT days - 1 FROM ago WHERE days > 0)
              INSERT INTO recorded_days (seen_at_s) SELECT ?2 - days * 86400 FROM ago",
             rusqlite::params![days, i64::try_from(newest_s)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn seed_of(&self, match_id: u64) -> TestResult<Option<StoredSeed>> {
+        let database = rusqlite::Connection::open(self.database())?;
+        database.busy_timeout(PATIENCE)?;
+        let stored = database.query_row(
+            "SELECT seed, public_from_s - unixepoch(), withheld FROM match_seeds
+             WHERE match_id = ?1",
+            [i64::try_from(match_id)?],
+            |row| {
+                Ok(StoredSeed {
+                    seed: row.get(0)?,
+                    wait_s: row.get(1)?,
+                    withheld: row.get(2)?,
+                })
+            },
+        );
+        Ok(stored.optional()?)
+    }
+
+    pub fn delay_seed(&self, match_id: u64, wait_s: i64) -> TestResult {
+        let database = rusqlite::Connection::open(self.database())?;
+        database.busy_timeout(PATIENCE)?;
+        database.execute(
+            "UPDATE match_seeds SET public_from_s = unixepoch() + ?2 WHERE match_id = ?1",
+            [i64::try_from(match_id)?, wait_s],
         )?;
         Ok(())
     }

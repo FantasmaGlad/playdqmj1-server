@@ -210,19 +210,29 @@ impl PvpHub {
             None => lobby.last_room(player),
         };
         if let Some(code) = left {
-            Self::close_room(&mut lobby, code, Some(session.id()));
+            self.close_room(&mut lobby, code, Some(session.id()));
         }
         Ok(())
     }
 
-    pub(super) fn leave_room_held_by(lobby: &mut Lobby, session: &Session, code: RoomCode) {
+    pub(super) fn leave_room_held_by(&self, lobby: &mut Lobby, session: &Session, code: RoomCode) {
         let holder = lobby.room(code).and_then(Room::waiting_player);
         if holder.is_some_and(|holder| holder.id() == session.id()) {
-            Self::close_room(lobby, code, Some(session.id()));
+            self.close_room(lobby, code, Some(session.id()));
         }
     }
 
-    pub(super) fn close_room(lobby: &mut Lobby, code: RoomCode, leaver: Option<SessionId>) {
+    fn release_seeds(&self, matches: Vec<u64>) {
+        if matches.is_empty() {
+            return;
+        }
+        let first = matches.first().copied();
+        if let Err(err) = self.storage.try_release_seeds(matches) {
+            tracing::error!(first, error = %err, "seeds of a closed room not released");
+        }
+    }
+
+    pub(super) fn close_room(&self, lobby: &mut Lobby, code: RoomCode, leaver: Option<SessionId>) {
         let Some(room) = lobby.close_room(code) else {
             return;
         };
@@ -240,5 +250,6 @@ impl PvpHub {
         let cause = lobby.ensure_open().err().unwrap_or(Refusal::RoomClosed);
         broadcast(others, || encode(&cause.answer(0)));
         lobby.publish_series_of(&room);
+        self.release_seeds(room.series.matches());
     }
 }

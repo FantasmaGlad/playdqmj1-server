@@ -22,7 +22,9 @@ fn reserve_numbers(conn: &mut Connection) -> Result<u64, ServerError> {
         )
         .optional()?;
     if matches!(former, Some((_, false))) {
-        tracing::warn!("the former service was cut, its matches in progress have no result");
+        tracing::warn!(
+            "the former service was cut, its matches in progress have neither result nor seed"
+        );
     }
     let reserved = former.map_or(1, |(next, _)| next);
     let first = next_match_id(&tx)?.max(reserved);

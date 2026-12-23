@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 use crate::error::ServerError;
 use crate::storage::days::DAY_SECS;
+use crate::storage::results::sql_integer;
 
 pub(super) const WAITING_QUERIES: usize = 64;
 pub(super) const MAX_SEEDS: u32 = 1_000_000;
@@ -44,12 +45,30 @@ impl ServiceClock {
     }
 
     pub fn a_day_after(&self, now: Instant) -> i64 {
-        self.0.map_or(UNDATED, |(start, date)| {
-            let elapsed = now.duration_since(start);
-            let started = i64::from(elapsed.subsec_nanos() > 0);
-            date.saturating_add(whole_secs(elapsed) + started + DAY_SECS)
-        })
+        self.dates(now).public_from_s
     }
+
+    pub fn dates(&self, now: Instant) -> SeedDates {
+        let Some((start, date)) = self.0 else {
+            return SeedDates {
+                now_s: i64::MIN,
+                public_from_s: UNDATED,
+            };
+        };
+        let elapsed = now.duration_since(start);
+        let started = i64::from(elapsed.subsec_nanos() > 0);
+        let now_s = date.saturating_add(whole_secs(elapsed) + started);
+        SeedDates {
+            now_s,
+            public_from_s: now_s.saturating_add(DAY_SECS),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SeedDates {
+    pub now_s: i64,
+    pub public_from_s: i64,
 }
 
 fn whole_secs(elapsed: Duration) -> i64 {
@@ -58,14 +77,39 @@ fn whole_secs(elapsed: Duration) -> i64 {
 
 pub(super) fn record_seed(
     conn: &Connection,
-    match_id: i64,
+    match_id: u64,
     seed: MatchSeed,
     public_from_s: i64,
+    withheld: bool,
 ) -> Result<(), ServerError> {
     conn.prepare_cached(
-        "INSERT INTO match_seeds (match_id, seed, public_from_s) VALUES (?1, ?2, ?3)",
+        "INSERT INTO match_seeds (match_id, seed, public_from_s, withheld)
+         VALUES (?1, ?2, ?3, ?4)",
     )?
-    .execute((match_id, seed.0, public_from_s))?;
+    .execute((sql_integer(match_id)?, seed.0, public_from_s, withheld))?;
+    Ok(())
+}
+
+pub(super) fn release_seeds(
+    conn: &Connection,
+    matches: &[u64],
+    now_s: i64,
+) -> Result<(), ServerError> {
+    let mut release = conn.prepare_cached(
+        "UPDATE match_seeds SET withheld = 0, public_from_s = MAX(public_from_s, ?2)
+         WHERE match_id = ?1 AND withheld = 1",
+    )?;
+    for &match_id in matches {
+        release.execute([sql_integer(match_id)?, now_s])?;
+    }
+    Ok(())
+}
+
+pub(super) fn release_seeds_of_former_rooms(conn: &Connection) -> Result<(), ServerError> {
+    conn.execute(
+        "UPDATE match_seeds SET withheld = 0, public_from_s = ?1 WHERE withheld = 1",
+        [UNDATED],
+    )?;
     Ok(())
 }
 
@@ -86,7 +130,8 @@ pub(super) fn published_seed(
         return Ok(None);
     };
     let mut stmt = conn.prepare_cached(
-        "SELECT seed FROM match_seeds WHERE match_id = ?1 AND public_from_s <= ?2",
+        "SELECT seed FROM match_seeds
+         WHERE match_id = ?1 AND public_from_s <= ?2 AND withheld = 0",
     )?;
     let seed = stmt.query_row([match_id, date], |row| Ok(MatchSeed(row.get(0)?)));
     Ok(seed.optional()?)
@@ -97,7 +142,7 @@ pub(super) fn forget_old_seeds(conn: &Connection, date: i64) -> Result<bool, Ser
         .prepare_cached(
             "DELETE FROM match_seeds
              WHERE match_id IN (SELECT match_id FROM match_seeds ORDER BY match_id LIMIT ?1)
-               AND public_from_s < ?2",
+               AND public_from_s < ?2 AND withheld = 0",
         )?
         .execute((AGED_AT_ONCE, date.saturating_sub(KEPT_ONCE_PUBLIC_SECS)))?;
     Ok(removed == usize::from(AGED_AT_ONCE))
@@ -116,7 +161,7 @@ pub(super) fn bound_seeds(
     let mut stmt = conn.prepare_cached(
         "DELETE FROM match_seeds
          WHERE match_id IN (SELECT match_id FROM match_seeds ORDER BY match_id LIMIT ?1)
-         RETURNING public_from_s > ?2",
+         RETURNING withheld OR public_from_s > ?2",
     )?;
     let mut lost = 0_usize;
     for secret in stmt.query_map((excess, date.unwrap_or(i64::MIN)), |row| {
@@ -164,7 +209,7 @@ mod tests {
             let mut clock = ServiceClock::default();
             clock.start(start, DATE);
             let ended = after(start, ended_ms);
-            record_seed(&conn, 1, SEED, clock.a_day_after(ended))?;
+            record_seed(&conn, 1, SEED, clock.a_day_after(ended), false)?;
             let seen = |millis| -> Result<Option<MatchSeed>, ServerError> {
                 let date = clock.date(after(ended, millis)).unwrap_or(i64::MIN);
                 published_seed(&conn, 1, date)
@@ -199,7 +244,7 @@ mod tests {
             (2, DATE + 366 * DAY_SECS),
             (3, DATE - 1),
         ] {
-            record_seed(&conn, match_id, SEED, public_from_s)?;
+            record_seed(&conn, match_id, SEED, public_from_s, false)?;
         }
         clock.start(now, DATE);
         date_late_seeds(&conn, clock.a_day_after(now))?;
@@ -217,11 +262,51 @@ mod tests {
     }
 
     #[test]
+    fn a_withheld_seed_waits_for_its_release_and_for_its_day() -> Result<(), ServerError> {
+        let conn = database()?;
+        for match_id in 1..=4 {
+            record_seed(&conn, match_id, SEED, DATE, true)?;
+        }
+        release_seeds(&conn, &[1], DATE - 1)?;
+        release_seeds(&conn, &[2], DATE)?;
+        release_seeds(&conn, &[3], DATE + 1)?;
+        release_seeds(&conn, &[1, 2, 99], DATE + 5)?;
+        for (date, public) in [
+            (DATE - 1, [false; 4]),
+            (DATE, [true, true, false, false]),
+            (DATE + 1, [true, true, true, false]),
+            (i64::MAX, [true, true, true, false]),
+        ] {
+            for (match_id, public) in (1..).zip(public) {
+                let seed = published_seed(&conn, match_id, date)?;
+                assert_eq!(seed.is_some(), public, "{match_id} {date}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_seeds_of_a_former_room_wait_a_day_from_the_start() -> Result<(), ServerError> {
+        let conn = database()?;
+        record_seed(&conn, 1, SEED, DATE - 5 * DAY_SECS, true)?;
+        record_seed(&conn, 2, SEED, DATE - 1, false)?;
+        release_seeds_of_former_rooms(&conn)?;
+        let now = Instant::now();
+        let mut clock = ServiceClock::default();
+        clock.start(now, DATE);
+        date_late_seeds(&conn, clock.a_day_after(now))?;
+        assert_eq!(published_seed(&conn, 1, DATE + DAY_SECS - 1)?, None);
+        assert_eq!(published_seed(&conn, 1, DATE + DAY_SECS)?, Some(SEED));
+        assert_eq!(published_seed(&conn, 2, DATE)?, Some(SEED));
+        Ok(())
+    }
+
+    #[test]
     fn a_seed_is_forgotten_ninety_days_after_its_publication() -> Result<(), ServerError> {
         let conn = database()?;
         let limit = DATE - 90 * DAY_SECS;
         for (match_id, public_from_s) in (1..).zip([limit - 1, limit, DATE, UNDATED]) {
-            record_seed(&conn, match_id, SEED, public_from_s)?;
+            record_seed(&conn, match_id, SEED, public_from_s, false)?;
         }
         assert!(!forget_old_seeds(&conn, DATE)?);
         assert_eq!(numbers(&conn)?, [2, 3, 4]);
@@ -232,7 +317,7 @@ mod tests {
     fn the_oldest_seeds_leave_beyond_the_limit() -> Result<(), ServerError> {
         let conn = database()?;
         for match_id in 1..=5 {
-            record_seed(&conn, match_id, SEED, DATE + match_id)?;
+            record_seed(&conn, match_id, SEED, DATE, false)?;
         }
         bound_seeds(&conn, 5, Some(DATE))?;
         assert_eq!(numbers(&conn)?.len(), 5);

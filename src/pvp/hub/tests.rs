@@ -380,6 +380,12 @@ fn a_battle_the_engine_refuses_is_cancelled_without_a_winner() -> TestResult {
             assert_eq!(end.reason, MatchEndReason::Cancelled);
         }
     }
+    for in_a_room in [true, false] {
+        match bench.stored.try_recv()? {
+            StorageCommand::RecordSeed { withheld, .. } => assert_eq!(withheld, in_a_room),
+            other => return Err(format!("{other:?}").into()),
+        }
+    }
     assert!(bench.stored.try_recv().is_err());
     assert_eq!(bench.hub.active_match_count(), 0);
     assert_eq!(bench.hub.metrics().battle_failures.value(), 2);

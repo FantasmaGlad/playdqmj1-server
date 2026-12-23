@@ -1,3 +1,4 @@
+use playdqmj1_core::proto::verify_seed;
 use tokio::time::timeout;
 
 use super::*;
@@ -48,6 +49,62 @@ async fn a_result_that_storage_never_confirms_does_not_hold_the_stop() -> TestRe
     let end = first.ended().ok_or("end")?;
     assert_eq!((end.reason, end.ratings), (MatchEndReason::Forfeit, None));
     assert!(first.ended().is_none());
+    Ok(())
+}
+
+#[test]
+fn a_match_without_a_result_leaves_its_seed_to_the_storage() -> TestResult {
+    let mut bench = Bench::new()?;
+    let now = Moment::now();
+    let (_host, guest, _, private) = bench.private_match(now)?;
+    let (_first, _second, ranked) = bench.ranked_match(now)?;
+    bench.hub.cancel_matches(now);
+    bench
+        .hub
+        .handle(&guest.session, &ClientMessage::RoomLeave, now);
+    let mut sent = Vec::new();
+    while let Ok(command) = bench.stored.try_recv() {
+        sent.push(match command {
+            StorageCommand::RecordSeed {
+                match_id,
+                seed,
+                withheld,
+            } => {
+                let started = [&private, &ranked][usize::from(match_id == ranked.match_id)];
+                verify_seed(match_id, &seed.0, &started.seed_commitment)?;
+                (vec![match_id], Some(withheld))
+            }
+            StorageCommand::ReleaseSeeds(matches) => (matches, None),
+            other => return Err(format!("{other:?}").into()),
+        });
+    }
+    let (private, ranked) = (private.match_id, ranked.match_id);
+    assert_eq!(
+        sent,
+        [
+            (vec![private], Some(true)),
+            (vec![ranked], Some(false)),
+            (vec![private], None),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_seed_that_storage_refuses_keeps_neither_players_nor_room() -> TestResult {
+    let mut bench = Bench::new()?;
+    let now = Moment::now();
+    let (mut host, guest, _, started) = bench.private_match(now)?;
+    bench.stored.close();
+    let match_id = started.match_id;
+    let forfeit = ClientMessage::Forfeit { match_id };
+    bench.hub.handle(&guest.session, &forfeit, now);
+    assert_eq!(host.ended().ok_or("end")?.reason, MatchEndReason::Forfeit);
+    bench
+        .hub
+        .handle(&guest.session, &ClientMessage::RoomLeave, now);
+    let lobby = bench.hub.lobby()?;
+    assert_eq!((lobby.matches.len(), lobby.kept_rooms()), (0, 0));
     Ok(())
 }
 

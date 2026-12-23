@@ -32,7 +32,7 @@ impl PvpHub {
             }
         }
         for code in lobby.idle_rooms() {
-            Self::close_room(&mut lobby, code, None);
+            self.close_room(&mut lobby, code, None);
         }
     }
 

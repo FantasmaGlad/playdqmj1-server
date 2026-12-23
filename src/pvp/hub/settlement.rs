@@ -12,6 +12,7 @@ use crate::pvp::battle::Outcome;
 use crate::pvp::match_state::{ActiveMatch, SharedMatch};
 use crate::pvp::moment::Moment;
 use crate::pvp::rating::{RatingOutcome, displayed};
+use crate::storage::MatchSeed;
 
 const UNWRITTEN_RATING: ServerMessage<'static> = ServerMessage::Error(ProtocolErrorFrame {
     code: ProtocolErrorCode::InternalError,
@@ -96,6 +97,7 @@ impl PvpHub {
                 }
             }
         } else {
+            self.record_seed(&active);
             Rating::Unranked
         };
         self.finish(lobby, &active, outcome, &rating);
@@ -103,6 +105,15 @@ impl PvpHub {
             self.keep_room(lobby, code, &mut active, now);
         }
         Ok(())
+    }
+
+    fn record_seed(&self, ended: &ActiveMatch) {
+        let match_id = ended.match_id;
+        let seed = MatchSeed(ended.battle.seed());
+        let withheld = ended.room.is_some();
+        if let Err(err) = self.storage.try_record_seed(match_id, seed, withheld) {
+            tracing::error!(match_id, error = %err, "seed of a match refused by storage");
+        }
     }
 
     pub(crate) fn announce_unwritten_results(&self) {

@@ -543,7 +543,7 @@ mod tests {
         insert_matches(&conn, 2 * PRUNE_BATCH_SIZE)?;
         conn.execute(
             "WITH RECURSIVE seed(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seed WHERE n < ?1)
-             INSERT INTO match_seeds SELECT 2 * n, zeroblob(32), 1 FROM seed",
+             INSERT INTO match_seeds SELECT 2 * n, zeroblob(32), 1, 0 FROM seed",
             [2 * PRUNE_BATCH_SIZE],
         )?;
         let mut totals = LeagueTotals::load(&conn)?;

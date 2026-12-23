@@ -78,7 +78,7 @@ pub(super) fn record_match(
             ts
         ],
     )?;
-    record_seed(sp, match_id, m.seed, seed_public_from_s)?;
+    record_seed(sp, m.match_id, m.seed, seed_public_from_s, false)?;
     let (d0, d1) = build_rating_updates(m, league, ts, elo);
     upsert_rating(sp, &d0)?;
     upsert_rating(sp, &d1)?;

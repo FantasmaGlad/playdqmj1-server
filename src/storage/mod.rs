@@ -117,8 +117,25 @@ pub(crate) enum StorageCommand {
         confirmed: Option<RecordedMatch>,
         _hold: Hold,
     },
+    RecordSeed {
+        match_id: u64,
+        seed: MatchSeed,
+        withheld: bool,
+    },
+    ReleaseSeeds(Vec<u64>),
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
+}
+
+impl StorageCommand {
+    fn matches(&self) -> Vec<u64> {
+        match self {
+            Self::RecordMatch { record, .. } => vec![record.match_id],
+            Self::RecordSeed { match_id, .. } => vec![*match_id],
+            Self::ReleaseSeeds(matches) => matches.clone(),
+            Self::UpsertPlayer { .. } | Self::Flush(_) | Self::Shutdown(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +199,28 @@ impl StorageHandle {
             })
             .map_err(|e| self.health.send_error(&e))?;
         Ok(rx)
+    }
+
+    pub fn try_record_seed(
+        &self,
+        match_id: u64,
+        seed: MatchSeed,
+        withheld: bool,
+    ) -> Result<(), ServerError> {
+        let command = StorageCommand::RecordSeed {
+            match_id,
+            seed,
+            withheld,
+        };
+        self.tx
+            .try_send(command)
+            .map_err(|e| self.health.send_error(&e))
+    }
+
+    pub fn try_release_seeds(&self, matches: Vec<u64>) -> Result<(), ServerError> {
+        self.tx
+            .try_send(StorageCommand::ReleaseSeeds(matches))
+            .map_err(|e| self.health.send_error(&e))
     }
 
     pub async fn published_seed(&self, match_id: u64) -> Result<Option<MatchSeed>, ServerError> {

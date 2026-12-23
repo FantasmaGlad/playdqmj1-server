@@ -123,8 +123,14 @@ fn create_tables(conn: &Connection) -> Result<(), ServerError> {
             FOREIGN KEY (key_id) REFERENCES players(key_id)
         );
         CREATE INDEX IF NOT EXISTS idx_ratings_rank
-            ON league_ratings (league, rating DESC, wins DESC, key_id ASC);
-        CREATE TABLE IF NOT EXISTS matches (
+            ON league_ratings (league, rating DESC, wins DESC, key_id ASC);",
+    )?;
+    create_match_tables(conn)
+}
+
+fn create_match_tables(conn: &Connection) -> Result<(), ServerError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS matches (
             match_id INTEGER PRIMARY KEY,
             league INTEGER NOT NULL,
             p0_key_id BLOB NOT NULL,
@@ -139,7 +145,8 @@ fn create_tables(conn: &Connection) -> Result<(), ServerError> {
         CREATE TABLE IF NOT EXISTS match_seeds (
             match_id INTEGER PRIMARY KEY,
             seed BLOB NOT NULL CHECK(typeof(seed)='blob' AND length(seed)=32),
-            public_from_s INTEGER NOT NULL
+            public_from_s INTEGER NOT NULL,
+            withheld INTEGER NOT NULL CHECK(withheld IN (0,1))
         );
         CREATE TABLE IF NOT EXISTS recorded_days (
             day INTEGER PRIMARY KEY,
