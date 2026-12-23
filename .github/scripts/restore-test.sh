@@ -10,17 +10,6 @@ paste_guide() {
     | PATH="$work/bin:$work:$PATH" bash --norc 2>&1) || status=$?
 }
 
-newest_copy() {
-  find "$work/backups" -type f | sort | tail -n 1
-}
-
-begin() {
-  restore_world
-  "$work/playdqmj1-backup" > /dev/null
-  play
-  : > "$work/state/systemctl"
-}
-
 compress_as_copy() {
   zstd --quiet --force "$1" -o "$(newest_copy)"
   rm "$1"
@@ -113,16 +102,33 @@ check_return_to_the_replaced_database() {
 }
 
 check_large_copy() {
-  local size
+  local size grown
   begin
   size=$(zstd --quiet --decompress --stdout "$(newest_copy)" | wc -c)
   cp "$work/playdqmj1-install" "$work/complete"
   adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES="$((size - 1))"
+  rm "$work"/var/playdqmj1.sqlite*
   refuses "a copy larger than any database of the server" "holds more than $((size - 1)) bytes" --restore "$(newest_copy)"
+  cp -a "$work"/saved/var/* "$work/var/"
+  play
   holds "the server keeps its database after it" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 player"
   holds "nothing is left of the large copy" nothing_is_prepared
   adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES="$size"
+  rm "$work"/var/playdqmj1.sqlite*
   accepts "a copy of the largest size is restored" "server 1.0.0 none" --restore "$(newest_copy)"
+  adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES=4096
+  restore_world
+  sqlite3 "$work/var/playdqmj1.sqlite" "CREATE TABLE more(bytes); INSERT INTO more SELECT randomblob(4000) FROM generate_series(1, 200); PRAGMA wal_checkpoint(TRUNCATE)" > /dev/null
+  grown=$(stat --format=%s "$work/var/playdqmj1.sqlite")
+  touch "$work/behaviour/2.0.0/unhealthy"
+  run server 2.0.0
+  rm "$work/behaviour/2.0.0/unhealthy"
+  holds "a database that outgrew the limit is returned after a refused version" \
+    test "$status $(active server) $(rows schema_meta) $(rows log)" = "1 server 1.0.0 none 2 1.0.0 1.0.0"
+  sqlite3 "$work/larger" "CREATE TABLE more(bytes); INSERT INTO more SELECT randomblob(4000) FROM generate_series(1, 400)"
+  compress_as_copy "$work/larger"
+  refuses "a copy larger than such a database is still refused" "holds more than $(stat --format=%s "$work/var/playdqmj1.sqlite") bytes" --restore "$(newest_copy)"
+  holds "the database that outgrew the limit is untouched" test "$(stat --format=%s "$work/var/playdqmj1.sqlite")" -ge "$((grown - 8192))"
   mv "$work/complete" "$work/playdqmj1-install"
 }
 
@@ -239,6 +245,7 @@ check_unfinished_restoration() {
   holds "a program that reads the database halfway leaves a file of the same name" test -s "$(kept_databases replaced)-wal"
   power_on
   holds "the restoration is finished with the copy all the same" world_is "server 1.0.0 none, running 1.0.0, schema 2, log 1.0.0 1.0.0"
+  holds "the stray file is kept apart" test -e "$(dirname "$(kept_databases replaced)")"/later.*/playdqmj1.sqlite-wal
   holds "nothing that was moved aside is replaced" \
     test "$(sqlite3 "$(kept_databases replaced)" "SELECT COUNT(*) FROM log WHERE version = 'player'")" = 2
 }

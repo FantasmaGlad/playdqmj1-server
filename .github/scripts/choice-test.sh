@@ -105,6 +105,14 @@ check_usable_copy() {
   holds "a damaged copy is seen when the command runs" test "$(grep -c 'server <version> to replace it by a newer version; --rollback server fails' <<< "$output")" = 1
   accepts "a version whose copy is damaged is replaced" "server 3.0.0 2.0.0" server 3.0.0
   wait_for_a_choice
+  sqlite3 "$work/larger" "CREATE TABLE more(bytes); INSERT INTO more SELECT randomblob(4000) FROM generate_series(1, 200)"
+  zstd --quiet --force "$work/larger" -o "$(find "$work/backups" -type f)"
+  cp "$work/playdqmj1-install" "$work/complete"
+  adapt "$work/playdqmj1-install" MAX_DATABASE_BYTES=4096
+  run --status
+  holds "a copy that is too large is seen as unusable" test "$(grep -c -- '--rollback server fails' <<< "$output")" = 1
+  mv "$work/complete" "$work/playdqmj1-install"
+  wait_for_a_choice
   accepts "the rollback that is offered works" "server 1.0.0 none" --rollback server
 }
 

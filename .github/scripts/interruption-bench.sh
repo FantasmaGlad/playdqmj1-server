@@ -140,6 +140,17 @@ wait_for_a_choice() {
   power_on
 }
 
+newest_copy() {
+  find "$work/backups" -type f | sort | tail -n 1
+}
+
+begin() {
+  restore_world
+  "$work/playdqmj1-backup" > /dev/null
+  play
+  : > "$work/state/systemctl"
+}
+
 create_failing_commands
 publish server 1.0.0
 publish web 1.0.0

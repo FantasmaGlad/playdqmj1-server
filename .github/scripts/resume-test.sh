@@ -251,6 +251,8 @@ without the schema of its copy|s/^schema=.*/schema=/
 that waits for a choice about no copy|s/^schema=.*/schema=/; s/^copy=.*/copy=/; s/^blocked=.*/blocked=yes/
 whose replaced activation has no copy|s/^replaced=.*/replaced=1.0.0,,2,,1700000000/
 whose replaced activation has another version|s/^replaced=.*/replaced=..,,2,\/copy,1700000000/
+that asks for a copy without its move|s/^asked=.*/asked=\/copy/
+that asks for a copy without a valid path|s/^asked=.*/asked=copy/; s/^moving=.*/moving=\/moved/
 FILES
 }
 
