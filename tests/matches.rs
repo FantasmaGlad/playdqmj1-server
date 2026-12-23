@@ -9,7 +9,7 @@ use common::{
 };
 use playdqmj1_core::proto::{
     ActionFault, ClientMessage, ErrorDetail, League, MatchEndReason, ProtocolErrorCode,
-    RatingChange, SPECTATOR_SIDE, Team, TeamFault, verify_seed,
+    RatingChange, RoomCreate, SPECTATOR_SIDE, Team, TeamFault, verify_seed,
 };
 use playdqmj1_core::sim::{ActionKind, BattleWinner, Inventory, ItemStack, LogEvent};
 use playdqmj1_server::{ServerInstance, StorageLocation};
@@ -449,6 +449,33 @@ async fn a_result_refused_by_the_database_announces_no_rating() -> TestResult {
     assert!(server.storage().is_stale());
     assert_eq!(server.storage().error_count(), 1);
     drop(external);
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_guest_with_a_forbidden_team_leaves_the_room_open() -> TestResult {
+    let server = start(|_| {}).await?;
+    let addr = server.local_addr();
+    let (mut host, mut guest) = (
+        Client::connect(addr, 91).await?,
+        Client::connect(addr, 92).await?,
+    );
+    let create = ClientMessage::RoomCreate(RoomCreate {
+        league: League::Vanilla,
+        allow_spectators: false,
+        team: team(STURDY)?,
+    });
+    host.send(&create).await?;
+    let code = host.room_created().await?;
+    let mut forbidden = member(STURDY);
+    forbidden.stats.attack = 999;
+    let forbidden = Team::new(&[forbidden], Inventory::default())?;
+    guest.join_room(code, Some(forbidden)).await?;
+    assert_eq!(guest.error().await?.code, ProtocolErrorCode::InvalidTeam);
+    guest.join_room(code, Some(team(STURDY)?)).await?;
+    assert_eq!(guest.started().await?.league, League::Vanilla);
+    assert_eq!(host.started().await?.league, League::Vanilla);
     server.shutdown().await?;
     Ok(())
 }
