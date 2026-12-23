@@ -34,7 +34,7 @@ fn a_stop_keeps_a_result_already_decided() -> TestResult {
 async fn a_result_that_storage_never_confirms_does_not_hold_the_stop() -> TestResult {
     let bench = Bench::new()?;
     let now = Moment::now();
-    let (_first, second, started) = bench.ranked_match(now)?;
+    let (mut first, second, started) = bench.ranked_match(now)?;
     let match_id = started.match_id;
     let forfeit = ClientMessage::Forfeit { match_id };
     bench.hub.handle(&second.session, &forfeit, now);
@@ -43,10 +43,11 @@ async fn a_result_that_storage_never_confirms_does_not_hold_the_stop() -> TestRe
         results: Duration::from_millis(20),
     };
     timeout(PATIENCE, end_matches(&bench.hub, limits)).await?;
-    assert_eq!(bench.hub.active_match_count(), 1);
-    let over = bench.hub.matches_over();
+    timeout(PATIENCE, bench.hub.matches_over()).await?;
     bench.hub.settle(match_id, None);
-    timeout(PATIENCE, over).await?;
+    let end = first.ended().ok_or("end")?;
+    assert_eq!((end.reason, end.ratings), (MatchEndReason::Forfeit, None));
+    assert!(first.ended().is_none());
     Ok(())
 }
 

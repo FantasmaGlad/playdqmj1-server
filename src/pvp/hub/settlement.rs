@@ -98,6 +98,16 @@ impl PvpHub {
         Ok(())
     }
 
+    pub(crate) fn announce_unwritten_results(&self) {
+        let waiting: Vec<u64> = self.lobby().map_or_else(
+            |_| Vec::new(),
+            |lobby| lobby.matches.keys().copied().collect(),
+        );
+        for match_id in waiting {
+            self.settle(match_id, None);
+        }
+    }
+
     pub(super) fn settle(&self, match_id: u64, written: Option<RatingOutcome>) {
         let Ok(mut lobby) = self.lobby() else {
             return;

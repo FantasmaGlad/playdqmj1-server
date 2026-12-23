@@ -161,6 +161,7 @@ pub(crate) async fn end_matches(hub: &PvpHub, limits: StopLimits) {
     hub.cancel_matches(Moment::now());
     if timeout(limits.results, hub.matches_over()).await.is_err() {
         tracing::error!("ranked results still unwritten when stopping");
+        hub.announce_unwritten_results();
     }
 }
 
