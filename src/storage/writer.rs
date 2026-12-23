@@ -60,6 +60,7 @@ pub fn spawn_writer(
         refused_since: None,
         unpublished: None,
         publish_due: Instant::now(),
+        recovery_due: Instant::now() + timing.recovery,
         expiry: Expiry::new(timing.retention, timing.recovery, Instant::now()),
     };
     let handle = thread::Builder::new()
@@ -150,6 +151,7 @@ struct Writer {
     refused_since: Option<Instant>,
     unpublished: Option<u64>,
     publish_due: Instant,
+    recovery_due: Instant,
     expiry: Expiry,
 }
 
@@ -174,20 +176,19 @@ impl Writer {
     fn next_command(&mut self) -> Option<StorageCommand> {
         loop {
             self.erase_absent_players();
-            let limit = match self.unpublished {
-                Some(_) => self.publish_due,
-                None => Instant::now() + self.timing.recovery,
-            };
-            if let Ok(command) = self.inbox.receive_before(limit.min(self.expiry.due())) {
-                return command;
-            }
-            if Instant::now() < limit {
-                continue;
-            }
-            if self.unpublished.is_some() {
+            if self.unpublished.is_some() && self.publish_due <= Instant::now() {
                 self.publish();
-            } else {
+            }
+            if self.recovery_due <= Instant::now() {
                 self.recover();
+                self.recovery_due = Instant::now() + self.timing.recovery;
+            }
+            let mut limit = self.recovery_due.min(self.expiry.due());
+            if self.unpublished.is_some() {
+                limit = limit.min(self.publish_due);
+            }
+            if let Ok(command) = self.inbox.receive_before(limit) {
+                return command;
             }
         }
     }
