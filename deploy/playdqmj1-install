@@ -9,6 +9,7 @@ readonly ISSUER=https://token.actions.githubusercontent.com
 readonly ROOT=/srv/playdqmj1
 readonly DATABASE=/var/lib/playdqmj1/playdqmj1.sqlite
 readonly BACKUP=/usr/local/sbin/playdqmj1-backup
+readonly ENVIRONMENT=/etc/playdqmj1/server.env
 readonly PENDING=/srv/playdqmj1/pending
 readonly LOCK=/run/playdqmj1-install.lock
 readonly SERVICE=playdqmj1-server.service
@@ -41,6 +42,7 @@ former=
 former_previous=
 schema=
 copy=
+size=
 waiting=
 moving=
 blocked=
@@ -48,6 +50,7 @@ began=
 replaced=
 prepared=
 trial=
+limit=
 
 usage() {
   cat <<'USAGE'
@@ -108,6 +111,13 @@ require_service() {
     systemctl is-enabled --quiet "$RESUME_SERVICE" \
       || fail "$RESUME_SERVICE is not enabled, a power cut would leave the refused version active: run systemctl enable $RESUME_SERVICE"
   fi
+}
+
+require_name() {
+  local name
+  name=$(sed -n 's/^[[:space:]]*PLAYDQMJ1_SERVER_NAME=//p' "$ENVIRONMENT" 2> /dev/null | tail -n 1) || name=
+  [[ "$name" =~ [^\"\'[:space:]] ]] \
+    || fail "$ENVIRONMENT does not set PLAYDQMJ1_SERVER_NAME, the public name that players sign: add the line PLAYDQMJ1_SERVER_NAME=<name of the game>, the running version is left as it is"
 }
 
 take_lock() {
@@ -306,6 +316,7 @@ save_database() {
   if [ -e "$DATABASE" ] || [ -L "$DATABASE" ]; then
     require_movable_database
     copy=$("$BACKUP") || fail "the database could not be saved, $component is left as it is"
+    size=$(zstd --quiet --decompress --stdout "$copy" | wc --bytes) || fail "$copy is unreadable, $component is left as it is"
     schema=$(schema_version) || fail "the schema of $DATABASE is unreadable, $component is left as it is"
     say "database saved in $copy, schema $schema"
   fi
@@ -314,7 +325,7 @@ save_database() {
 write_marker() {
   local marker="$PENDING/$component"
   printf '%s=%s\n' refused "$refused" former "$former" former_previous "$former_previous" \
-    schema "$schema" copy "${waiting:-$copy}" asked "${waiting:+$copy}" moving "$moving" blocked "$blocked" began "$began" replaced "$replaced" > "$marker.new" \
+    schema "$schema" copy "${waiting:-$copy}" size "$size" asked "${waiting:+$copy}" moving "$moving" blocked "$blocked" began "$began" replaced "$replaced" > "$marker.new" \
     && sync "$marker.new" \
     && mv --no-target-directory "$marker.new" "$marker" \
     && sync "$PENDING"
@@ -327,23 +338,23 @@ clear_marker() {
 
 read_marker() {
   local name value asked='' path="^($PATH_FORM)?\$" number='((0|[1-9][0-9]{0,5})\.){2}(0|[1-9][0-9]{0,5})'
-  refused='' former='' former_previous='' schema='' copy='' waiting='' moving='' blocked='' began='' replaced=''
+  refused='' former='' former_previous='' schema='' copy='' size='' waiting='' moving='' blocked='' began='' replaced=''
   while IFS='=' read -r name value; do
     case "$name" in
-      refused | former | former_previous | schema | copy | asked | moving | blocked | began | replaced) printf -v "$name" '%s' "$value" ;;
+      refused | former | former_previous | schema | copy | size | asked | moving | blocked | began | replaced) printf -v "$name" '%s' "$value" ;;
       *) return 1 ;;
     esac
   done < "$PENDING/$component"
   is_version "$refused" || return 1
   [ -z "$former" ] || is_version "$former" || return 1
   [ -z "$former_previous" ] || is_version "$former_previous" || return 1
-  [[ "$replaced" =~ ^(($number)?,($number)?,[0-9]+,$PATH_FORM,[1-9][0-9]{0,11})?$ ]] || return 1
+  [[ "$replaced" =~ ^(($number)?,($number)?,[0-9]+,$PATH_FORM,([1-9][0-9]{0,14})?,[1-9][0-9]{0,11})?$ ]] || return 1
   if [ -n "$copy" ]; then
     [ -n "$schema" ] || return 1
   else
-    [ -z "$schema$asked$moving$blocked" ] || return 1
+    [ -z "$schema$size$asked$moving$blocked" ] || return 1
   fi
-  [[ "$schema" =~ ^[0-9]*$ && "$copy" =~ $path && "$asked" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]] \
+  [[ "$schema" =~ ^[0-9]*$ && "$size" =~ ^([1-9][0-9]{0,14})?$ && "$copy" =~ $path && "$asked" =~ $path && "$moving" =~ $path && "$blocked" =~ ^(yes)?$ && "$began" =~ ^[1-9][0-9]{0,11}$ ]] \
     || return 1
   if [ -n "$asked" ]; then
     [ -n "$moving" ] || return 1
@@ -377,13 +388,14 @@ return_database() {
     return 1
   else
     file+="/$(basename "$DATABASE")"
-    if half_moved "$file"; then
+    if half_moved; then
       stop_server && swap_database "$file" "$moving"
     elif is_moved "$file"; then
       say "the database is restored from $copy"
     elif is_asked; then
       finish_restoration "$file"
     else
+      forget_unused_copy "$moving"
       moving=
       return_whole_database "$file"
     fi
@@ -393,6 +405,7 @@ return_database() {
 finish_restoration() {
   if [ -L "$ROOT/current/$component" ] || [ -z "$moving" ]; then
     say "$(operation) did not begin, the database is kept"
+    forget_unused_copy "$moving"
   else
     stop_server && put_back_copy "$1"
   fi
@@ -480,22 +493,35 @@ keep_refused() {
 }
 
 half_moved() {
-  local file=$1 suffix
-  [ -n "$moving" ] && [ -f "$moving/restored" ] && [ ! -L "$ROOT/current/$component" ] || return 1
-  for suffix in -journal -wal -shm ''; do
-    if [ -e "$file$suffix" ] && [ -e "$moving/$(basename "$file")$suffix" ]; then
-      return 1
-    fi
-  done
+  [ -n "$moving" ] && [ -f "$moving/restored" ] && [ ! -L "$ROOT/current/$component" ]
 }
 
 is_moved() {
-  [ -n "$moving" ] && [ -e "$1" ] && [ ! -e "$moving/restored" ]
+  [ -d "$moving" ] && [ -e "$1" ] && [ ! -e "$moving/restored" ] \
+    && { is_restoration || [ "$(version_at "$ROOT/current/$component")" != "$refused" ]; }
+}
+
+is_unstarted_request() {
+  [ -n "$waiting" ] && [ "$(version_at "$ROOT/current/$component")" = "$refused" ]
 }
 
 forget_prepared() {
   rm -rf "$(dirname "$(dirname "$1")")"/.playdqmj1-restore.*
   prepared=
+}
+
+forget_unused_copy() {
+  if [ -d "$1" ] && [ "$(ls --almost-all "$1")" = restored ]; then
+    rm -r "$1" || complain "$1, a copy that is not used, could not be removed"
+  fi
+}
+
+forget_unnamed_copies() {
+  local directory
+  for directory in "$1"/playdqmj1-refused-* "$1"/playdqmj1-replaced-*; do
+    grep --quiet --no-messages --line-regexp --fixed-strings "moving=$directory" "$PENDING/server" \
+      || forget_unused_copy "$directory"
+  done
 }
 
 prepare_copy() {
@@ -530,8 +556,6 @@ copy_state() {
 try_copy() {
   if ! decompress "$1"; then
     echo unchecked
-  elif is_oversized "$1"; then
-    echo unusable
   elif is_sound "$1"; then
     echo sound
   elif [ ! -e "$1" ]; then
@@ -541,19 +565,30 @@ try_copy() {
   fi
 }
 
+largest_database() {
+  local file bytes largest=$MAX_DATABASE_BYTES
+  [ "${size:-0}" -le "$largest" ] || largest=$size
+  for file in "$DATABASE" "$DATABASE-wal" "${moving:-/nonexistent}/$(basename "$DATABASE")"; do
+    bytes=$(stat --dereference --format=%s "$file" 2> /dev/null) || continue
+    [ "$bytes" -le "$largest" ] || largest=$bytes
+  done
+  echo "$largest"
+}
+
 decompress() {
-  zstd --quiet --decompress --stdout "$copy" | head --bytes="$((MAX_DATABASE_BYTES + 1))" > "$1" || is_oversized "$1"
+  limit=$(largest_database) || return 1
+  zstd --quiet --decompress --stdout "$copy" | head --bytes="$((limit + 1))" > "$1" || is_oversized "$1"
 }
 
 is_oversized() {
-  [ "$(stat --format=%s "$1")" -gt "$MAX_DATABASE_BYTES" ]
+  [ "$(stat --format=%s "$1")" -gt "$limit" ]
 }
 
 check_copy() {
   local directory=$1 restored=$2
   decompress "$restored" || return 1
   if is_oversized "$restored"; then
-    complain "$copy holds more than $MAX_DATABASE_BYTES bytes, the limit of the database"
+    complain "$copy holds more than $limit bytes, the limit of the database and more than the current one"
     return 1
   fi
   is_sound "$restored" || return 1
@@ -586,6 +621,7 @@ swap_database() {
   say "the $name database and its later writes are moved to $kept"
   if ! begin_move "$kept"; then
     complain "the move could not be prepared, the database is left as it is"
+    [ "$kept" = "$moving" ] || forget_unused_copy "$kept"
     return 1
   fi
   if ! move_database "$file" "$kept"; then
@@ -611,16 +647,22 @@ begin_move() {
 }
 
 move_database() {
-  local file=$1 kept=$2 suffix
+  local file=$1 kept=$2 suffix name place later=
+  name=$(basename "$file")
   for suffix in -journal -wal -shm ''; do
     if [ -e "$file$suffix" ] || [ -L "$file$suffix" ]; then
+      place=$kept
+      if [ -e "$kept/$name" ] || [ -e "$kept/$name$suffix" ]; then
+        [ -n "$later" ] || later=$(mktemp -d "$kept/later.XXXXXX") || return 1
+        place=$later
+      fi
       if [ -f "$file$suffix" ] && [ ! -L "$file$suffix" ]; then
         sync "$file$suffix" || return 1
       fi
-      mv --no-target-directory "$file$suffix" "$kept/$(basename "$file")$suffix" || return 1
+      mv --no-target-directory "$file$suffix" "$place/$name$suffix" || return 1
     fi
   done
-  sync "$kept" "$(dirname "$file")" \
+  sync "$kept" "$(dirname "$file")" ${later:+"$later"} \
     && mv --no-target-directory "$kept/restored" "$file" \
     && sync "$kept" "$(dirname "$file")"
 }
@@ -698,7 +740,7 @@ settle_marker() {
     clear_marker
   else
     refused=$former
-    IFS=, read -r former former_previous schema copy began <<< "$replaced"
+    IFS=, read -r former former_previous schema copy size began <<< "$replaced"
     waiting=
     moving=
     blocked=yes
@@ -788,7 +830,7 @@ recover_component() {
     if [ "$blocked" = yes ] && replaces_refused; then
       require_unusable_copy
       say "the activation of $component $refused is given up if $requested_version answers"
-      replaces="$former,$former_previous,$schema,$copy,$began"
+      replaces="$former,$former_previous,$schema,$copy,$size,$began"
       return
     fi
     if [ "$blocked" = yes ] && [ "$action" = restore ]; then
@@ -808,8 +850,9 @@ recover_component() {
 
 read_interrupted() {
   read_marker || fail "$PENDING/$component does not describe an activation: compare --status with the running version, then remove this file"
-  if [ -n "$waiting" ] && [ -L "$ROOT/current/$component" ] && [ -e "$moving/restored" ]; then
+  if is_unstarted_request; then
     say "$(operation) did not begin, the database is kept"
+    forget_unused_copy "$moving"
     forget_request
     write_marker || fail "$PENDING/$component could not be written"
   fi
@@ -857,6 +900,7 @@ describe_restoration() {
   former=$refused
   former_previous=$(version_at "$ROOT/previous/$component")
   schema=$(schema_version 2> /dev/null) || schema=
+  size=
   waiting=
   moving=
   blocked=
@@ -922,6 +966,7 @@ activate() {
   refused=$1
   schema=
   copy=
+  size=
   waiting=
   moving=
   blocked=
@@ -964,6 +1009,9 @@ install_component() {
   if [ -n "$current" ] && older "$version" "$current"; then
     fail "$component $version is older than the active $current: use playdqmj1-install --rollback $component"
   fi
+  if [ "$component" = server ]; then
+    require_name
+  fi
   if [ ! -d "$ROOT/releases/$component/$version" ]; then
     fetch_release "$version"
   fi
@@ -992,6 +1040,9 @@ print_status() {
     echo "$component: active ${current:-none}, previous ${previous:-none}"
     if [ -e "$PENDING/$component" ]; then
       read_marker || fail "$PENDING/$component does not describe an activation"
+      if is_unstarted_request; then
+        forget_request
+      fi
       if [ "$blocked" != yes ]; then
         echo "$component: $(operation "$refused") is not finished: unless a run is in progress, the next one returns to ${former:-no version} first; what stopped a return is in journalctl --identifier playdqmj1-install"
       elif [ "$(id -u)" -eq 0 ]; then
@@ -1011,6 +1062,7 @@ prepare() {
   rm -rf "${ROOT:?}"/releases/*/.staging.* "${PENDING:?}"/*.new
   if directory=$(state_directory); then
     forget_prepared "$directory/$(basename "$DATABASE")"
+    forget_unnamed_copies "$(dirname "$directory")"
   fi
   trap finish EXIT
 }

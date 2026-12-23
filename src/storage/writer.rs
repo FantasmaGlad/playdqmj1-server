@@ -9,6 +9,8 @@ use tokio::sync::{mpsc, watch};
 use crate::config::StorageLocation;
 use crate::error::ServerError;
 use crate::storage::batch::apply_batch;
+use crate::storage::days;
+use crate::storage::expiry::{Expiry, Step};
 use crate::storage::inbox::Inbox;
 use crate::storage::prune::{ScanPosition, prune_if_near_cap};
 use crate::storage::publisher::Publisher;
@@ -26,6 +28,7 @@ const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(50);
 pub struct WriterTiming {
     pub batch: Duration,
     pub recovery: Duration,
+    pub retention: Duration,
 }
 
 pub fn spawn_writer(
@@ -57,6 +60,7 @@ pub fn spawn_writer(
         refused_since: None,
         unpublished: None,
         publish_due: Instant::now(),
+        expiry: Expiry::new(timing.retention, timing.recovery, Instant::now()),
     };
     let handle = thread::Builder::new()
         .name("playdqmj1-db-writer".to_string())
@@ -146,6 +150,7 @@ struct Writer {
     refused_since: Option<Instant>,
     unpublished: Option<u64>,
     publish_due: Instant,
+    expiry: Expiry,
 }
 
 impl Writer {
@@ -168,14 +173,51 @@ impl Writer {
 
     fn next_command(&mut self) -> Option<StorageCommand> {
         loop {
+            self.erase_absent_players();
             let limit = match self.unpublished {
                 Some(_) => self.publish_due,
                 None => Instant::now() + self.timing.recovery,
             };
-            match self.inbox.receive_before(limit) {
-                Ok(command) => return command,
-                Err(_) if self.unpublished.is_some() => self.publish(),
-                Err(_) => self.recover(),
+            if let Ok(command) = self.inbox.receive_before(limit.min(self.expiry.due())) {
+                return command;
+            }
+            if Instant::now() < limit {
+                continue;
+            }
+            if self.unpublished.is_some() {
+                self.publish();
+            } else {
+                self.recover();
+            }
+        }
+    }
+
+    fn erase_absent_players(&mut self) {
+        let now = Instant::now();
+        if now < self.expiry.due() {
+            return;
+        }
+        let Database {
+            conn, retention, ..
+        } = &mut self.database;
+        if !retention.sees_connections() {
+            return self.expiry.retry_later(now);
+        }
+        let totals = &mut self.publisher.totals;
+        match self
+            .expiry
+            .advance(conn, retention, totals, (now, days::today()))
+        {
+            Ok(Step::Kept) => {}
+            Ok(Step::Erased) => {
+                self.unpublished
+                    .get_or_insert_with(|| self.health.error_count());
+            }
+            Ok(Step::Refused) => self.health.postponed.clock.increment(),
+            Err(err) => {
+                self.health.postponed.storage.increment();
+                tracing::warn!(error = %err, "absent players not erased");
+                self.expiry.retry_later(now);
             }
         }
     }
@@ -255,13 +297,20 @@ impl Writer {
 
 fn confirm(writes: Vec<StorageCommand>) {
     for entry in writes {
-        if let StorageCommand::RecordMatch {
-            reply,
-            confirmed: Some(recorded),
-            ..
-        } = entry
-            && reply.send(recorded.elo).is_err()
-        {
+        let received = match entry {
+            StorageCommand::RecordMatch {
+                reply,
+                confirmed: Some(recorded),
+                ..
+            } => reply.send(recorded.elo).is_ok(),
+            StorageCommand::UpsertPlayer {
+                reply,
+                ratings: Some(ratings),
+                ..
+            } => reply.send(ratings).is_ok(),
+            _ => true,
+        };
+        if !received {
             tracing::debug!("rating receiver dropped");
         }
     }

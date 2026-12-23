@@ -97,12 +97,13 @@ wait_for() {
 
 mkdir -m 0700 "$GNUPGHOME"
 mkdir -p "$work"/{root,var,backups,state,behaviour,remote}
+echo PLAYDQMJ1_SERVER_NAME=play.example.org > "$work/server.env"
 release=$(new_key release sign never)
 other=$(new_key other sign never)
 gpg --batch --armor --export "$release" "$other" > "$work/remote/key.asc"
 create_commands
 cp "$deploy/playdqmj1-install" "$deploy/playdqmj1-backup" "$work/"
 adapt "$work/playdqmj1-install" RELEASE_FINGERPRINT="$release" ROOT="$work/root" DATABASE="$work/var/playdqmj1.sqlite" \
-  PENDING="$work/root/pending" BACKUP="$work/playdqmj1-backup" LOCK="$work/lock" HEALTH_ATTEMPTS=2
+  PENDING="$work/root/pending" BACKUP="$work/playdqmj1-backup" ENVIRONMENT="$work/server.env" LOCK="$work/lock" HEALTH_ATTEMPTS=2
 adapt "$work/playdqmj1-backup" DATABASE="$work/var/playdqmj1.sqlite" DIRECTORY="$work/backups" READERS="$(id -gn)" \
   PENDING="$work/root/pending"

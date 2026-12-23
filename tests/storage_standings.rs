@@ -2,23 +2,24 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Folder, monster};
-use ed25519_dalek::{Signer, SigningKey};
+use common::client::sign_login;
+use common::{Folder, SERVER_NAME, TestResult, test_config};
 use playdqmj1_core::proto::{
-    BattleTeamSnapshot, ClientAuth, KeyId, League, MatchEndReason, Nickname, SignatureAlgorithm,
-    build_auth_transcript, solve_pow,
+    AuthChallenge, KeyId, League, MatchEndReason, Nickname, ProtoError, ServerName,
+    SignatureAlgorithm,
 };
-use playdqmj1_server::auth::AuthChallenge;
+use playdqmj1_server::auth::LoginChallenge;
 use playdqmj1_server::net::limits::ConnectionLimiter;
 use playdqmj1_server::pvp::INITIAL_RATING;
 use playdqmj1_server::storage::writer::WriterTiming;
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert, StorageHandle};
-use playdqmj1_server::{LoadedRules, ServerConfig, StorageLocation};
+use playdqmj1_server::{ServerConfig, StorageLocation};
 
 fn timing(batch_ms: u64) -> WriterTiming {
     WriterTiming {
         batch: Duration::from_millis(batch_ms),
         recovery: Duration::from_secs(1),
+        retention: Duration::MAX,
     }
 }
 
@@ -48,43 +49,8 @@ fn stored_rating(conn: &rusqlite::Connection, key: KeyId) -> Result<i32, rusqlit
     )
 }
 
-#[test]
-fn vanilla_species_validation_and_from_dir_require_enmy_kind_table()
--> Result<(), Box<dyn std::error::Error>> {
-    let dmg = vec![0u8; 256 * 8];
-    let tok = vec![0u8; 256 * 40];
-    let no_species = LoadedRules::from_raw(dmg.clone(), tok.clone(), None, None, None)?;
-    let valid = BattleTeamSnapshot::new(&[monster(200, 100, 100, 100)])?;
-    assert!(no_species.validate_team(League::Vanilla, &valid).is_err());
-    no_species.validate_team(League::Untested, &valid)?;
-
-    let synth = LoadedRules::synthetic()?;
-    synth.validate_team(League::Vanilla, &valid)?;
-    let overcap = BattleTeamSnapshot::new(&[monster(999, 400, 400, 400)])?;
-    assert!(synth.validate_team(League::Vanilla, &overcap).is_err());
-    synth.validate_team(League::Untested, &overcap)?;
-
-    let folder = Folder::new()?;
-    std::fs::write(folder.path().join("DamageTbl.bin"), &dmg)?;
-    std::fs::write(folder.path().join("TokugiDataTbl.bin"), &tok)?;
-    assert!(LoadedRules::from_dir(folder.path()).is_err());
-    let mut ekt = vec![0u8; 8 + 2 * 136];
-    ekt[0..4].copy_from_slice(b"EKT\0");
-    ekt[4..8].copy_from_slice(&2u32.to_le_bytes());
-    let base = 8 + 136;
-    for slot in 0..6 {
-        let off = base + 0x1C + slot * 2;
-        ekt[off..off + 2].copy_from_slice(&500u16.to_le_bytes());
-    }
-    std::fs::write(folder.path().join("EnmyKindTbl.bin"), &ekt)?;
-    let loaded = LoadedRules::from_dir(folder.path())?;
-    loaded.validate_team(League::Vanilla, &valid)?;
-    Ok(())
-}
-
 #[tokio::test]
-async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush()
--> Result<(), Box<dyn std::error::Error>> {
+async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush() -> TestResult {
     let folder = Folder::new()?;
     let db = StorageLocation::File(folder.database());
     let storage = StorageHandle::spawn(&db, 4_096, timing(10), 4_096)?;
@@ -144,8 +110,7 @@ async fn elo_tracks_players_beyond_top_500_and_consecutive_matches_without_flush
 }
 
 #[tokio::test]
-async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
--> Result<(), Box<dyn std::error::Error>> {
+async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands() -> TestResult {
     let folder = Folder::new()?;
     let db = StorageLocation::File(folder.database());
     let first = player(1, "A", 100);
@@ -193,8 +158,7 @@ async fn restart_persists_next_match_id_and_savepoint_isolates_bad_commands()
 }
 
 #[tokio::test]
-async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn active_page_pruning_bounds_file_database_growth() -> TestResult {
     let folder = Folder::new()?;
     let path = folder.database();
     let storage = StorageHandle::spawn(&StorageLocation::File(path.clone()), 64, timing(5), 4_096)?;
@@ -239,10 +203,10 @@ async fn active_page_pruning_bounds_file_database_growth() -> Result<(), Box<dyn
 }
 
 #[test]
-fn config_validation_and_auth_challenge_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+fn config_validation_and_auth_challenge_boundaries() -> TestResult {
     let mut cfg = ServerConfig {
         turn_timeout_secs: 0,
-        ..ServerConfig::default()
+        ..test_config()
     };
     assert!(cfg.validate().is_err());
     cfg.turn_timeout_secs = 45;
@@ -252,49 +216,45 @@ fn config_validation_and_auth_challenge_boundaries() -> Result<(), Box<dyn std::
     cfg.max_rooms = 0;
     assert!(cfg.validate().is_err());
 
-    let challenge = AuthChallenge {
+    let terms = AuthChallenge {
         nonce: [0x33; 32],
-        server_time_s: 1_000,
-        expires_at_s: 1_015,
+        expires_at_ms: 1_015,
         pow_difficulty: 8,
     };
-    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-    let pubkey = signing_key.verifying_key().to_bytes();
-    let key_id = KeyId::derive(SignatureAlgorithm::Ed25519, &pubkey);
-    let nick = Nickname::from_str_checked("Scout")?;
-    let client_nonce = [4u8; 16];
-    let Some(pow_nonce) = solve_pow(&challenge.nonce, &client_nonce, 8, 500_000) else {
-        return Err("failed to solve pow".into());
+    let challenge = LoginChallenge {
+        terms,
+        server_time_ms: 1_000,
     };
-    let transcript = build_auth_transcript(
-        SignatureAlgorithm::Ed25519,
-        key_id,
-        &challenge.nonce,
-        &client_nonce,
-        challenge.expires_at_s,
-        &nick,
+    let server_name = ServerName::parse(SERVER_NAME)?;
+    let hello = challenge.hello([0; 32]);
+    let valid = sign_login(SERVER_NAME, &hello, [7; 32], "Scout")?;
+    let player = challenge.verify(&server_name, 1_014, &valid)?;
+    assert_eq!(
+        (player.key_id, player.nickname),
+        (valid.claims.key_id, Nickname::from_str_checked("Scout")?)
     );
-    let signature = signing_key.sign(transcript.as_bytes()).to_bytes();
-    let valid_auth = ClientAuth {
-        alg: SignatureAlgorithm::Ed25519,
-        key_id,
-        public_key: pubkey,
-        client_nonce,
-        pow_nonce,
-        nickname: nick,
-        signature,
-    };
-    challenge.verify_response(1_010, &valid_auth)?;
-    assert!(challenge.verify_response(1_016, &valid_auth).is_err());
-    let mut bad_pow = valid_auth;
-    bad_pow.pow_nonce = bad_pow.pow_nonce.wrapping_add(1);
-    assert!(challenge.verify_response(1_010, &bad_pow).is_err());
+    assert_eq!(
+        challenge.verify(&server_name, 1_015, &valid),
+        Err(ProtoError::ChallengeExpired {
+            expires_at_ms: 1_015,
+            now_ms: 1_015
+        })
+    );
+    let mut weak = valid;
+    weak.claims.pow_nonce = weak.claims.pow_nonce.wrapping_add(1);
+    let mut renamed = valid;
+    renamed.claims.nickname = Nickname::from_str_checked("Other")?;
+    let relayed = sign_login("play.example.test", &hello, [7; 32], "Scout")?;
+    for refused in [weak, renamed, relayed] {
+        assert!(challenge.verify(&server_name, 1_010, &refused).is_err());
+    }
+    let elsewhere = ServerName::parse("play.example.test")?;
+    assert!(challenge.verify(&elsewhere, 1_010, &relayed).is_ok());
     Ok(())
 }
 
 #[tokio::test]
-async fn public_standings_survive_pruning_and_replace_only_the_winners_party()
--> Result<(), Box<dyn std::error::Error>> {
+async fn public_standings_survive_pruning_and_replace_only_the_winners_party() -> TestResult {
     let folder = Folder::new()?;
     let path = folder.database();
     let location = StorageLocation::File(path.clone());

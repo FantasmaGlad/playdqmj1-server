@@ -195,7 +195,7 @@ mod tests {
             loop {
                 let len = manager.recv(&mut state)?;
                 if &state[..len] == b"STOPPING=1" {
-                    return Ok(());
+                    return manager.shutdown(std::net::Shutdown::Both);
                 }
             }
         });

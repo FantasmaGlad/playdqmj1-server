@@ -17,7 +17,6 @@ use crate::metrics::Counter;
 use crate::net::limits::ConnectionLimiter;
 use crate::net::peer::client_ip;
 use crate::net::quota::{self, HttpQuota, QuotaError};
-use crate::net::registry::SessionRegistry;
 use crate::net::ws::WsState;
 use crate::pvp::PvpHub;
 use crate::server::TcpSlots;
@@ -36,7 +35,6 @@ pub(crate) struct Api {
     storage: StorageHandle,
     hub: PvpHub,
     limiter: ConnectionLimiter,
-    registry: SessionRegistry,
     trusted_proxy: Option<IpAddr>,
     quota: HttpQuota,
     boards: Boards,
@@ -65,7 +63,6 @@ impl Api {
             storage: ws.storage.clone(),
             hub: ws.hub.clone(),
             limiter: ws.limiter.clone(),
-            registry: ws.registry.clone(),
             trusted_proxy: ws.trusted_proxy,
             quota: HttpQuota::default(),
             boards: Boards::new(&ws.storage)?,

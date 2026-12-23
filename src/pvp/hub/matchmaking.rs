@@ -1,155 +1,118 @@
-use playdqmj1_core::proto::{
-    QueueJoin, RoomCreate, RoomCreated, RoomJoin, RoomRole, ServerMessage,
-};
+use std::sync::{Arc, Mutex};
 
-use super::lobby::MatchStartSpec;
-use super::{
-    Delivery, PvpHub, SessionId, SessionIdentity, SessionLocation, lock, random_prng_seed,
-    remove_from_queue, seat_of, stop_spectating,
-};
+use playdqmj1_core::proto::{League, QueueJoin, QueueStatus, RoomCode, ServerMessage};
+
+use super::lobby::{Lobby, Position, league_index};
+use super::{PvpHub, Subject};
 use crate::error::ServerError;
-use crate::pvp::room::{
-    WaitingRoom, allocate_room_code, join_live_match_as_spectator, join_waiting_room_spectator,
-    leave_waiting_room,
-};
+use crate::pvp::battle::Battle;
+use crate::pvp::match_state::{ActiveMatch, Contender, Seat};
+use crate::pvp::moment::Moment;
+use crate::pvp::refusal::Refusal;
+use crate::pvp::secrets::MatchSecrets;
+use crate::pvp::session::Session;
+
+pub(super) struct Pairing {
+    pub league: League,
+    pub room: Option<RoomCode>,
+    pub contenders: [Contender; 2],
+    pub spectators: Vec<Session>,
+}
 
 impl PvpHub {
-    pub(super) fn handle_queue_join(
+    pub(super) fn join_queue(
         &self,
-        ident: SessionIdentity,
-        req: QueueJoin,
-    ) -> Result<Vec<Delivery>, ServerError> {
-        self.rules.validate_team(req.league, &req.team)?;
-        let mut lobby = lock(&self.lobby)?;
-        lobby.ensure_idle(ident.session_id)?;
-        let rooms_full = lobby.rooms_in_use() >= lobby.max_rooms;
-        let queue = lobby.queue_mut(req.league);
-        if queue
-            .iter()
-            .any(|e| e.seat.player.key_id == ident.player.key_id)
-        {
-            return Err(ServerError::SelfMatchForbidden);
-        }
-        let Some(pos) = queue
-            .iter()
-            .position(|e| e.seat.player.key_id != ident.player.key_id)
-        else {
-            return lobby.enqueue(req.league, seat_of(ident), req.team);
+        session: &Session,
+        join: &QueueJoin,
+        now: Moment,
+    ) -> Result<(), Refusal> {
+        let league = join.league;
+        let contender = Contender {
+            session: session.clone(),
+            roster: self.rules.admit(league, &join.team)?,
         };
-        if rooms_full {
-            return Err(ServerError::RoomFull);
-        }
-        let prng_seed = random_prng_seed()?;
-        let opponent = queue.remove(pos).ok_or(ServerError::RoomFull)?;
-        let spec =
-            MatchStartSpec::ranked(req.league, opponent, seat_of(ident), &req.team, prng_seed);
-        self.start_match(&mut lobby, spec)
+        let mut lobby = self.lobby()?;
+        lobby.ensure_free(session)?;
+        let Some(opponent) = lobby.queues[league_index(league)].clone() else {
+            lobby.take_position(session.key_id(), Position::Queue(league));
+            lobby.queues[league_index(league)] = Some(contender);
+            session.send(&ServerMessage::QueueStatus(QueueStatus {
+                league,
+                waiting_count: 1,
+            }));
+            return Ok(());
+        };
+        let pairing = Pairing {
+            league,
+            room: None,
+            contenders: [opponent, contender],
+            spectators: Vec::new(),
+        };
+        self.start_match(&mut lobby, pairing, now)?;
+        lobby.queues[league_index(league)] = None;
+        Ok(())
     }
 
-    pub(super) fn handle_queue_leave(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Vec<Delivery>, ServerError> {
-        let mut lobby = lock(&self.lobby)?;
-        if let Some(SessionLocation::Queued(league)) = lobby.locations.get(&session_id).copied() {
-            remove_from_queue(&mut lobby, league, session_id);
-            lobby.locations.insert(session_id, SessionLocation::Idle);
+    pub(super) fn leave_queue(&self, session: &Session) -> Result<(), Refusal> {
+        let mut lobby = self.lobby()?;
+        let Some(Position::Queue(league)) = lobby.position(session.key_id()) else {
+            return Ok(());
+        };
+        lobby.leave_position(session.key_id(), Position::Queue(league));
+        let waiting = lobby.take_waiting(league);
+        if let Some(other) = waiting.filter(|waiting| waiting.session.id() != session.id()) {
+            other.session.send(&ServerMessage::QueueStatus(QueueStatus {
+                league,
+                waiting_count: 0,
+            }));
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
-    pub(super) fn handle_room_create(
+    pub(super) fn start_match(
         &self,
-        ident: SessionIdentity,
-        req: RoomCreate,
-    ) -> Result<Vec<Delivery>, ServerError> {
-        self.rules.validate_team(req.league, &req.team)?;
-        let mut lobby = lock(&self.lobby)?;
-        lobby.ensure_idle(ident.session_id)?;
-        if lobby.rooms_in_use() >= lobby.max_rooms {
-            return Err(ServerError::RoomFull);
+        lobby: &mut Lobby,
+        pairing: Pairing,
+        now: Moment,
+    ) -> Result<u64, Refusal> {
+        if lobby.matches.len() >= self.limits.max_matches {
+            return Err(Refusal::ServerFull);
         }
-        let code = allocate_room_code(&lobby)?;
-        lobby.waiting_rooms.insert(
-            code,
-            WaitingRoom {
-                code,
-                league: req.league,
-                allow_spectators: req.allow_spectators,
-                host: seat_of(ident),
-                host_team: req.team,
-                spectators: Vec::new(),
-            },
-        );
-        lobby
-            .locations
-            .insert(ident.session_id, SessionLocation::InRoom(code));
-        Ok(vec![Delivery::single(
-            ident.session_id,
-            ServerMessage::RoomCreated(RoomCreated {
-                code,
-                league: req.league,
+        let secrets = MatchSecrets::draw()?;
+        let match_id = lobby.take_match_id();
+        let rosters = pairing.contenders.each_ref().map(|side| &side.roster);
+        let battle = Battle::start(match_id, secrets, rosters).map_err(ServerError::from)?;
+        let turn_deadline = now.after(self.limits.turn_timeout);
+        let league = pairing.league;
+        let active = ActiveMatch {
+            match_id,
+            league,
+            ranked: pairing.room.is_none(),
+            room: pairing.room,
+            seats: pairing.contenders.map(|contender| Seat {
+                rating: lobby.rating(contender.session.key_id(), league),
+                contender,
+                absent_until: None,
+                silences: 0,
             }),
-        )])
-    }
-
-    pub(super) fn handle_room_join(
-        &self,
-        ident: SessionIdentity,
-        req: RoomJoin,
-    ) -> Result<Vec<Delivery>, ServerError> {
-        let mut lobby = lock(&self.lobby)?;
-        lobby.ensure_idle(ident.session_id)?;
-        if let Some(&match_id) = lobby.room_to_match.get(&req.code) {
-            return join_live_match_as_spectator(&mut lobby, match_id, ident.session_id, req.role);
-        }
-        let Some(room) = lobby.waiting_rooms.get(&req.code) else {
-            return Err(ServerError::RoomNotFound);
+            spectators: pairing.spectators,
+            battle,
+            turn_deadline,
+            ending: None,
+            recorded: false,
         };
-        if req.role == RoomRole::Spectator {
-            return join_waiting_room_spectator(&mut lobby, req.code, ident.session_id);
+        for side in 0..2 {
+            let player = active.session(side).key_id();
+            lobby.take_position(player, Position::Match(match_id));
+            active.introduce(side, false);
         }
-        if room.host.player.key_id == ident.player.key_id {
-            return Err(ServerError::SelfMatchForbidden);
+        active.introduce_to(&active.spectators);
+        if active.room.is_some() {
+            active.announce_room();
         }
-        let Some(team) = req.team else {
-            return Err(ServerError::InvalidTeam(0));
-        };
-        self.rules.validate_team(room.league, &team)?;
-        let prng_seed = random_prng_seed()?;
-        let room = lobby
-            .waiting_rooms
-            .remove(&req.code)
-            .ok_or(ServerError::RoomNotFound)?;
-        let spec = MatchStartSpec {
-            league: room.league,
-            ranked: false,
-            p0: (room.host, room.host_team),
-            p1: (seat_of(ident), &team),
-            allow_spectators: room.allow_spectators,
-            spectators: room.spectators,
-            room_code: Some(room.code),
-            prng_seed,
-        };
-        self.start_match(&mut lobby, spec)
-    }
-
-    pub(super) fn handle_room_leave(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Vec<Delivery>, ServerError> {
-        let mut lobby = lock(&self.lobby)?;
-        match lobby.locations.get(&session_id).copied() {
-            Some(SessionLocation::InRoom(code)) => {
-                lobby.locations.insert(session_id, SessionLocation::Idle);
-                Ok(leave_waiting_room(&mut lobby, code, session_id))
-            }
-            Some(SessionLocation::SpectatingMatch(match_id)) => {
-                stop_spectating(&lobby, match_id, session_id);
-                lobby.locations.insert(session_id, SessionLocation::Idle);
-                Ok(Vec::new())
-            }
-            _ => Ok(Vec::new()),
-        }
+        lobby.matches.insert(match_id, Arc::new(Mutex::new(active)));
+        let first = turn_deadline.instant;
+        lobby.deadlines.set(Subject::Match(match_id), first);
+        Ok(match_id)
     }
 }

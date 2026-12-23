@@ -1,23 +1,21 @@
+mod common;
+
+use common::TestResult;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use playdqmj1_server::proto::{KeyId, League, MatchEndReason, SignatureAlgorithm};
 use playdqmj1_server::storage::{MatchRecord, PlayerUpsert};
-use playdqmj1_server::{LoadedRules, ServerConfig, ServerInstance, StorageLocation};
+use playdqmj1_server::{ServerConfig, ServerInstance};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
 fn config() -> ServerConfig {
     ServerConfig {
-        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        admin_bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        storage: StorageLocation::InMemory,
         db_recovery_ms: 3_600_000,
-        ..ServerConfig::default()
+        ..common::test_config()
     }
 }
 
@@ -114,7 +112,7 @@ async fn spec(addr: SocketAddr) -> TestResult<Value> {
 
 #[tokio::test]
 async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
-    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let server = ServerInstance::start(config(), common::rules()?).await?;
     let addr = server.local_addr();
     let admin = server.admin_addr();
     let schema = spec(addr).await?;
@@ -190,7 +188,7 @@ async fn public_contract_caches_and_separates_admin_routes() -> TestResult {
 
 #[tokio::test]
 async fn status_follows_online_players_and_validates_only_real_changes() -> TestResult {
-    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let server = ServerInstance::start(config(), common::rules()?).await?;
     let addr = server.local_addr();
     let quiet = get(addr, "/api/v1/status").await?;
     assert_eq!(quiet.json()?["playersOnline"], 0);
@@ -207,7 +205,7 @@ async fn status_follows_online_players_and_validates_only_real_changes() -> Test
 
 #[tokio::test]
 async fn invalid_requests_are_private_problems() -> TestResult {
-    let server = ServerInstance::start(config(), LoadedRules::synthetic()?).await?;
+    let server = ServerInstance::start(config(), common::rules()?).await?;
     let addr = server.local_addr();
     let schema = spec(addr).await?;
     let path = "/api/v1/leaderboards";
@@ -245,7 +243,7 @@ async fn trusted_proxy_separates_http_and_ws_quotas() -> TestResult {
     let mut cfg = config();
     cfg.trusted_proxy = Some(cfg.bind_addr.ip());
     cfg.max_per_ip = 1;
-    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let server = ServerInstance::start(cfg, common::rules()?).await?;
     let addr = server.local_addr();
     let path = "/api/v1/status";
     let first = "X-Real-IP: 192.0.2.1\r\n";
@@ -371,7 +369,7 @@ async fn wait_for_matches(addr: SocketAddr, expected: u64) -> TestResult<Reply> 
 async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
     let mut cfg = config();
     cfg.db_batch_ms = 1;
-    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let server = ServerInstance::start(cfg, common::rules()?).await?;
     let addr = server.local_addr();
     let schema = spec(addr).await?;
     let path = "/api/v1/leaderboards";
@@ -421,7 +419,7 @@ async fn confirmed_pages_survive_new_results_and_failures() -> TestResult {
 async fn failed_storage_command_recovers_readiness_while_idle() -> TestResult {
     let mut cfg = config();
     cfg.db_recovery_ms = 20;
-    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let server = ServerInstance::start(cfg, common::rules()?).await?;
     let admin = server.admin_addr();
     let record = seed(&server).await?;
     assert!(server.storage().try_record_match(record)?.await.is_err());
@@ -447,7 +445,7 @@ async fn failed_storage_command_recovers_readiness_while_idle() -> TestResult {
 async fn returning_players_keep_the_edition_and_renames_keep_cursors() -> TestResult {
     let mut cfg = config();
     cfg.db_batch_ms = 1;
-    let server = ServerInstance::start(cfg, LoadedRules::synthetic()?).await?;
+    let server = ServerInstance::start(cfg, common::rules()?).await?;
     let addr = server.local_addr();
     let ranked = |nickname: String| PlayerUpsert {
         key_id: KeyId::derive(SignatureAlgorithm::Ed25519, &[1; 32]),

@@ -121,6 +121,10 @@ nothing_is_prepared() {
   [ -z "$(find "$work" -maxdepth 1 -name '.playdqmj1-restore.*')" ]
 }
 
+nothing_is_left_aside() {
+  [ -z "$(find "$work" -maxdepth 1 \( -name 'playdqmj1-refused-*' -o -name 'playdqmj1-replaced-*' \))" ]
+}
+
 damage_copy() {
   local copy
   copy=$(find "$work/backups" -type f)
@@ -138,6 +142,17 @@ wait_for_a_choice() {
   play
   age_marker 700
   power_on
+}
+
+newest_copy() {
+  find "$work/backups" -type f | sort | tail -n 1
+}
+
+begin() {
+  restore_world
+  "$work/playdqmj1-backup" > /dev/null
+  play
+  : > "$work/state/systemctl"
 }
 
 create_failing_commands

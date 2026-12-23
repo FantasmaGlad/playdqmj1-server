@@ -16,7 +16,15 @@ pub(super) fn apply_batch(
     for command in batch {
         let mut sp = tx.savepoint()?;
         let outcome = match command {
-            StorageCommand::UpsertPlayer(p) => record_login(&sp, p),
+            StorageCommand::UpsertPlayer {
+                player, ratings, ..
+            } => {
+                *ratings = None;
+                record_login(&sp, player).map(|login| {
+                    *ratings = Some(login.ratings);
+                    login.renamed
+                })
+            }
             StorageCommand::RecordMatch {
                 record, confirmed, ..
             } => {

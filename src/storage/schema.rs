@@ -72,6 +72,7 @@ fn apply_pragmas(conn: &Connection, max_page_count: u32) -> Result<(), ServerErr
     conn.pragma_update(None, "journal_size_limit", JOURNAL_BYTES)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "mmap_size", MMAP_BYTES)?;
     conn.pragma_update(None, "max_page_count", max_page_count)?;
@@ -128,7 +129,11 @@ fn create_tables(conn: &Connection) -> Result<(), ServerError> {
             finished_at_s INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_matches_finished
-            ON matches (finished_at_s ASC);",
+            ON matches (finished_at_s ASC);
+        CREATE TABLE IF NOT EXISTS recorded_days (
+            day INTEGER PRIMARY KEY,
+            seen_at_s INTEGER NOT NULL
+        );",
     )?;
     Ok(())
 }

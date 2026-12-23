@@ -55,13 +55,14 @@ The installed copies hold documentation values. Replace them:
 | `/etc/nftables.conf` | `DHCP4` | DHCP server, and the broadcast address |
 | `/etc/nftables.conf` | `RESOLVER4`, `RESOLVER6` | Name servers that `/etc/resolv.conf` lists, in each family. A name server of the local network that is absent from this list is unreachable, and with it every download |
 
-Then add three kinds of files that no release holds:
+Then add four kinds of files that no release holds:
 
 | File | Content |
 | :--- | :--- |
 | `/etc/nginx/certs/origin.pem`, `origin.key` | Certificate of the server and its key |
 | `/etc/nginx/certs/cloudflare-origin-pull-ca.pem` | Cloudflare origin pull authority. A client without a certificate of this authority is refused |
-| `/srv/playdqmj1/data/*.bin` | Extracted battle tables |
+| `/srv/playdqmj1/data/*.bin` | The sixteen extracted battle tables. The server does not start without one of them, and names it in its journal. Add those that a new version needs before its installation |
+| `/etc/playdqmj1/server.env` | At least `PLAYDQMJ1_SERVER_NAME=` and the name of the game, for example `play.example.org`. It is required, see [Settings](#settings) |
 
 ## Update of the files
 
@@ -136,7 +137,7 @@ A release is installed when `SHA256SUMS` is signed by the release key, the archi
 
 A closed terminal does not stop an activation, and Ctrl-C returns to the former version.
 
-A new version, a return or a restoration of the server stops it. Each match in progress then ends without a winner and changes no rating, and every player receives the close code 1001.
+A new version, a return or a restoration of the server stops it. No match begins from then on. A match that ends within 30 seconds, the default of `PLAYDQMJ1_DRAIN_TIMEOUT_SECS`, is ranked as usual. The others then end without a winner and change no rating. Every player receives the close code 1001.
 
 An older server refuses a newer database schema. The installer saves the database before each switch and restores this copy only when the refused version changed the schema. The refused database is moved, with every later write, to `/var/lib/private/playdqmj1-refused-<date>/`, which the journal names and which is never removed automatically. A rollback to a version that predates a migration is refused by that version, and the active one is kept.
 
@@ -181,7 +182,23 @@ If a database is half moved and the move cannot be finished, no version is activ
 
 ## Settings
 
-`/etc/playdqmj1/server.env` is optional and holds the environment variables that `playdqmj1-server --help` lists. The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
+`/etc/playdqmj1/server.env` holds the environment variables that `playdqmj1-server --help` lists. Only the first of these is required:
+
+| Variable | Value |
+| :--- | :--- |
+| `PLAYDQMJ1_SERVER_NAME` | Required, without a default. Host of the address that players open, in lowercase, followed by `:` and the port when it is neither 80 nor 443. A login signed for another name is refused. `playdqmj1-install server` refuses a host where it is missing, before it stops the running version |
+| `PLAYDQMJ1_RETENTION_DAYS` | Optional, 365 by default, from 30 to 3650. Days without a login after which a player is erased with its ratings, and its key replaced in its matches, as given under [Clock](#clock). The copies in `/var/backups/playdqmj1` made before keep it until they are removed. So do the databases in `/var/lib/private/playdqmj1-refused-<date>/` and `/var/lib/private/playdqmj1-replaced-<date>/`, which are never removed automatically: remove them once they are no longer needed |
+| `PLAYDQMJ1_DRAIN_TIMEOUT_SECS`, `PLAYDQMJ1_SHUTDOWN_TIMEOUT_SECS` | Optional, 30 and 10 by default. A stop can take the first plus twice the second, then the time to write the last results. Keep the sum well under `TimeoutStopSec` of the unit, 90 seconds: past it, systemd kills the server, and the matches in progress end without a message to their players. For a longer stop, raise `TimeoutStopSec` in a drop-in |
+
+The addresses, the database, and the table directory are set by the unit and take precedence over it. `LimitNOFILE` must cover `PLAYDQMJ1_MAX_TCP_CONNECTIONS`.
+
+## Clock
+
+The server never erases a player on the date of the host alone. Its database records one date per day of service, and a player is erased when as many days as `PLAYDQMJ1_RETENTION_DAYS` have been recorded since its last login. The days during which the server is stopped do not count.
+
+A clock that is behind the last recorded date, or more than two days ahead of it, erases nobody. The server writes `clock too far from the last recorded day` to its journal as an error, adds one to `playdqmj1_erasures_postponed_total{cause="clock"}` in `/metrics`, and tries again every hour. It goes on with the erasures as soon as the clock is right, or once the server has run for a day with this clock. A server that was stopped for months therefore needs no command. A wrong clock that is kept erases no player before its days are recorded.
+
+The unit is ordered after `time-sync.target`. This target waits for a synchronized clock only when `systemd-time-wait-sync.service` is enabled. The server then does not start before a time server has answered, which the firewall refuses to one of the local network.
 
 ## Cloudflare ranges
 
@@ -203,6 +220,6 @@ copy=$(find /var/backups/playdqmj1 -name '*.sqlite.zst' |
 playdqmj1-install --restore "$copy"
 ```
 
-The copy is decompressed beside the database, then its integrity and its schema are checked, while the server runs. The server is stopped only after that. When the copy is missing, damaged, given by a symbolic link, larger than 256 MiB once decompressed, not a database of the server, or of a schema newer than the current one, and when the disk has no room for it, the command fails, the server keeps running, and its database is unchanged. A current database that is unreadable has no known schema: a copy that is newer than the server is then put in place, the server does not start, and a second restoration with an older copy corrects it.
+The copy is decompressed beside the database, then its integrity and its schema are checked, while the server runs. The server is stopped only after that. When the copy is missing, damaged, given by a symbolic link, larger once decompressed than 256 MiB, the current database and the copy of an interrupted activation, not a database of the server, or of a schema newer than the current one, and when the disk has no room for it, the command fails, the server keeps running, and its database is unchanged. A current database that is unreadable has no known schema: a copy that is newer than the server is then put in place, the server does not start, and a second restoration with an older copy corrects it.
 
-The replaced database is moved, with every write that is not in the copy, to `/var/lib/private/playdqmj1-replaced-<date>/`, which the journal names and which is never removed automatically. To return to it, `sqlite3 <directory>/playdqmj1.sqlite "VACUUM INTO '<file>'"` then `zstd <file>` make a copy that `--restore` accepts. After a power cut or a killed command, the next start, installation or rollback finishes the replacement if it had begun; the server does not start on an empty database in between. An interrupted activation is undone first; when it waits for a choice, the copy given here is the one the return uses, and the former version is active again.
+The replaced database is moved, with every write that is not in the copy, to `/var/lib/private/playdqmj1-replaced-<date>/`, which the journal names and which is never removed automatically. To return to it, `sqlite3 <directory>/playdqmj1.sqlite "VACUUM INTO '<file>'"` then `zstd <file>` make a copy that `--restore` accepts. After a power cut or a killed command, the next start, installation or rollback finishes the replacement if it had begun, without reading the copy again; the server does not start on an empty database in between. A file that another program created meanwhile in place of the database is moved to a `later.*` directory beside the replaced one. An interrupted activation is undone first; when it waits for a choice, the copy given here is the one the return uses, and the former version is active again.
