@@ -11,35 +11,9 @@ use playdqmj1_core::proto::ServerName;
 use crate::error::ServerError;
 use crate::net::peer::is_unicast;
 
-pub const DEFAULT_BIND_PORT: u16 = 8080;
-pub const DEFAULT_ADMIN_BIND_PORT: u16 = 9090;
-pub const DEFAULT_MAX_CONNECTIONS: usize = 25_000;
-pub const DEFAULT_MAX_TCP_CONNECTIONS: u32 = 30_000;
-pub const DEFAULT_MAX_PER_IP: usize = 16;
-pub const DEFAULT_MAX_PER_KEY: usize = 4;
-pub const DEFAULT_MAX_ROOMS: usize = 8_192;
-pub const DEFAULT_MAX_MATCHES: usize = DEFAULT_MAX_CONNECTIONS / 2;
-pub const DEFAULT_MAX_SPECTATORS: usize = 32;
-pub const DEFAULT_POW_DIFFICULTY: u8 = 12;
-pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 15;
-pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 45;
-pub const DEFAULT_RESUME_TIMEOUT_SECS: u64 = 60;
-pub const DEFAULT_ROOM_TIMEOUT_SECS: u64 = 600;
-pub const DEFAULT_REMATCH_TIMEOUT_SECS: u64 = 60;
-pub const DEFAULT_SEND_TIMEOUT_SECS: u64 = 10;
-pub const DEFAULT_PING_INTERVAL_SECS: u64 = 20;
-pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 45;
-pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 10;
-pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
-pub const DEFAULT_MAX_FRAMES_PER_SEC: u32 = 30;
-pub const DEFAULT_FRAME_BURST: u32 = 60;
-pub const DEFAULT_DB_MAX_PAGE_COUNT: u32 = 65_536;
-pub const DEFAULT_DB_BATCH_MS: u64 = 50;
-pub const DEFAULT_DB_RECOVERY_MS: u64 = 1_000;
-pub const DEFAULT_DB_QUEUE_CAPACITY: usize = 4_096;
-pub const DEFAULT_RETENTION_DAYS: u64 = 365;
-pub const DEFAULT_OUTBOUND_QUEUE: usize = 64;
+const DEFAULT_MAX_CONNECTIONS: usize = 25_000;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 45;
+const DEFAULT_DB_MAX_PAGE_COUNT: u32 = 65_536;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REVISION: &str = env!("PLAYDQMJ1_BUILD_REVISION");
 
@@ -90,41 +64,38 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             server_name: None,
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_BIND_PORT),
-            admin_bind_addr: SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                DEFAULT_ADMIN_BIND_PORT,
-            ),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+            admin_bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
             trusted_proxy: None,
             storage: StorageLocation::File(PathBuf::from("playdqmj1.sqlite3")),
             data_dir: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
-            max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
-            max_per_ip: DEFAULT_MAX_PER_IP,
-            max_per_key: DEFAULT_MAX_PER_KEY,
-            max_rooms: DEFAULT_MAX_ROOMS,
-            max_matches: DEFAULT_MAX_MATCHES,
-            max_spectators_per_room: DEFAULT_MAX_SPECTATORS,
-            pow_difficulty: DEFAULT_POW_DIFFICULTY,
-            auth_timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS,
-            turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
-            resume_timeout_secs: DEFAULT_RESUME_TIMEOUT_SECS,
-            room_timeout_secs: DEFAULT_ROOM_TIMEOUT_SECS,
-            rematch_timeout_secs: DEFAULT_REMATCH_TIMEOUT_SECS,
-            send_timeout_secs: DEFAULT_SEND_TIMEOUT_SECS,
-            ping_interval_secs: DEFAULT_PING_INTERVAL_SECS,
+            max_tcp_connections: 30_000,
+            max_per_ip: 16,
+            max_per_key: 4,
+            max_rooms: 8_192,
+            max_matches: DEFAULT_MAX_CONNECTIONS / 2,
+            max_spectators_per_room: 32,
+            pow_difficulty: 12,
+            auth_timeout_secs: 15,
+            turn_timeout_secs: 45,
+            resume_timeout_secs: 60,
+            room_timeout_secs: 600,
+            rematch_timeout_secs: 60,
+            send_timeout_secs: 10,
+            ping_interval_secs: 20,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
-            header_timeout_secs: DEFAULT_HEADER_TIMEOUT_SECS,
-            drain_timeout_secs: DEFAULT_DRAIN_TIMEOUT_SECS,
-            shutdown_timeout_secs: DEFAULT_SHUTDOWN_TIMEOUT_SECS,
-            max_frames_per_sec: DEFAULT_MAX_FRAMES_PER_SEC,
-            frame_burst: DEFAULT_FRAME_BURST,
+            header_timeout_secs: 10,
+            drain_timeout_secs: 30,
+            shutdown_timeout_secs: 10,
+            max_frames_per_sec: 30,
+            frame_burst: 60,
             db_max_page_count: DEFAULT_DB_MAX_PAGE_COUNT,
-            db_batch_ms: DEFAULT_DB_BATCH_MS,
-            db_recovery_ms: DEFAULT_DB_RECOVERY_MS,
-            db_queue_capacity: DEFAULT_DB_QUEUE_CAPACITY,
-            retention_days: DEFAULT_RETENTION_DAYS,
-            outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE,
+            db_batch_ms: 50,
+            db_recovery_ms: 1_000,
+            db_queue_capacity: 4_096,
+            retention_days: 365,
+            outbound_queue_capacity: 64,
         }
     }
 }

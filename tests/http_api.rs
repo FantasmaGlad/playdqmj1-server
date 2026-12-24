@@ -203,6 +203,19 @@ async fn status_follows_online_players_and_validates_only_real_changes() -> Test
     Ok(())
 }
 
+fn check_refusal(reply: &Reply, schema: &Value, path: &str, status: u16) -> TestResult {
+    assert_eq!(reply.status, status);
+    assert_eq!(
+        reply.header("content-type"),
+        Some("application/problem+json")
+    );
+    assert_eq!(reply.header("cache-control"), Some("private, no-store"));
+    assert_cross_origin(reply);
+    let problem = reply.validate(schema, path)?;
+    assert_eq!(problem["status"], status);
+    Ok(())
+}
+
 #[tokio::test]
 async fn invalid_requests_are_private_problems() -> TestResult {
     let server = ServerInstance::start(config(), common::rules()?).await?;
@@ -224,15 +237,11 @@ async fn invalid_requests_are_private_problems() -> TestResult {
         ("GET", "/unknown", 404),
     ] {
         let reply = request(addr, method, &format!("{path}{params}"), "").await?;
-        assert_eq!(reply.status, status);
-        assert_eq!(
-            reply.header("content-type"),
-            Some("application/problem+json")
-        );
-        assert_eq!(reply.header("cache-control"), Some("private, no-store"));
-        assert_cross_origin(&reply);
-        let problem = reply.validate(&schema, path)?;
-        assert_eq!(problem["status"], status);
+        check_refusal(&reply, &schema, path, status)?;
+    }
+    for body in ["Content-Length: 1\r\n", "Transfer-Encoding: chunked\r\n"] {
+        let reply = request(addr, "GET", "/api/v1/status", body).await?;
+        check_refusal(&reply, &schema, "/api/v1/status", 413)?;
     }
     server.shutdown().await?;
     Ok(())
