@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://play.dqmj1.wiki/ja/"><b>遊ぶ</b></a> ·
+  <a href="https://play.dqmj1.wiki/ja/"><b>ビューアを開く</b></a> ·
   <a href="https://play.dqmj1.wiki/ja/leaderboards">ランキング</a> ·
   <a href="https://play.dqmj1.wiki/ja/status">稼働状況</a> ·
   <a href="https://play.dqmj1.wiki/api/v1/openapi.json">API</a> ·
