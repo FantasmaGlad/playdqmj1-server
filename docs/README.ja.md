@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://play.dqmj1.wiki/ja/"><b>遊ぶ</b></a> ·
   <a href="https://play.dqmj1.wiki/ja/leaderboards">ランキング</a> ·
-  <a href="https://play.dqmj1.wiki/ja/status">現状</a> ·
+  <a href="https://play.dqmj1.wiki/ja/status">稼働状況</a> ·
   <a href="https://play.dqmj1.wiki/api/v1/openapi.json">API</a> ·
   <a href="https://security.dqmj1.wiki/ja/">セキュリティ</a>
 </p>
