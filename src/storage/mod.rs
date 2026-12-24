@@ -58,15 +58,6 @@ pub struct LeaderboardSnapshots {
     pub untested: LeagueLeaderboard,
 }
 
-impl LeaderboardSnapshots {
-    pub fn for_league(&self, league: League) -> &LeagueLeaderboard {
-        match league {
-            League::Vanilla => &self.vanilla,
-            League::Untested => &self.untested,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PlayerUpsert {
     pub key_id: KeyId,

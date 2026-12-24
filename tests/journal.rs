@@ -73,7 +73,7 @@ async fn the_journal_tells_a_lost_key_and_never_a_hidden_seed() -> TestResult {
     database.execute_batch("DROP TRIGGER refuse")?;
     wait_until(|| journal.lines_with("seed keys written at last") == 1).await?;
     let keys = server.storage().seed_keys();
-    let (match_id, _) = keys.start_match(MatchOrigin::Room, Instant::now())?;
+    let (match_id, seed) = keys.start_match(MatchOrigin::Room, Instant::now())?;
     let mut tcp = TcpStream::connect(server.local_addr()).await?;
     let path = format!("/api/v1/matches/{match_id}/seed");
     let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -85,5 +85,10 @@ async fn the_journal_tells_a_lost_key_and_never_a_hidden_seed() -> TestResult {
     assert_eq!(journal.lines_with("have no proof"), 1);
     assert_eq!(journal.lines_with(&match_id.to_string()), 0);
     assert_eq!(journal.lines_with("SeedKey {"), 0);
+    let listed = format!("{seed:02x?}");
+    let joined = listed.replace(['[', ']', ',', ' '], "");
+    for told in [format!("{seed:?}"), listed, joined] {
+        assert_eq!(journal.lines_with(&told), 0);
+    }
     Ok(())
 }

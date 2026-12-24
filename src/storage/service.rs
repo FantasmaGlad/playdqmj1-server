@@ -222,14 +222,22 @@ mod tests {
         assert_eq!(synchronized(&mut conn, |conn| level(conn))?, FULL);
         assert_eq!(level(&conn)?, NORMAL);
         conn.execute_batch(
+            "CREATE TABLE levels (level INTEGER NOT NULL);
+             CREATE TRIGGER watch BEFORE UPDATE ON service_time
+             BEGIN INSERT INTO levels SELECT synchronous FROM pragma_synchronous; END;",
+        )?;
+        let pairs = [(7, pair(1, 100)), (9, pair(3, 200))];
+        save(&mut conn, &[], 20)?;
+        let written = conn.query_row("SELECT level FROM levels", [], |row| row.get::<_, i64>(0))?;
+        assert_eq!(written, FULL);
+        conn.execute_batch(
             "CREATE TRIGGER refuse BEFORE INSERT ON seed_keys WHEN NEW.slot = 9
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         )?;
-        let pairs = [(7, pair(1, 100)), (9, pair(3, 200))];
         assert!(save(&mut conn, &pairs, 50).is_err());
         assert_eq!(level(&conn)?, NORMAL);
         let former = load(&conn)?;
-        assert_eq!((former.served_s, former.keys.len()), (0, 0));
+        assert_eq!((former.served_s, former.keys.len()), (20, 0));
         Ok(())
     }
 

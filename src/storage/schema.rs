@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_survives_the_loss_of_the_process() -> Result<(), ServerError> {
+    fn a_database_opens_at_the_normal_level_of_synchronization() -> Result<(), ServerError> {
         const NORMAL: i64 = 1;
         let conn = Connection::open_in_memory()?;
         configure_and_migrate(&conn, 4096)?;
