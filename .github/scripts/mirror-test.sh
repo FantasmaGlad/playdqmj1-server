@@ -40,7 +40,11 @@ known=$(sed -n 's/.*UserKnownHostsFile=\([^ ]*\).*/\1/p' <<< "$*")
 } > "$WORK/seen"
 exec git receive-pack "$WORK/copy"
 STUB
-  chmod +x "$work/bin/gh" "$work/bin/ssh"
+  cat > "$work/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+echo "$1" >> "$WORK/pauses"
+STUB
+  chmod +x "$work/bin/gh" "$work/bin/ssh" "$work/bin/sleep"
 }
 
 commit() {
@@ -48,6 +52,7 @@ commit() {
 }
 
 run() {
+  : > "$work/pauses"
   git -C "$work/clone" fetch --quiet --tags --force --prune origin '+refs/heads/*:refs/remotes/origin/*'
   output=$(cd "$work/clone" && "$mirror" "$@" 2>&1) && status=0 || status=$?
 }
@@ -67,6 +72,10 @@ at() {
 
 seen() {
   sed -n "s/^$1 //p" "$work/seen"
+}
+
+pauses() {
+  paste -sd ' ' "$work/pauses"
 }
 
 copied_refs() {
@@ -121,13 +130,13 @@ check_strangers() {
 }
 
 check_history() {
-  local before start=$SECONDS
+  local before
   before=$(at copy refs/tags/v1.0.0)
   commit fourth
   git -C "$work/source" tag --force v1.0.0 > /dev/null
   run "$work/copy" 9
   check "a moved version is refused" refused "no longer has"
-  check "a refusal is not tried again" test "$((SECONDS - start))" -lt 9
+  check "a refusal is not tried again" test -z "$(pauses)"
   check "the copy keeps the first one" test "$(at copy refs/tags/v1.0.0)" = "$before"
   check "the commits are copied all the same" test "$(at copy main)" = "$(at source main)"
   git -C "$work/source" tag --force v1.0.0 "$before" > /dev/null
@@ -141,22 +150,21 @@ check_history() {
 }
 
 check_failures() {
-  local start=$SECONDS
   commit fifth
   fail_first 2
-  run "$work/copy" 1
+  run "$work/copy" 7
   check "a copy that fails twice is tried again, whatever it answers" test "$status $(wc -l < "$work/attempts")" = "0 3"
-  check "a pause separates the attempts" test "$((SECONDS - start))" -ge 2
+  check "a pause separates the attempts" test "$(pauses)" = "7 7"
   fail_first 9
   commit sixth
   run "$work/copy" 0
   check "a copy that always fails is reported" refused "did not take the copy after 4 attempts"
   check "it was tried four times" test "$(wc -l < "$work/attempts")" = 4
-  printf '#!/usr/bin/env bash\nsleep 3\n' > "$work/copy/hooks/pre-receive"
-  start=$SECONDS
+  printf '#!/usr/bin/env bash\necho >> "%s"\ncommand -p sleep 30\n' "$work/attempts" > "$work/copy/hooks/pre-receive"
+  : > "$work/attempts"
   run "$work/copy" 0 0.2
   check "a copy that hangs is left, tried again and reported" refused "did not take the copy after 4 attempts"
-  check "no attempt lasts" test "$((SECONDS - start))" -lt 3
+  check "each attempt is left in turn" test "$(wc -l < "$work/attempts")" = 4
   rm "$work/copy/hooks/pre-receive"
 }
 
