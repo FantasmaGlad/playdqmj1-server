@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://play.dqmj1.wiki/fr/"><b>Jouer</b></a> ·
+  <a href="https://play.dqmj1.wiki/fr/"><b>Ouvrir la visionneuse</b></a> ·
   <a href="https://play.dqmj1.wiki/fr/leaderboards">Classements</a> ·
   <a href="https://play.dqmj1.wiki/fr/status">État</a> ·
   <a href="https://play.dqmj1.wiki/api/v1/openapi.json">API</a> ·
