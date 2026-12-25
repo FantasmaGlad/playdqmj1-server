@@ -13,7 +13,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 getrandom = "0.4"
 hyper = { version = "1.13", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
-playdqmj1-core = { version = "0.1.0", git = "https://github.com/FantasmaGlad/playdqmj1-core", rev = "9d7302ad3846e2529f933f1b7eba0f93b7c09243" }
+playdqmj1-core = { version = "0.1.0", git = "https://github.com/FantasmaGlad/playdqmj1-core", rev = "2fb574842d1e362365e88b9cb253820372a8d90a" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
