@@ -10,6 +10,7 @@ checkout=$(realpath "$1")
 triple=$2
 out=$(realpath -m "$3")
 revision=$(git -C "$checkout" rev-parse HEAD)
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$checkout/Cargo.toml" | head -n 1)
 produced="$checkout/server.cdx.json"
 file="$out/playdqmj1-server-linux-${triple%%-*}.cdx.json"
 trap 'rm -f "$produced"' EXIT
@@ -29,8 +30,8 @@ export SOURCE_DATE_EPOCH
   --spec-version 1.5 --override-filename "$(basename "$produced" .json)")
 
 mkdir -p "$out"
-jq --arg root "path+file://$checkout#" --arg revision "$revision" --arg sqlite "$sqlite" '
-  walk(if type == "string" then split($root) | join("") else . end)
+jq --arg root "path+file://$checkout#" --arg version "$version" --arg revision "$revision" --arg sqlite "$sqlite" '
+  walk(if type == "string" then split($root + $version) | join("playdqmj1-server@" + $version) | split($root) | join("") else . end)
   | .metadata.component.purl = "pkg:github/fantasmaglad/playdqmj1-server@" + $revision
   | del(.metadata.component.components)
   | .components += [{

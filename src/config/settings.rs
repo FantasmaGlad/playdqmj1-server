@@ -214,7 +214,7 @@ static SETTINGS: &[Setting] = &[
         flag: "--drain-timeout",
         variable: "PLAYDQMJ1_DRAIN_TIMEOUT_SECS",
         value: "<secs>",
-        role: "Delay for running matches to end on shutdown, before they are cancelled",
+        role: "Delay for running matches to end on shutdown, before they are cancelled; keep it below TimeoutStopSec of the systemd unit",
         kind: Kind::Number(number!(drain_timeout_secs, 0, 3_600)),
     },
     Setting {

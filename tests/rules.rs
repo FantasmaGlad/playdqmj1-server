@@ -2,9 +2,10 @@ mod common;
 
 use common::{Folder, STURDY, TestResult, member, rules, tables, team};
 use playdqmj1_core::proto::{League, Team, TeamFault};
-use playdqmj1_core::sim::Inventory;
+use playdqmj1_core::sim::{Inventory, RULES_VERSION};
 use playdqmj1_server::rules::TABLE_FILES;
 use playdqmj1_server::{LoadedRules, ServerError};
+use sha2::{Digest, Sha256};
 
 fn refusal(folder: &Folder) -> String {
     match LoadedRules::from_dir(folder.path()) {
@@ -55,6 +56,19 @@ fn a_table_beyond_four_mebibytes_is_not_read() -> TestResult {
         std::fs::write(&path, vec![0; size])?;
         assert_eq!(refusal(&folder) != too_large, is_read, "{size}");
     }
+    Ok(())
+}
+
+#[test]
+fn the_digest_is_that_of_the_version_of_the_rules_and_of_the_tables() -> TestResult {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("playdqmj1-rules-v{RULES_VERSION}"));
+    for table in tables::synthetic() {
+        hasher.update((table.len() as u64).to_le_bytes());
+        hasher.update(table);
+    }
+    let expected: [u8; 32] = hasher.finalize().into();
+    assert_eq!(rules()?.digest(), expected);
     Ok(())
 }
 

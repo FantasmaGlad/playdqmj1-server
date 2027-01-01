@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::{fill_random_bytes, unix_timestamp_secs};
 use crate::error::ServerError;
+use crate::integrity::Integrity;
 
 const LABEL: &[u8; 28] = b"playdqmj1-server match seed ";
 const KEY_LEN: usize = 32;
@@ -45,7 +46,10 @@ pub(super) struct FormerService {
     pub keys: BTreeMap<u32, KeyPair>,
 }
 
-pub struct SeedKeys(Mutex<Ring>);
+pub struct SeedKeys {
+    integrity: Integrity,
+    ring: Mutex<Ring>,
+}
 
 struct Ring {
     opened: Instant,
@@ -76,14 +80,18 @@ impl SeedKeys {
         longest: LongestPlay,
         now: Instant,
     ) -> Result<Self, ServerError> {
-        let keys = Self(Mutex::new(Ring {
+        let ring = Ring {
             opened: now,
             served_s: former.served_s,
             longest,
             keys: former.keys,
             unwritten: BTreeSet::new(),
             hours: VecDeque::new(),
-        }));
+        };
+        let keys = Self {
+            integrity: Integrity::default(),
+            ring: Mutex::new(ring),
+        };
         keys.prepare(now)?;
         Ok(keys)
     }
@@ -149,7 +157,7 @@ impl SeedKeys {
     }
 
     fn ring(&self) -> Result<MutexGuard<'_, Ring>, ServerError> {
-        self.0.lock().map_err(|_| ServerError::LockPoisoned)
+        self.integrity.lock(&self.ring)
     }
 }
 
@@ -235,6 +243,7 @@ fn seed_of(secret: &[u8; KEY_LEN], match_id: u64) -> [u8; SEED_LEN] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrity::{abandon, journal_of};
 
     const ALMOST_A_DAY: Duration = Duration::from_secs(86_399);
     const DAY: Duration = Duration::from_hours(24);
@@ -429,6 +438,22 @@ mod tests {
             0x6B, 0x2D, 0xBE, 0x53,
         ];
         assert_eq!(seed_of(&secret, 0x0010_2030_4050_6071), expected);
+    }
+
+    #[test]
+    fn keys_abandoned_by_a_panic_are_refused_and_reported_once() -> Result<(), ServerError> {
+        let opened = Instant::now();
+        let keys = SeedKeys::open(after(0), LONGEST, opened)?;
+        let (match_id, _) = keys.start_match(MatchOrigin::Queue, opened)?;
+        abandon(&keys.ring);
+        let text = journal_of(|| {
+            for _ in 0..3 {
+                let refused = keys.published(match_id, opened);
+                assert!(matches!(refused, Err(ServerError::LockPoisoned)));
+            }
+        });
+        assert_eq!(text.matches("abandoned by a panic").count(), 1, "{text}");
+        Ok(())
     }
 
     #[test]
