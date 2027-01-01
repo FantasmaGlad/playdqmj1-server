@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Dragon Quest Monsters Joker (Nintendo DS), serveur de combats en ligne et API publique de PlayDQMJ1, en un seul binaire Rust. Pas encore jouable.
+  Dragon Quest Monsters Joker (DQMJ1, Nintendo DS), serveur PlayDQMJ1 pour les combats en ligne et son API publique, en Rust. Pas encore jouable.
 </p>
 
 <p align="center">
