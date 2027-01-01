@@ -154,7 +154,9 @@ jobs:
     needs: [tag, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment: release
+    environment:
+      name: release
+      deployment: false
     permissions:
       contents: write # Create the draft release and attach its files.
     steps:
