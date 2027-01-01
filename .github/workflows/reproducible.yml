@@ -56,12 +56,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: refs/tags/${{ needs.latest.outputs.tag }}
+          fetch-depth: 0
       - name: Rebuild from the tag
         run: |
           set -euo pipefail
-          .github/scripts/install-cyclonedx.sh "$HOME/.cargo/bin"
-          .github/scripts/build-release.sh . "$RUNNER_TEMP/target" "$ARCH-unknown-linux-gnu" "$RUNNER_TEMP/rebuilt"
+          source="$RUNNER_TEMP/source"
+          git clone --quiet --no-local "file://$PWD" "$source"
+          git -C "$source" checkout --quiet --detach "refs/tags/$TAG"
+          "$source/.github/scripts/install-cyclonedx.sh" "$HOME/.cargo/bin"
+          "$source/.github/scripts/build-release.sh" "$source" "$RUNNER_TEMP/target" "$ARCH-unknown-linux-gnu" "$RUNNER_TEMP/rebuilt"
       - name: Compare with the published files
         env:
           GH_TOKEN: ${{ github.token }}

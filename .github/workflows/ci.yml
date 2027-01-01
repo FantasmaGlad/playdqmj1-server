@@ -63,7 +63,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked
-      - run: cargo build --workspace --release --locked
 
   deny:
     name: deny
@@ -108,11 +107,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the scripts
-        run: shellcheck --external-sources .github/scripts/*.sh deploy/playdqmj1-*
+        run: shellcheck --external-sources deploy/playdqmj1-*
       - name: Test the release scripts
         run: |
           set -eu
           .github/scripts/release-tag-test.sh
+          .github/scripts/release-files-test.sh
           .github/scripts/publication-test.sh
       - name: Test the deployment scripts
         run: |

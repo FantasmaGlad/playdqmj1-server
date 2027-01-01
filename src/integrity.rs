@@ -37,36 +37,40 @@ pub(crate) fn abandon<T: Send>(mutex: &Mutex<T>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::{self, Write};
-    use std::sync::Arc;
+pub(crate) fn journal_of(run: impl FnOnce()) -> String {
+    let (sender, lines) = std::sync::mpsc::channel();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || Line(sender.clone()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    lines.try_iter().collect()
+}
 
-    use super::*;
+#[cfg(test)]
+struct Line(std::sync::mpsc::Sender<String>);
 
-    #[derive(Clone, Default)]
-    struct Journal(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Journal {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let mut text = self.0.lock().map_err(|_| io::ErrorKind::Other)?;
-            text.write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+#[cfg(test)]
+impl std::io::Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        self.0.send(text).map_err(std::io::Error::other)?;
+        Ok(bytes.len())
     }
 
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[test]
-    fn a_state_abandoned_by_a_panic_is_reported_once() -> Result<(), Box<dyn std::error::Error>> {
-        let journal = Journal::default();
-        let written = journal.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || written.clone())
-            .finish();
+    fn a_state_abandoned_by_a_panic_is_reported_once() {
         let (integrity, sound, abandoned) = (Integrity::default(), Mutex::new(1), Mutex::new(2));
         abandon(&abandoned);
-        tracing::subscriber::with_default(subscriber, || {
+        let text = journal_of(|| {
             assert!(integrity.lock(&sound).is_ok());
             assert!(!integrity.is_lost());
             for _ in 0..3 {
@@ -75,8 +79,6 @@ mod tests {
             }
         });
         assert!(integrity.is_lost());
-        let text = String::from_utf8(std::mem::take(&mut *journal.0.lock().map_err(|_| "log")?))?;
         assert_eq!(text.matches("abandoned by a panic").count(), 1, "{text}");
-        Ok(())
     }
 }

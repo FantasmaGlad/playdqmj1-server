@@ -4,7 +4,7 @@ mod tables;
 use std::path::Path;
 
 use playdqmj1_core::proto::{League, MAX_TEAM_SIZE, RULES_DIGEST_LEN, Team, TeamFault};
-use playdqmj1_core::sim::{BattleRules, FighterSpec};
+use playdqmj1_core::sim::{BattleRules, FighterSpec, RULES_VERSION};
 use sha2::{Digest, Sha256};
 
 use crate::error::ServerError;
@@ -12,7 +12,7 @@ pub use roster::Roster;
 use tables::Tables;
 pub use tables::{TABLE_FILES, TableError};
 
-const DIGEST_DOMAIN: &[u8] = b"playdqmj1-rules-v2";
+const DIGEST_DOMAIN: &str = "playdqmj1-rules-v";
 
 #[derive(Debug, Clone)]
 pub struct LoadedRules {
@@ -31,7 +31,7 @@ impl LoadedRules {
 
     fn new(tables: Tables) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(DIGEST_DOMAIN);
+        hasher.update(format!("{DIGEST_DOMAIN}{RULES_VERSION}"));
         for file in tables.files() {
             hasher.update((file.len() as u64).to_le_bytes());
             hasher.update(file);
