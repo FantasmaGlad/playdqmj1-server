@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  PlayDQMJ1 の対戦サーバーと公開 API を 1 つの Rust バイナリにまとめたものです。
+  『ドラゴンクエストモンスターズ ジョーカー』（ニンテンドーDS）のオンライン対戦サーバーと PlayDQMJ1 の公開 API を、1 つの Rust バイナリにまとめたものです。まだ遊べません。
 </p>
 
 <p align="center">
